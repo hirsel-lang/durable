@@ -30,6 +30,19 @@ read the renewed expiry. A wire bound before the renewal keeps the expiry it bou
 closes then; the client binds again to pick up the later expiry. Revoking the session still
 closes that wire through the session monitor.
 
+## Browser origin checks
+
+Configure an HTTPS origin with `auth.browser_origin(value)`. For local development
+and tests, use `auth.browser_origin_loopback(value)` with `http://127.0.0.1`,
+`http://localhost`, or `http://[::1]`. An explicit port must be between 1 and
+65535. The loopback constructor lowercases the ASCII scheme and host and accepts
+only an origin without userinfo, path, query, fragment, or whitespace.
+
+Both constructors return a `BrowserOrigin` for `auth.check_request` and
+`auth.check_stream`. When the checks require an Origin header, it must match
+the configured text exactly, including any explicit port. Passkey relying
+parties require HTTPS.
+
 ## Scoped bearer credentials
 
 Use `auth.mint_scoped` to issue a short-lived token for one issuer, audience and

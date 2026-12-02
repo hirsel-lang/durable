@@ -9,7 +9,8 @@ pub fn relying_party(rp_id: String, origin: BrowserOrigin) -> Result[RelyingPart
     let Some(Name(host)) = parsed.host else {
         return Error(Rejected)
     }
-    if rp_id == "" || string.slice(origin.text, host.start, host.end) != rp_id {
+    if !std.string.starts_with(origin.text, "https://") || rp_id == "" || string.slice(origin.text,
+        host.start, host.end) != rp_id {
         return Error(Rejected)
     }
     Ok(RelyingParty(rp_id: clone(rp_id), origin: clone(origin)))

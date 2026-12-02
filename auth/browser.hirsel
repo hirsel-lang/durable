@@ -1,15 +1,50 @@
-/// The configured serialized HTTPS origin comes from trusted deployment data.
+/// A configured browser origin from trusted deployment data.
 pub opaque type BrowserOrigin: shareable + send {
     text: String
 }
 
+/// Configures a serialized HTTPS origin.
 pub fn browser_origin(value: String) -> Result[BrowserOrigin, Error] {
     let uri = std.uri.parse(value) ?=> |_| Rejected
-    if !std.string.starts_with(value, "https://") || uri.host == None || uri.path.start !=
-        uri.path.end || uri.userinfo != None || uri.query != None || uri.fragment != None {
+    if !std.string.starts_with(value, "https://") || uri.host == None || !origin_shape(uri) {
         return Error(Rejected)
     }
     Ok(BrowserOrigin(text: clone(value)))
+}
+
+/// Configures an HTTP loopback origin for local development and tests.
+pub fn browser_origin_loopback(value: String) -> Result[BrowserOrigin, Error] {
+    let uri = std.uri.parse(value) ?=> |_| Rejected
+    let mut text = string.from(value)
+    string.make_ascii_lower(mut text)
+    if !std.string.starts_with(text, "http://") || !origin_shape(uri) {
+        return Error(Rejected)
+    }
+    let allowed_host = match uri.host {
+        Some(Name(host)) => {
+            let name = string.slice(text, host.start, host.end)
+            name == "localhost" || name == "127.0.0.1"
+        },
+        Some(Ip6(host)) => string.slice(text, host.start, host.end) == "::1",
+        None => false
+    }
+    if !allowed_host {
+        return Error(Rejected)
+    }
+    if uri.port != None {
+        let Some(port) = std.uri.port_number(value, uri) else {
+            return Error(Rejected)
+        }
+        if port == 0 {
+            return Error(Rejected)
+        }
+    }
+    Ok(BrowserOrigin(text: take text))
+}
+
+fn origin_shape(uri: std.uri.Uri) -> bool {
+    uri.path.start == uri.path.end && uri.userinfo == None && uri.query == None && uri.fragment ==
+        None
 }
 
 fn one_field(req: std.http.Request, name: Bytes, expected: Bytes) -> bool {
