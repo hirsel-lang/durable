@@ -203,7 +203,7 @@ fn hub_settings() -> store.Opening {
 }
 
 type HubHost: send {
-    config: runner.PlaceConfig[HubSeed, Hub, HubLink],
+    config: runner.PlaceConfig[HubSeed, Hub, HubLink, ()],
     stop: Receiver[()],
     status: Latest[runner.Status],
     watch: Sender[Receiver[runner.Phase]]
@@ -238,7 +238,7 @@ fn start_hub(dir: Dir, c: Clock, random: Random, tasks: Tasks, n: Net, class: pl
         call: None, claim: None, bind: None)
     let mut session = runner.wire_defaults(65536u64, std.http_origin.native_origin())
     session.n_pool = 4194304u64
-    let cfg: runner.PlaceConfig[HubSeed, Hub, HubLink] = runner.PlaceConfig(startup: None,
+    let cfg: runner.PlaceConfig[HubSeed, Hub, HubLink, ()] = runner.PlaceConfig(startup: None,
         backing: runner.disk_backing(dir), sizes: hub_settings().settings, selection: Reopen,
         place: code.describe(hub_register), n_place: 4194304, schema: code.describe(hub_schema),
         session: take session, max_sessions: 1u64, proxies: list.new(), publisher_bytes: Some(
