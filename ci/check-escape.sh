@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+archive=$1
+pack_report=$2
+read -r id version root < "$pack_report"
+test "$id" = hirsel.ai/auth@1
+test "$version" = 1.0.0
+[[ $root =~ ^sha256:[0-9a-f]{64}$ ]]
+
+fixture=$(mktemp -d)
+trap 'rm -rf -- "$fixture"' EXIT
+cp auth/tests/escape/main.hirsel "$fixture/"
+cp "$archive" "$fixture/auth.hpkg"
+sed "s/@AUTH_ROOT@/$root/" auth/tests/escape/hirsel.hcfg.in > "$fixture/hirsel.hcfg"
+hirsel lock "$fixture"
+status=0
+hirsel check "$fixture" --frozen > "$fixture/check.log" 2>&1 || status=$?
+cat "$fixture/check.log"
+test "$status" -eq 1
+grep -F 'OWN-19 field `proof` of a non-scoped type is scoped' "$fixture/check.log"

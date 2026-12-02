@@ -236,14 +236,16 @@ fn start_hub(dir: Dir, c: Clock, random: Random, tasks: Tasks, n: Net, class: pl
         subject: b"hub"))
     let grants: runner.Grants[HubSeed, Hub, HubLink] = runner.Grants(attempt: Some(take auth),
         call: None, claim: None, bind: None)
+    let mut session = runner.wire_defaults(65536u64, std.http_origin.native_origin())
+    session.n_pool = 4194304u64
     let cfg: runner.PlaceConfig[HubSeed, Hub, HubLink] = runner.PlaceConfig(startup: None,
         backing: runner.disk_backing(dir), sizes: hub_settings().settings, selection: Reopen,
         place: code.describe(hub_register), n_place: 4194304, schema: code.describe(hub_schema),
-        session: runner.wire_defaults(65536u64, std.http_origin.native_origin()),
-        max_sessions: 1u64, proxies: list.new(), publisher_bytes: Some(8388608), listen: Network(
-        std.net.localhost(0u16)), net: n, tasks, clock: c, random, telemetry: trace_sink,
-        stop: runner.Stop(lag_ms: 1u64, grace_ms: 2000u64), wire: None, grants: Some(take grants),
-        triggers: Some(take drive), idle: None, http: None, members: None)
+        session: take session, max_sessions: 1u64, proxies: list.new(), publisher_bytes: Some(
+        8388608), listen: Network(std.net.localhost(0u16)), net: n, tasks, clock: c, random,
+        telemetry: trace_sink, stop: runner.Stop(lag_ms: 1u64, grace_ms: 2000u64), wire: None,
+        grants: Some(take grants), triggers: Some(take drive), idle: None, http: None,
+        members: None)
     let (stop, ending): (Sender[()], Receiver[()]) = channel.new(1)
     let (watch, watching): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) =
         channel.new(1)

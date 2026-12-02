@@ -35,10 +35,10 @@ closes that wire through the session monitor.
 Use `auth.mint_scoped` to issue a short-lived token for one issuer, audience and
 action. Send the compact token as UTF-8 bytes in Hello. The generated client
 supplies those bytes through its `credential` option. See the
-[SDK client example](../../../docs/spec/sdk.md#scoped-bearer-credentials).
+[SDK client example](https://github.com/hirsel-lang/hirsel/blob/main/docs/spec/sdk.md#scoped-bearer-credentials).
 
-Add `("auth", Toolchain(package: "auth", major: 1, authority: []))` to the Place's
-dependencies. In its bind mint, configure the verifier with the key, algorithm
+Bind `hirsel.ai/auth@1` under the `auth` alias in the Place manifest. In its
+bind mint, configure the verifier with the key, algorithm
 and accepted scope. The key and clock reach `bind_app` through the per-bind grant.
 
 ```hirsel
