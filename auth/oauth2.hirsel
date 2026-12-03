@@ -115,8 +115,8 @@ pub fn begin_oauth2(mut tx: store.Tx, t: Tables, client: Client, seed: Challenge
     std.uri.write_form_pair(mut w, mut query, b"client_id", string.as_bytes(client.client_id))
     std.uri.write_form_pair(mut w, mut query, b"redirect_uri", string.as_bytes(client.redirect_uri))
     if list.len(client.scopes) != 0 {
-        std.uri.write_form_pair(mut w, mut query, b"scope", string.as_bytes(scope_text(
-            client.scopes)))
+        std.uri.write_form_pair(mut w, mut query, b"scope",
+            string.as_bytes(scope_text(client.scopes)))
     }
     std.uri.write_form_pair(mut w, mut query, b"state", string.as_bytes(prompt.state))
     std.uri.write_form_pair(mut w, mut query, b"code_challenge", string.as_bytes(code_challenge))
@@ -205,6 +205,6 @@ pub fn refresh_oauth2(x: Exchanger, client: Client, refresh_token: Secret, clien
     form_sealed(mut f, b"refresh_token", refresh_token) ?=> |e| Local(e)
     form_client(mut f, client_secret) ?=> |e| Local(e)
     let reply = token_call(x, client.token_endpoint, take f, Some(take access), deadline_ns)?
-    grant_of(take reply, scope_text(client.scopes), Some(secret.share(refresh_token)), host.wall_ms(
-        x.clock))
+    grant_of(take reply, scope_text(client.scopes), Some(secret.share(refresh_token)),
+        host.wall_ms(x.clock))
 }

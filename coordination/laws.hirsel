@@ -66,8 +66,8 @@ fn derived(mut db: store.Db, mode: store.Mode, sources: List[Upstream],
     let mut handles: List[rollup.Source[u64]] = list.new()
     for source in sources {
         let plan = result.unwrap(store.follower_plan(Directory, settings()))
-        let f = store.follower(mut ids, store.follower_slot(followers, plan)?, store.log_authority(
-            source.directory), c, Some(source.id))?
+        let f = store.follower(mut ids, store.follower_slot(followers, plan)?,
+            store.log_authority(source.directory), c, Some(source.id))?
         let mut schema = store.declare_follower(f)
         let table = rows(mut schema)?
         store.seal_follower(f, take schema)?
@@ -85,9 +85,9 @@ fn step(mut db: store.Db, name: String) -> store.Stepped waits {
 fn idle(mut db: store.Db, c: Clock, name: String, h: rollup.Source[u64], target: u64) waits {
     loop {
         if let Idle = step(mut db, name) {
-            let seen = result.unwrap(store.look(result.unwrap(store.reader(db, 0)), store.snapshot(
-                db), None, h, fn(tx: store.Tx, source: rollup.Source[u64]) -> Result[Option[
-                rollup.Position], store.Error] {
+            let seen = result.unwrap(store.look(result.unwrap(store.reader(db, 0)),
+                store.snapshot(db), None, h, fn(tx: store.Tx, source: rollup.Source[u64]) -> Result[
+                Option[rollup.Position], store.Error] {
                 rollup.position(tx, source)
             }))
             if let Seen(store.Seen(value: Ok(Some(current)), ..)) = seen {
@@ -121,8 +121,9 @@ type Direct {
 fn snapshot(db: store.Db, table: store.Table[Bytes, u64]) -> Direct waits {
     let s = store.snapshot(db)
     let r = result.unwrap(store.reader(db, 0))
-    Direct(id: store.snapshot_identity(s), pos: store.version(s), cash: option.unwrap(result.unwrap(
-        store.get(r, s, table, b"cash"))), held: result.unwrap(store.get(r, s, table, b"held")))
+    Direct(id: store.snapshot_identity(s), pos: store.version(s),
+        cash: option.unwrap(result.unwrap(store.get(r, s, table, b"cash"))),
+        held: result.unwrap(store.get(r, s, table, b"held")))
 }
 
 fn check_image(image: rollup.Image[u64], direct: Direct) {

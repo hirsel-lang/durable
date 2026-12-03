@@ -1,0 +1,257 @@
+pub const DEFAULT_REFRESH_EVERY_MS: u64 = 300000
+
+pub const DEFAULT_STALE_MS: u64 = 7200000
+
+pub const DEFAULT_FETCH_TIMEOUT_MS: u64 = 5000
+
+pub const DEFAULT_MIN_FORCED_INTERVAL_MS: u64 = 30000
+
+pub type JwksRemoteConfig: send {
+    url: String,
+    every_ms: u64,
+    stale_ms: u64,
+    fetch_ms: u64,
+    min_forced_interval_ms: u64,
+    transport: auth.Transport
+}
+
+pub type JwksSource: send = Static(String) | Remote(JwksRemoteConfig)
+
+fn defaults(take url: String, take transport: auth.Transport) -> JwksRemoteConfig {
+    JwksRemoteConfig(url: take url, every_ms: DEFAULT_REFRESH_EVERY_MS, stale_ms: DEFAULT_STALE_MS,
+        fetch_ms: DEFAULT_FETCH_TIMEOUT_MS, min_forced_interval_ms: DEFAULT_MIN_FORCED_INTERVAL_MS,
+        transport: take transport)
+}
+
+pub fn remote_defaults(take url: String, take trust: Trust) -> JwksRemoteConfig {
+    defaults(take url, Tls(take trust))
+}
+
+pub fn remote_loopback_test(take url: String) -> JwksRemoteConfig {
+    defaults(take url, LoopbackHttpTestOnly)
+}
+
+type Snapshot: shareable + send {
+    keys: Option[auth.ProviderJwks],
+    good_until_ns: u64,
+    generation: u64
+}
+
+type Refresh: send {
+    seen: u64,
+    answer: Sender[bool]
+}
+
+/// A read handle with a bounded channel for key-miss refreshes.
+pub opaque type JwksHandle: send {
+    snapshot: Latest[Snapshot],
+    refresh: Option[Sender[Refresh]],
+    clock: Clock
+}
+
+pub opaque type JwksCache {
+    handle: JwksHandle,
+    refresher: Option[Task[()]],
+    pool: Option[std.http_client.Pool]
+}
+
+pub fn share(h: JwksHandle) -> JwksHandle {
+    let refresh = match h.refresh {
+        Some(tx) => Some(channel.sender(tx)),
+        None => None,
+    }
+    JwksHandle(snapshot: latest.handle(h.snapshot), refresh: take refresh, clock: h.clock)
+}
+
+pub fn handle(cache: JwksCache) -> JwksHandle {
+    share(cache.handle)
+}
+
+pub fn stop(take cache: JwksCache) waits {
+    let JwksCache(refresher: take task, pool: take pool, ..) = take cache
+    if let Some(take running) = take task {
+        let _ = std.task.cancel_join(take running)
+    }
+    let _ = take pool
+}
+
+type Refresher: send {
+    cfg: JwksRemoteConfig,
+    client: std.http_client.Client,
+    clock: Clock,
+    random: Random,
+    snapshot: Latest[Snapshot],
+    asks: Receiver[Refresh],
+    initial: Sender[bool]
+}
+
+pub fn start(take source: JwksSource, net: Net, clock: Clock, random: Random, tasks: Tasks) ->
+    Result[JwksCache, auth.Error] waits {
+    match take source {
+        Static(take text) => {
+            let keys = auth.parse_provider_jwks(text)?
+            let snapshot = latest.new(arc.new(
+                Snapshot(keys: Some(take keys), good_until_ns: 18446744073709551615,
+                generation: 1)))
+            Ok(JwksCache(handle: JwksHandle(snapshot: take snapshot, refresh: None, clock: clock),
+                refresher: None, pool: None))
+        },
+        Remote(take config) => {
+            let mut cfg = take config
+            cfg.url = auth.transport_url(cfg.url, cfg.transport)?
+            if cfg.fetch_ms == 0 || cfg.every_ms == 0 || cfg.stale_ms == 0 ||
+                cfg.min_forced_interval_ms == 0 {
+                return Error(Rejected)
+            }
+            let mut limits = std.http_client.limits(std.jwt.MAX_JWKS)
+            limits.redirects = Return
+            limits.conns_max = 2
+            limits.waiters_max = 2
+            let trust = auth.transport_trust(cfg.transport)
+            let pool = std.http_client.pool(net, clock, tasks, take trust,
+                limits) ?=> |_| Unavailable
+            let snapshot = latest.new(
+                arc.new(Snapshot(keys: None, good_until_ns: 0, generation: 0)))
+            let (send, receive): (Sender[Refresh], Receiver[Refresh]) = channel.new(16)
+            let (ready, wait): (Sender[bool], Receiver[bool]) = channel.new(1)
+            let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), cfg.fetch_ms)
+            let job = Refresher(cfg: take cfg, client: std.http_client.handle(pool), clock: clock,
+                random: random, snapshot: latest.handle(snapshot), asks: take receive,
+                initial: take ready)
+            let task = task.try_spawn(tasks, bytes 16777216, take job,
+                refresh_loop) ?=> |_| Unavailable
+            let _ = channel.receive_until(wait, At(clock, deadline))
+            Ok(JwksCache(
+                handle: JwksHandle(snapshot: take snapshot, refresh: Some(take send), clock: clock),
+                refresher: Some(take task), pool: Some(take pool)))
+        },
+    }
+}
+
+fn fetch_keys(client: std.http_client.Client, cfg: JwksRemoteConfig, clock: Clock, root: Latest[
+    Snapshot]) -> bool waits {
+    let mut body: Bytes = list.new()
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), cfg.fetch_ms)
+    let Ok(200u16) = std.http_client.get(client, mut body, cfg.url, deadline) else {
+        return false
+    }
+    let Ok(text) = string.from_utf8(take body) else {
+        return false
+    }
+    let Ok(take keys) = auth.parse_provider_jwks(text) else {
+        return false
+    }
+    let until = std.clock.deadline_after_ms(host.mono_ns(clock), cfg.stale_ms)
+    let generation = latest.read(root).generation + 1
+    latest.publish(root,
+        arc.new(Snapshot(keys: Some(take keys), good_until_ns: until, generation: generation)))
+    true
+}
+
+fn jitter_ms(random: Random, every_ms: u64) -> u64 {
+    let span = every_ms / 10u64
+    if span == 0 {
+        return 0
+    }
+    let mut entropy: Bytes = list.with_capacity(8)
+    host.random(random, mut entropy)
+    let mut sample = 0u64
+    for byte in entropy {
+        sample = (sample << 8u64) | int.widen(byte)
+    }
+    sample % span
+}
+
+fn poll_after(ok: bool, every_ms: u64, random: Random, mut misses: u64) -> u64 {
+    if ok {
+        misses = 0
+        return int.saturating_add(every_ms, jitter_ms(random, every_ms))
+    }
+    let retry = order.min(every_ms, int.saturating_mul(5000, 1u64 << order.min(misses, 40)))
+    misses = int.saturating_add(misses, 1)
+    retry
+}
+
+fn refresh_loop(take job: Refresher) waits {
+    let Refresher(cfg: take cfg, client: take client, clock: clock, random: random,
+        snapshot: take root, asks: take asks, initial: take initial) = take job
+    let mut misses = 0u64
+    let first = fetch_keys(client, cfg, clock, root)
+    let _ = channel.try_send(initial, first)
+    let mut next = std.clock.deadline_after_ms(host.mono_ns(clock),
+        poll_after(first, cfg.every_ms, random, mut misses))
+    let mut forced_after = 0u64
+    loop {
+        if host.mono_ns(clock) >= next {
+            let ok = fetch_keys(client, cfg, clock, root)
+            next = std.clock.deadline_after_ms(host.mono_ns(clock),
+                poll_after(ok, cfg.every_ms, random, mut misses))
+        }
+        match channel.receive_until(asks, At(clock, next)) {
+            Error(Closed) => return,
+            Error(Empty) => (),
+            Ok(take ask) => {
+                let mut generation = latest.read(root).generation
+                let now = host.mono_ns(clock)
+                if ask.seen == generation && now >= forced_after {
+                    forced_after = std.clock.deadline_after_ms(now, cfg.min_forced_interval_ms)
+                    let ok = fetch_keys(client, cfg, clock, root)
+                    generation = latest.read(root).generation
+                    next = std.clock.deadline_after_ms(host.mono_ns(clock),
+                        poll_after(ok, cfg.every_ms, random, mut misses))
+                }
+                let _ = channel.try_send(ask.answer, generation != ask.seen)
+            },
+        }
+    }
+}
+
+fn fresh(snapshot: Snapshot, clock: Clock) -> Result[(), auth.Error] {
+    if host.mono_ns(clock) >= snapshot.good_until_ns {
+        return Error(Unavailable)
+    }
+    Ok(())
+}
+
+pub fn current_provider_jwks(h: JwksHandle) -> Result[auth.ProviderJwks, auth.Error] {
+    let now = latest.read(h.snapshot)
+    fresh(now, h.clock)?
+    let Some(keys) = view now.keys else {
+        return Error(Unavailable)
+    }
+    Ok(clone(keys))
+}
+
+/// Verification hits read one snapshot. A miss can request one bounded refresh and retry.
+pub fn verify_jwt(h: JwksHandle, token: String, rules: std.jwt.Rules, deadline_ns: u64) -> Result[
+    std.jwt.Jwt, auth.Error] waits {
+    let now = latest.read(h.snapshot)
+    fresh(now, h.clock)?
+    let Some(keys) = view now.keys else {
+        return Error(Unavailable)
+    }
+    match std.jwt.verify_jwt_public(token, rules, auth.provider_public_keys(keys)) {
+        Ok(take jwt) => return Ok(take jwt),
+        Error(NoKey) => (),
+        Error(_) => return Error(Rejected),
+    }
+    let Some(tx) = view h.refresh else {
+        return Error(Rejected)
+    }
+    if host.mono_ns(h.clock) >= deadline_ns {
+        return Error(Unavailable)
+    }
+    let (answer, replies): (Sender[bool], Receiver[bool]) = channel.new(1)
+    let ask = Refresh(seen: now.generation, answer: take answer)
+    channel.try_send(tx, take ask) ?=> |_| Unavailable
+    let changed = channel.receive_until(replies, At(h.clock, deadline_ns)) ?=> |_| Unavailable
+    let current = latest.read(h.snapshot)
+    fresh(current, h.clock)?
+    let Some(rotated) = view current.keys else {
+        return Error(Unavailable)
+    }
+    if !changed && current.generation == now.generation {
+        return Error(Rejected)
+    }
+    Ok(std.jwt.verify_jwt_public(token, rules, auth.provider_public_keys(rotated)) ?=> |_| Rejected)
+}

@@ -1,0 +1,235 @@
+pub type EdgeConfig: shareable + send {
+    origin: auth.OriginPolicy,
+    return_to: auth.ReturnToPolicy,
+    session_cookie: cookie.CookieSpec,
+    preauth_cookie: cookie.CookieSpec,
+    session_ttl_ms: u64,
+    session_max_lifetime_ms: u64,
+    renew_after_ms: u64,
+    challenge_ttl_ms: u64,
+    callback_timeout_ms: u64,
+    return_to_param: String
+}
+
+pub type LoginError[E] = Local(auth.Error) | Begin(E)
+
+pub type CallbackError: codec + send =
+    IdpCancelled
+    | IdpError(String)
+    | MissingParams
+    | ExpiredOrReplayed
+    | ExchangeFailed
+    | AccessDenied(String)
+    | Internal
+
+pub type CallbackCommit: codec + send = Committed(Option[String]) | Denied(String)
+
+pub type LogoutFormat: key + send = Redirect(String, bool) | Json
+
+fn age_seconds(ms: u64) -> Result[i64, auth.Error] {
+    if ms == 0 {
+        return Error(Rejected)
+    }
+    let secs = if ms % 1000 == 0 {
+        ms / 1000
+    } else {
+        ms / 1000 + 1
+    }
+    Ok(int.narrow(secs))
+}
+
+fn query(req: std.http.Request, name: String) -> Result[Option[String], auth.Error] {
+    let mut value = string.new()
+    if std.http.query_param(req, mut value, name) ?=> |_| Rejected {
+        return Ok(Some(take value))
+    }
+    Ok(None)
+}
+
+fn config_check(cfg: EdgeConfig) -> Result[(), auth.Error] {
+    if cfg.session_ttl_ms == 0 || cfg.session_ttl_ms > cfg.session_max_lifetime_ms ||
+        cfg.challenge_ttl_ms == 0 || cfg.challenge_ttl_ms > 600000 || cfg.callback_timeout_ms ==
+        0 || cfg.return_to_param == "" || cookie.wire_name(cfg.preauth_cookie) == cookie.wire_name(
+        cfg.session_cookie) {
+        return Error(Rejected)
+    }
+    let _ = cookie.format_clear_cookie(cfg.preauth_cookie)?
+    let _ = cookie.format_clear_cookie(cfg.session_cookie)?
+    Ok(())
+}
+
+/// Starts a browser's PKCE ceremony and attaches its verifier cookie to the redirect.
+pub fn handle_login[E](req: std.http.Request, cfg: EdgeConfig, client: oidc_client.OidcClient,
+    random: Random, redirect_uri_override: Option[String], begin_tx: scoped fn(
+    take auth.ChallengeSeed, String, String) -> Result[auth.OidcRequest, E] waits) -> Result[
+    std.http.Response, LoginError[E]] waits {
+    if std.http.method(req) != b"GET" {
+        return Error(Local(Rejected))
+    }
+    config_check(cfg) ?=> Local
+    let supplied = query(req, cfg.return_to_param) ?=> Local
+    let target = match supplied {
+        Some(value) => auth.validate_return_to(value, cfg.return_to) ?=> Local,
+        None => auth.validate_return_to("/", cfg.return_to) ?=> Local,
+    }
+    let redirect = oidc_client.effective_redirect_uri(client, redirect_uri_override) ?=> Local
+    let age = age_seconds(cfg.challenge_ttl_ms) ?=> Local
+    let (take verifier, take seed) = auth.fresh_challenge(random)
+    let issued = begin_tx(take seed, target, redirect) ?=> Begin
+    let url = oidc_client.authorization_url(client, issued, Some(take redirect)) ?=> Local
+    let mut response = cookie.redirect_no_store(302, take url) ?=> Local
+    cookie.set_cookie(mut response, cfg.preauth_cookie, verifier, age) ?=> Local
+    Ok(take response)
+}
+
+fn callback(req: std.http.Request, cfg: EdgeConfig, client: oidc_client.OidcClient, random: Random,
+    clock: Clock, claim_tx: scoped fn(String, take auth.ChallengeProof, Option[String]) -> Result[
+    auth.ClaimedOidc, CallbackError] waits, complete_tx: scoped fn(auth.ClaimedOidc,
+    oidc_client.VerifiedIdentity, take auth.Registration) -> Result[CallbackCommit,
+    CallbackError] waits) -> Result[std.http.Response, CallbackError] waits {
+    if std.http.method(req) != b"GET" {
+        return Error(MissingParams)
+    }
+    config_check(cfg) ?=> |_| Internal
+    if let Some(take failure) = query(req, "error") ?=> |_| MissingParams {
+        return if failure == "access_denied" {
+            Error(IdpCancelled)
+        } else {
+            Error(IdpError(take failure))
+        }
+    }
+    let Some(take code) = query(req, "code") ?=> |_| MissingParams else {
+        return Error(MissingParams)
+    }
+    let Some(take state) = query(req, "state") ?=> |_| MissingParams else {
+        return Error(MissingParams)
+    }
+    if code == "" || state == "" {
+        return Error(MissingParams)
+    }
+    let issuer = query(req, "iss") ?=> |_| MissingParams
+    let verifier = cookie.read_cookie(req, cfg.preauth_cookie) ?=> |_| MissingParams
+    let proof = auth.challenge_proof(verifier) ?=> |_| ExpiredOrReplayed
+    let claimed = claim_tx(state, take proof, issuer)?
+    let target = auth.validate_return_to(claimed.return_to, cfg.return_to) ?=> |_| ExpiredOrReplayed
+    let deadline = order.min(std.http.handler_deadline(req),
+        std.clock.deadline_after_ms(host.mono_ns(clock), cfg.callback_timeout_ms))
+    let verified = oidc_client.exchange_and_verify(client, claimed, code, verifier,
+        deadline) ?=> |_| ExchangeFailed
+    let (take session, take registration) = auth.fresh(random)
+    let decision = complete_tx(claimed, verified, take registration)?
+    let location = match take decision {
+        Committed(Some(take destination)) => auth.validate_return_to(destination,
+            cfg.return_to) ?=> |_| Internal,
+        Committed(None) => take target,
+        Denied(take reason) => return Error(AccessDenied(take reason)),
+    }
+    let mut response = cookie.redirect_no_store(302, take location) ?=> |_| Internal
+    let age = age_seconds(cfg.session_ttl_ms) ?=> |_| Internal
+    cookie.set_cookie(mut response, cfg.session_cookie, session, age) ?=> |_| Internal
+    Ok(take response)
+}
+
+/// Consumes the Store ceremony before the exchange, then clears the verifier on every response.
+pub fn handle_callback(req: std.http.Request, cfg: EdgeConfig, client: oidc_client.OidcClient,
+    random: Random, clock: Clock, claim_tx: scoped fn(String, take auth.ChallengeProof, Option[
+    String]) -> Result[auth.ClaimedOidc, CallbackError] waits, complete_tx: scoped fn(
+    auth.ClaimedOidc, oidc_client.VerifiedIdentity, take auth.Registration) -> Result[
+    CallbackCommit, CallbackError] waits, render_error: scoped fn(CallbackError) -> Result[
+    std.http.Response, auth.Error]) -> Result[std.http.Response, auth.Error] waits {
+    let mut response = match callback(req, cfg, client, random, clock, claim_tx, complete_tx) {
+        Ok(take reply) => take reply,
+        Error(take failure) => match render_error(failure) {
+            Ok(take reply) => {
+                let code = std.http.response_status(reply)
+                if code < 300 || code == 302 || code == 303 || code >= 400 {
+                    take reply
+                } else {
+                    std.http.response(500, b"", false) ?=> |_| Unavailable
+                }
+            },
+            Error(_) => std.http.response(500, b"", false) ?=> |_| Unavailable,
+        },
+    }
+    std.http.header(mut response, b"Referrer-Policy", b"no-referrer") ?=> |_| Rejected
+    cookie.clear_cookie(mut response, cfg.preauth_cookie)?
+    Ok(take response)
+}
+
+fn logout_json(url: Option[String]) -> Result[std.http.Response, auth.Error] {
+    let mut text = string.new()
+    std.json.write(mut text, false, fn(w: std.json.Writer, mut out: String) {
+        std.json.object(w, mut out, 0, fn(writer: std.json.Writer, mut value: String,
+            mut fields: std.json.Items) {
+            std.json.field_bool(writer, mut value, mut fields, "ok", true)
+            std.json.write_member(writer, mut value, mut fields, "logout_url")
+            if let Some(location) = url {
+                std.json.write_string_value(writer, mut value, location)
+            } else {
+                std.json.write_null(writer, mut value)
+            }
+        })
+    })
+    let mut response = std.http.response(200, string.into_bytes(take text),
+        false) ?=> |_| Unavailable
+    std.http.content_type(mut response, ApplicationJson) ?=> |_| Unavailable
+    Ok(take response)
+}
+
+/// Protects the revocation transaction with a CSRF check before reading the session cookie.
+pub fn handle_logout(req: std.http.Request, cfg: EdgeConfig, client: Option[oidc_client.OidcClient],
+    format: LogoutFormat, post_logout_return_to: String, revoke_tx: scoped fn(Option[String]) ->
+    Result[Option[String], auth.Error] waits) -> Result[std.http.Response, auth.Error] waits {
+    let same_origin = match auth.check_csrf(req, cfg.origin) {
+        Ok(()) => true,
+        Error(_) => false
+    }
+    if std.http.method(req) != b"POST" || !same_origin {
+        let mut denied = std.http.response(403, b"", false) ?=> |_| Unavailable
+        cookie.no_store(mut denied)?
+        return Ok(take denied)
+    }
+    let fallback: Option[String] = match format {
+        Redirect(path, _) => Some(auth.validate_return_to(path, cfg.return_to)?),
+        Json => None,
+    }
+    let target = auth.validate_return_to(post_logout_return_to, cfg.return_to)?
+    let _ = cookie.format_clear_cookie(cfg.session_cookie)?
+    let current = cookie.cookie_value(req, cfg.session_cookie)
+    let sid = revoke_tx(current)?
+    let provider_url = match view client {
+        Some(c) => oidc_client.logout_url(c, sid, target),
+        None => None,
+    }
+    let mut response = match format {
+        Json => logout_json(provider_url)?,
+        Redirect(_, follow) => {
+            let url = match take provider_url {
+                Some(take location) if follow => take location,
+                _ => option.unwrap(take fallback),
+            }
+            cookie.redirect_no_store(303, take url)?
+        },
+    }
+    cookie.clear_cookie(mut response, cfg.session_cookie)?
+    Ok(take response)
+}
+
+/// Inspects a verified session and optionally refreshes the browser's cookie expiry.
+pub fn handle_session[R](req: std.http.Request, cfg: EdgeConfig, inspect_tx: scoped fn(Option[
+    String]) -> Result[(R, Option[String]), auth.Error] waits, render: scoped fn(take R) -> Result[
+    std.http.Response, auth.Error]) -> Result[std.http.Response, auth.Error] waits {
+    if std.http.method(req) != b"GET" {
+        return Error(Rejected)
+    }
+    let current = cookie.cookie_value(req, cfg.session_cookie)
+    let (take state, take refreshed) = inspect_tx(current)?
+    let mut response = render(take state)?
+    if let Some(value) = view refreshed {
+        cookie.set_cookie(mut response, cfg.session_cookie, value, age_seconds(
+            cfg.session_ttl_ms)?)?
+    } else {
+        cookie.no_store(mut response)?
+    }
+    Ok(take response)
+}

@@ -1,13 +1,15 @@
 pkg_v1.Package(
     name: "hirsel.ai/auth",
-    version: "1.0.0",
+    version: "1.1.0",
     min_hirsel: "0.4.4",
     description: Some("Authentication, sessions, and scoped credentials for Hirsel Places."),
     charge: ChargeV1,
     sources: [("auth.hirsel", "auth"), ("browser.hirsel", "auth"), ("token.hirsel", "auth"), (
         "ceremony.hirsel", "auth"), ("oidc.hirsel", "auth"), ("exchange.hirsel", "auth"), (
         "oauth2.hirsel", "auth"), ("attestation.hirsel", "auth"), ("passkey.hirsel", "auth"), (
-        "monitor.hirsel", "auth")],
+        "monitor.hirsel", "auth"), ("cookie.hirsel", "cookie"), ("jwks.hirsel", "jwks"), (
+        "oidc_client.hirsel", "oidc_client"), ("presets.hirsel", "presets"), ("edge.hirsel",
+        "edge")],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("store", Toolchain(package: "store", major: 1, authority: [])),
@@ -18,9 +20,12 @@ pkg_v1.Package(
     tests: Some(Tests(sources: [("laws.hirsel", "laws"), ("browser-law.hirsel", "auth"), (
         "oidc-law.hirsel", "laws"), ("oauth2-law.hirsel", "laws"), ("passkey-law.hirsel", "laws"), (
         "stream-law.hirsel", "laws"), ("transact-law.hirsel", "laws"), ("invalidation-law.hirsel",
+        "laws"), ("cookie-law.hirsel", "laws"), ("jwks-law.hirsel", "laws"), ("edge-law.hirsel",
         "laws")], root_limit: Some(134217728), grants: [Clock, Random, Telemetry, Tasks, Dir("."),
-        Net(Listen(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535)), Net(Connect(
-        cidr: "127.0.0.0/8", first_port: 0, last_port: 65535))], runs: [
+        Net(Listen(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535)), Net(
+        Connect(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535))], runs: [
         ("hirsel.ai/auth@1/laws/scoped_credential_binding", TestRun(root_limit: Some(1342177280))),
+        ("hirsel.ai/auth@1/laws/law_edge_full_lifecycle_headers_csrf_and_error_cookie_clear",
+            TestRun(root_limit: Some(201326592))),
     ])),
 )

@@ -1,88 +1,317 @@
-/// A configured browser origin from trusted deployment data.
+/// How the application opted into trusting a browser origin.
+pub type OriginKind: codec + key + send = Https | LoopbackHttp | ExplicitPreviewHttp
+
+/// A canonical serialized origin from trusted deployment data.
 pub opaque type BrowserOrigin: shareable + send {
-    text: String
+    text: String,
+    kind: OriginKind
 }
 
-/// Configures a serialized HTTPS origin.
-pub fn browser_origin(value: String) -> Result[BrowserOrigin, Error] {
+fn canonical_origin(value: String) -> Result[(String, bool, bool), Error] {
     let uri = std.uri.parse(value) ?=> |_| Rejected
-    if !std.string.starts_with(value, "https://") || uri.host == None || !origin_shape(uri) {
+    if uri.path.start != uri.path.end || uri.userinfo != None || uri.query != None ||
+        uri.fragment != None {
         return Error(Rejected)
     }
-    Ok(BrowserOrigin(text: clone(value)))
-}
-
-/// Configures an HTTP loopback origin for local development and tests.
-pub fn browser_origin_loopback(value: String) -> Result[BrowserOrigin, Error] {
-    let uri = std.uri.parse(value) ?=> |_| Rejected
-    let mut text = string.from(value)
-    string.make_ascii_lower(mut text)
-    if !std.string.starts_with(text, "http://") || !origin_shape(uri) {
+    let mut lower = string.from(value)
+    string.make_ascii_lower(mut lower)
+    let secure = std.string.starts_with(lower, "https://")
+    if !secure && !std.string.starts_with(lower, "http://") {
         return Error(Rejected)
     }
-    let allowed_host = match uri.host {
+    let loopback = match uri.host {
         Some(Name(host)) => {
-            let name = string.slice(text, host.start, host.end)
+            let name = string.slice(lower, host.start, host.end)
+            if name == "" {
+                return Error(Rejected)
+            }
+            for b in string.as_bytes(name) {
+                if !(int.is_ascii_alpha(b) || int.is_ascii_digit(b) || b == b'.' || b == b'-') {
+                    return Error(Rejected)
+                }
+            }
             name == "localhost" || name == "127.0.0.1"
         },
-        Some(Ip6(host)) => string.slice(text, host.start, host.end) == "::1",
-        None => false
+        Some(Ip6(host)) => string.slice(lower, host.start, host.end) == "::1",
+        None => return Error(Rejected),
     }
-    if !allowed_host {
-        return Error(Rejected)
-    }
-    if uri.port != None {
+    if let Some(span) = uri.port {
         let Some(port) = std.uri.port_number(value, uri) else {
             return Error(Rejected)
         }
         if port == 0 {
             return Error(Rejected)
         }
+        let mut canonical = string.from(string.slice(lower, 0, span.start - 1))
+        if (secure && port != 443) || (!secure && port != 80) {
+            string.push(mut canonical, ":")
+            string.push_i64(mut canonical, int.widen(port))
+        }
+        return Ok((take canonical, secure, loopback))
     }
-    Ok(BrowserOrigin(text: take text))
+    Ok((take lower, secure, loopback))
 }
 
-fn origin_shape(uri: std.uri.Uri) -> bool {
-    uri.path.start == uri.path.end && uri.userinfo == None && uri.query == None && uri.fragment ==
-        None
-}
-
-fn one_field(req: std.http.Request, name: Bytes, expected: Bytes) -> bool {
-    if let Some(value) = std.http.field(req, name) {
-        return value == expected && std.http.field_at(req, name, 1) == None
-    }
-    false
-}
-
-/// Check ambient credentials before dispatch. A long-lived GET uses check_stream.
-pub fn check_request(req: std.http.Request, origin: BrowserOrigin) -> Result[(), Error] {
-    request_policy(std.http.method(req), std.http.field(req, b"cookie") != None, std.http.field(req,
-        b"upgrade") != None, std.http.origin_matches(req, origin.text), one_field(req,
-        b"sec-fetch-site", b"same-origin"))
-}
-
-fn request_policy(method: Bytes, cookie: bool, upgrade: bool, origin_matches: bool,
-    same_site: bool) -> Result[(), Error] {
-    if !cookie || (!upgrade && (method == b"GET" || method == b"HEAD" || method == b"OPTIONS")) {
-        return Ok(())
-    }
-    if !origin_matches || !same_site {
+/// Configures a serialized HTTPS origin, normalizing its scheme, host and default port.
+pub fn browser_origin(value: String) -> Result[BrowserOrigin, Error] {
+    let (take text, secure, _) = canonical_origin(value)?
+    if !secure {
         return Error(Rejected)
     }
-    Ok(())
+    Ok(BrowserOrigin(text: take text, kind: Https))
 }
 
-/// A cookie that opens a long-lived response requires same-origin evidence.
+/// Configures an HTTP loopback origin for local development and tests.
+pub fn browser_origin_loopback(value: String) -> Result[BrowserOrigin, Error] {
+    let (take text, secure, loopback) = canonical_origin(value)?
+    if secure || !loopback {
+        return Error(Rejected)
+    }
+    Ok(BrowserOrigin(text: take text, kind: LoopbackHttp))
+}
+
+/// Explicitly opts into trusting a non-loopback HTTP preview origin.
+pub fn browser_origin_http_explicit(value: String) -> Result[BrowserOrigin, Error] {
+    let (take text, secure, loopback) = canonical_origin(value)?
+    if secure || loopback {
+        return Error(Rejected)
+    }
+    Ok(BrowserOrigin(text: take text, kind: ExplicitPreviewHttp))
+}
+
+pub fn origin_text(origin: BrowserOrigin) -> View[String] in origin {
+    view origin.text
+}
+
+pub fn origin_is_secure(origin: BrowserOrigin) -> bool {
+    origin.kind == Https
+}
+
+/// The deployment's primary origin and explicitly trusted cross-origin peers.
+pub opaque type OriginPolicy: shareable + send {
+    primary: BrowserOrigin,
+    extra: List[BrowserOrigin]
+}
+
+pub fn origin_policy(take primary: BrowserOrigin) -> OriginPolicy {
+    OriginPolicy(primary: take primary, extra: list.new())
+}
+
+pub fn origin_policy_with(take primary: BrowserOrigin, take extra: List[BrowserOrigin]) ->
+    OriginPolicy {
+    OriginPolicy(primary: take primary, extra: take extra)
+}
+
+pub fn policy_primary(p: OriginPolicy) -> View[BrowserOrigin] in p {
+    view p.primary
+}
+
+fn ows(raw: Bytes) -> View[Bytes] in raw {
+    let mut start = 0u64
+    let mut end = list.len(raw)
+    while start < end && (raw[start] == b' ' || raw[start] == b'\t') {
+        start += 1
+    }
+    while end > start && (raw[end - 1] == b' ' || raw[end - 1] == b'\t') {
+        end -= 1
+    }
+    list.slice(raw, start, end)
+}
+
+type OriginEvidence: key = Absent | NullOrigin | Primary | Extra | Foreign
+
+fn origin_evidence(req: std.http.Request, policy: OriginPolicy) -> OriginEvidence {
+    let Some(value) = std.http.field(req, b"origin") else {
+        return Absent
+    }
+    if value == b"null" {
+        return NullOrigin
+    }
+    if std.http.origin_matches(req, policy.primary.text) {
+        return Primary
+    }
+    let Ok(raw) = string.from_utf8(clone(value)) else {
+        return Foreign
+    }
+    let Ok((text, _, _)) = canonical_origin(raw) else {
+        return Foreign
+    }
+    if text == policy.primary.text {
+        return Primary
+    }
+    for origin in policy.extra {
+        if text == origin.text {
+            return Extra
+        }
+    }
+    Foreign
+}
+
+fn request_evidence(req: std.http.Request, policy: OriginPolicy) -> Result[(OriginEvidence, Option[
+    String]), Error] {
+    if std.http.field_at(req, b"origin", 1) != None || std.http.field_at(req, b"sec-fetch-site",
+        1) != None {
+        return Error(Rejected)
+    }
+    let origin = origin_evidence(req, policy)
+    let Some(raw) = std.http.field(req, b"sec-fetch-site") else {
+        return Ok((origin, None))
+    }
+    let mut site = string.from_utf8(clone(ows(raw))) ?=> |_| Rejected
+    string.make_ascii_lower(mut site)
+    Ok((origin, Some(take site)))
+}
+
+fn accepts(ok: bool) -> Result[(), Error] {
+    if ok {
+        Ok(())
+    } else {
+        Error(Rejected)
+    }
+}
+
+/// Checks unsafe cookie-bearing HTTP requests against Fetch Metadata and the origin allowlist.
+pub fn check_csrf(req: std.http.Request, policy: OriginPolicy) -> Result[(), Error] {
+    if std.http.field(req, b"cookie") == None {
+        return Ok(())
+    }
+    if std.http.field(req, b"upgrade") != None {
+        return check_stream_csrf(req, policy)
+    }
+    let method = std.http.method(req)
+    if method == b"GET" || method == b"HEAD" || method == b"OPTIONS" {
+        return Ok(())
+    }
+    let (origin, site) = request_evidence(req, policy)?
+    let trusted = origin == Primary || origin == Extra
+    accepts(match site {
+        None => trusted,
+        Some("same-origin") => trusted || origin == Absent || origin == NullOrigin,
+        Some("none") => trusted,
+        Some(_) => origin == Extra,
+    })
+}
+
+/// WebSockets require an explicit origin. Cookie-bearing SSE also requires origin evidence.
+pub fn check_stream_csrf(req: std.http.Request, policy: OriginPolicy) -> Result[(), Error] {
+    let upgrade = std.http.field(req, b"upgrade") != None
+    if !upgrade && std.http.field(req, b"cookie") == None {
+        return Ok(())
+    }
+    let (origin, site) = request_evidence(req, policy)?
+    let trusted = origin == Primary || origin == Extra
+    if upgrade {
+        return accepts(match site {
+            None => trusted,
+            Some("same-origin") => trusted,
+            Some("same-site") => origin == Extra,
+            Some("cross-site") => origin == Extra,
+            Some(_) => false,
+        })
+    }
+    accepts(match site {
+        None => trusted,
+        Some("same-origin") => trusted || origin == Absent && std.http.method(req) == b"GET",
+        Some(_) => false,
+    })
+}
+
+/// Protects an unauthenticated login form even before the browser holds a session cookie.
+pub fn check_login_csrf(req: std.http.Request, policy: OriginPolicy) -> Result[(), Error] {
+    let (origin, site) = request_evidence(req, policy)?
+    if site == Some("same-site") || site == Some("cross-site") {
+        return accepts(origin == Extra)
+    }
+    accepts(origin == Absent || origin == Primary || origin == Extra)
+}
+
+pub fn check_request(req: std.http.Request, origin: BrowserOrigin) -> Result[(), Error] {
+    check_csrf(req, origin_policy(clone(origin)))
+}
+
 pub fn check_stream(req: std.http.Request, origin: BrowserOrigin) -> Result[(), Error] {
-    stream_policy(std.http.method(req), std.http.field(req, b"cookie") != None, std.http.field(req,
-        b"upgrade") != None, std.http.field(req, b"origin") != None, std.http.origin_matches(req,
-        origin.text), one_field(req, b"sec-fetch-site", b"same-origin"))
+    check_stream_csrf(req, origin_policy(clone(origin)))
 }
 
-fn stream_policy(method: Bytes, cookie: bool, upgrade: bool, has_origin: bool, origin_matches: bool,
-    same_site: bool) -> Result[(), Error] {
-    // Browsers omit Origin on a same-origin fetch GET. An upgrade or mutation
-    // always requires it, and a supplied Origin must match exactly.
-    let browser_get = method == b"GET" && !upgrade && !has_origin
-    request_policy(method, cookie, true, origin_matches || browser_get, same_site)
+/// Allowed destinations for a redirect after an authentication operation.
+pub type ReturnToPolicy: shareable + send {
+    allowed_origins: List[BrowserOrigin],
+    allowed_wildcard_bases: List[String],
+    wildcard_secure: bool,
+    max_bytes: u64
+}
+
+pub fn return_to_relative_only() -> ReturnToPolicy {
+    return_to_with_origins(list.new())
+}
+
+pub fn return_to_with_origins(take origins: List[BrowserOrigin]) -> ReturnToPolicy {
+    ReturnToPolicy(allowed_origins: take origins, allowed_wildcard_bases: list.new(),
+        wildcard_secure: true, max_bytes: 1024)
+}
+
+fn unsafe_redirect_byte(byte: u8) -> bool {
+    byte < 32 || byte == 127 || byte == 92
+}
+
+/// Validates a local path or an absolute URL matching an explicit deployment policy.
+pub fn validate_return_to(raw: String, policy: ReturnToPolicy) -> Result[String, Error] {
+    let raw_target = ows(string.as_bytes(raw))
+    let len = list.len(raw_target)
+    if len == 0 || len > policy.max_bytes {
+        return Error(Rejected)
+    }
+    for byte in raw_target {
+        if unsafe_redirect_byte(byte) {
+            return Error(Rejected)
+        }
+    }
+    let target = string.from_utf8(clone(raw_target)) ?=> |_| Rejected
+    let uri = std.uri.parse(target) ?=> |_| Rejected
+    let mut i = 0u64
+    while i < uri.path.end {
+        if raw_target[i] == b'%' && i + 2 < uri.path.end {
+            let Some(hi) = int.ascii_digit(raw_target[i + 1], 16) else {
+                return Error(Rejected)
+            }
+            let Some(lo) = int.ascii_digit(raw_target[i + 2], 16) else {
+                return Error(Rejected)
+            }
+            if unsafe_redirect_byte((hi << 4) | lo) {
+                return Error(Rejected)
+            }
+            i += 3
+        } else {
+            i += 1
+        }
+    }
+    if raw_target[0] == b'/' && uri.host == None && uri.scheme == None {
+        return Ok(take target)
+    }
+    let (canonical, secure, _) = canonical_origin(string.slice(target, 0, uri.path.start))?
+    for origin in policy.allowed_origins {
+        if canonical == origin.text {
+            return Ok(take target)
+        }
+    }
+    let Some(Name(host)) = uri.host else {
+        return Error(Rejected)
+    }
+    let actual_port = std.uri.port_number(target, uri)
+    if secure != policy.wildcard_secure || (secure && actual_port != None && actual_port != Some(
+        443)) {
+        return Error(Rejected)
+    }
+    let mut name = string.from(string.slice(target, host.start, host.end))
+    string.make_ascii_lower(mut name)
+    for base in policy.allowed_wildcard_bases {
+        if let Some(prefix) = std.string.strip_suffix(name, base) {
+            if let Some(label) = std.string.strip_suffix(prefix, ".") {
+                if label != "" && !std.string.contains(label, ".") {
+                    return Ok(take target)
+                }
+            }
+        }
+    }
+    Error(Rejected)
 }

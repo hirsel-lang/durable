@@ -14,6 +14,7 @@ type Purpose: codec =
     | OAuth2(Client)
     | Enroll(String, String, Bytes, u64)
     | Assert(String, String)
+    | OidcFlow(String, String, String, String, Bytes)
 
 type Ceremony: codec {
     origin: store.StoreId,
@@ -66,16 +67,21 @@ fn open_challenge(mut tx: store.Tx, t: Tables, seed: ChallengeSeed, take purpose
     Ok(Challenge(state: clone(seed.state), challenge: take nonce))
 }
 
-fn bound_ceremony(found: Option[Ceremony], origin: store.StoreId, now_ms: u64, browser: String) ->
-    Result[Ceremony, Error] {
+fn ceremony_with_proof(found: Option[Ceremony], origin: store.StoreId, now_ms: u64,
+    proof: ChallengeProof) -> Result[Ceremony, Error] {
     let Some(row) = view found else {
         return Error(Rejected)
     }
-    if row.origin != origin || now_ms >= row.expires_at_ms || string.byte_len(browser) != 43 ||
-        !std.hmac.equal(row.browser_digest, digest_of(browser)) {
+    if row.origin != origin || now_ms >= row.expires_at_ms || !std.hmac.equal(row.browser_digest,
+        proof.browser_digest) {
         return Error(Rejected)
     }
     Ok(clone(row))
+}
+
+fn bound_ceremony(found: Option[Ceremony], origin: store.StoreId, now_ms: u64, browser: String) ->
+    Result[Ceremony, Error] {
+    ceremony_with_proof(found, origin, now_ms, challenge_proof(browser)?)
 }
 
 fn pending(mut tx: store.Tx, t: Tables, state: String, browser: String) -> Result[Ceremony, Error] {
@@ -90,4 +96,63 @@ fn consume(mut tx: store.Tx, t: Tables, state: String) -> Result[(), Error] {
         return Error(Rejected)
     }
     Ok(())
+}
+
+pub const MAX_APP_META_BYTES: u64 = 2048
+
+/// The SHA-256 digest of a verifier. Only this proof belongs in a recorded claim.
+pub opaque type ChallengeProof: codec + send {
+    browser_digest: Bytes
+}
+
+pub fn challenge_proof(browser_cookie: String) -> Result[ChallengeProof, Error] {
+    if string.byte_len(browser_cookie) != 43 {
+        return Error(Rejected)
+    }
+    Ok(ChallengeProof(browser_digest: digest_of(browser_cookie)))
+}
+
+/// The public metadata of a consumed OIDC ceremony.
+pub type ClaimedOidc: codec + send {
+    issuer: String,
+    client_id: String,
+    redirect_uri: String,
+    nonce: String,
+    return_to: String,
+    app_meta: Bytes
+}
+
+/// Records an OIDC ceremony whose issuer keys are managed outside the Store.
+pub fn begin_oidc_flow(mut tx: store.Tx, t: Tables, issuer: String, client_id: String,
+    redirect_uri: String, return_to: String, take app_meta: Bytes, seed: ChallengeSeed,
+    ttl_ms: u64) -> Result[OidcRequest, Error] {
+    if issuer == "" || client_id == "" || redirect_uri == "" || return_to == "" || list.len(
+        app_meta) > MAX_APP_META_BYTES {
+        return Error(Rejected)
+    }
+    let purpose = OidcFlow(clone(issuer), clone(client_id), clone(redirect_uri), clone(return_to),
+        take app_meta)
+    let challenge = open_challenge(mut tx, t, seed, take purpose, ttl_ms)?
+    oidc_request(take challenge, seed)
+}
+
+/// Spends a browser-bound ceremony atomically before any code disclosure.
+pub fn claim_oidc_flow(mut tx: store.Tx, t: Tables, state: String, proof: ChallengeProof,
+    callback_iss: Option[String]) -> Result[ClaimedOidc, Error] {
+    let info = store.info(mut tx)
+    let found = store.fetch(tx, t.ceremonies, state) ?=> |_| Unavailable
+    let row = ceremony_with_proof(found, info.id.store, info.at, proof)?
+    let Ceremony(nonce: take nonce, purpose: take purpose, ..) = take row
+    let OidcFlow(take issuer, take client_id, take redirect_uri, take return_to, take app_meta) =
+        take purpose else {
+        return Error(Rejected)
+    }
+    if let Some(callback) = callback_iss {
+        if callback != issuer {
+            return Error(Rejected)
+        }
+    }
+    consume(mut tx, t, state)?
+    Ok(ClaimedOidc(issuer: take issuer, client_id: take client_id, redirect_uri: take redirect_uri,
+        nonce: take nonce, return_to: take return_to, app_meta: take app_meta))
 }

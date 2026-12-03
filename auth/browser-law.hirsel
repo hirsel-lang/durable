@@ -1,50 +1,16 @@
 @test
-fn cookie_origin_policy() -> Result[(), ()] {
-    if let Ok(_) = request_policy(b"GET", true, true, false, false) {
-        fail("cookie upgrade requires matching origin")
-    }
-    if let Ok(_) = request_policy(b"POST", true, false, false, true) {
-        fail("missing or mismatched origin")
-    }
-    if let Ok(_) = request_policy(b"POST", true, false, true, false) {
-        fail("missing or mismatched fetch site")
-    }
-    let _ = result.unwrap(request_policy(b"GET", true, false, false, false))
-    let _ = result.unwrap(request_policy(b"POST", true, false, true, true))
-    let _ = result.unwrap(request_policy(b"GET", true, true, true, true))
-    Ok(())
-}
-
-@test
-fn browser_stream_get() -> Result[(), ()] {
-    if let Error(_) = stream_policy(b"GET", true, false, false, false, true) {
-        fail("same-origin browser GET without Origin must open")
-    }
-    if let Ok(_) = stream_policy(b"GET", true, false, true, false, true) {
-        fail("mismatched Origin on stream")
-    }
-    if let Ok(_) = stream_policy(b"GET", true, true, false, false, true) {
-        fail("upgrade without Origin")
-    }
-    if let Ok(_) = stream_policy(b"GET", true, false, false, false, false) {
-        fail("stream without same-origin evidence")
-    }
-    Ok(())
-}
-
-@test
 fn loopback_browser_origin() -> Result[(), ()] {
-    for value in["http://127.0.0.1:8080", "http://localhost:3000", "http://[::1]:8080"] {
+    for value in ["http://127.0.0.1:8080", "http://localhost:3000", "http://[::1]:8080"] {
         let Error(Rejected) = browser_origin(value) else {
             fail("HTTPS constructor accepted a loopback HTTP origin")
         }
     }
-    for value in["http://127.0.0.1", "http://127.0.0.1:8080", "http://localhost",
+    for value in ["http://127.0.0.1", "http://127.0.0.1:8080", "http://localhost",
         "http://localhost:3000", "http://[::1]", "http://[::1]:8080", "HtTp://LOCALHOST:1",
         "http://localhost:65535"] {
         let _ = result.unwrap(browser_origin_loopback(value))
     }
-    for value in["https://localhost", "http://example.com", "http://localhost.evil.com",
+    for value in ["https://localhost", "http://example.com", "http://localhost.evil.com",
         "http://127.0.0.1.evil.com", "http://127.0.0.2:8080", "http://0.0.0.0:8080",
         "http://[::ffff:127.0.0.1]", "http://[0:0:0:0:0:0:0:1]", "http://localhost.",
         "http://127.1", "http://2130706433", "http://%6cocalhost", "http://127.0.0.1:8080/",
@@ -67,82 +33,223 @@ type BrowserLawServer: send {
     listener: Listener,
     clock: Clock,
     tasks: Tasks,
-    origin: BrowserOrigin,
+    policy: OriginPolicy,
     stop: Receiver[u64]
 }
 
 fn browser_law_route(req: std.http.Request, _scratch: Region, mut _reply: std.http.Responder,
-    origin: BrowserOrigin) -> Result[std.http.Outcome, std.http.HandlerError] {
-    let decision = if std.http.method(req) == b"POST" {
-        check_request(req, origin)
-    } else {
-        check_stream(req, origin)
+    policy: OriginPolicy) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let decision = match std.http.path(req) {
+        b"/stream" => check_stream_csrf(req, policy),
+        b"/single" => check_request(req, policy_primary(policy)),
+        b"/single-stream" => check_stream(req, policy_primary(policy)),
+        b"/login" => check_login_csrf(req, policy),
+        _ => check_csrf(req, policy),
     }
     match decision {
         Ok(()) => std.http.empty_reply(204, true),
         Error(Rejected) => std.http.empty_reply(403, true),
-        Error(_) => fail("unexpected auth error")
+        Error(_) => fail("unexpected auth error"),
     }
 }
 
 fn serve_browser_law(take job: BrowserLawServer) waits {
-    let BrowserLawServer(listener: take listener, clock, tasks, origin: take origin,
+    let BrowserLawServer(listener: take listener, clock: clock, tasks: tasks, policy: take policy,
         stop: take stop) = take job
-    let mut routes: std.router.Builder[BrowserOrigin] = std.router.builder()
+    let mut routes: std.router.Builder[OriginPolicy] = std.router.builder()
     result.unwrap(std.router.add(mut routes, "POST", "/", std.router.raw(browser_law_route)))
-    result.unwrap(std.router.add(mut routes, "GET", "/", std.router.raw(browser_law_route)))
+    result.unwrap(std.router.add(mut routes, "POST", "/login", std.router.raw(browser_law_route)))
+    result.unwrap(std.router.add(mut routes, "GET", "/stream", std.router.raw(browser_law_route)))
+    result.unwrap(std.router.add(mut routes, "GET", "/single", std.router.raw(browser_law_route)))
+    result.unwrap(std.router.add(mut routes, "POST", "/single", std.router.raw(browser_law_route)))
+    result.unwrap(
+        std.router.add(mut routes, "GET", "/single-stream", std.router.raw(browser_law_route)))
     let mut sockets: List[Listener] = list.with_capacity(1)
     list.push(mut sockets, take listener)
     let (errors, _) = provide.stderr(bytes 0, None)
     result.unwrap(std.http.serve_with_stop(Listeners(take sockets), clock, tasks, errors,
-        std.http.defaults(), result.unwrap(std.router.build(take routes)), take origin, take stop))
+        std.http.defaults(), result.unwrap(std.router.build(take routes)), take policy, take stop))
 }
 
-fn browser_law_status(n: Net, c: Clock, addr: Addr, method: String, origin: Option[Bytes],
-    duplicate: bool, site: Bytes) -> u16 waits {
-    let mut headers: List[std.http_client.Header] = list.with_capacity(4)
-    list.push(mut headers, std.http_client.Header(name: "Cookie", value: Public(b"session=test")))
-    list.push(mut headers, std.http_client.Header(name: "Sec-Fetch-Site", value: Public(clone(
-        site))))
-    if let Some(value) = origin {
-        list.push(mut headers, std.http_client.Header(name: "Origin", value: Public(clone(value))))
-        if duplicate {
-            list.push(mut headers, std.http_client.Header(name: "Origin", value: Public(clone(
-                value))))
-        }
+fn browser_law_start(n: Net, c: Clock, tasks: Tasks, take policy: OriginPolicy) -> (Addr, Sender[
+    u64], Task[()]) waits {
+    let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let (stop, ending): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let server = task.spawn(tasks, bytes 33554432, BrowserLawServer(listener: take listener,
+        clock: c, tasks: tasks, policy: take policy, stop: take ending), serve_browser_law)
+    (addr, stop, take server)
+}
+
+fn browser_law_status(n: Net, c: Clock, addr: Addr, method: String, path: String, fields: List[(
+    String, Bytes)]) -> u16 waits {
+    let mut headers: List[std.http_client.Header] = list.with_capacity(list.len(fields))
+    for (name, value) in fields {
+        list.push(mut headers,
+            std.http_client.Header(name: clone(name), value: Public(clone(value))))
     }
-    let req = std.http_client.Request(method: clone(method), target: "/", headers: take headers,
-        body: Fixed(0))
+    let req = std.http_client.Request(method: clone(method), target: clone(path),
+        headers: take headers, body: Fixed(0))
     let until = std.clock.deadline_after_ms(host.mono_ns(c), 4000)
-    let mut client = result.unwrap(std.http_client.dial(n, addr, "localhost:3000", c, req, until))
+    let mut client = result.unwrap(std.http_client.dial(n, addr, "localhost", c, req, until))
     result.unwrap(std.http_client.finish_request(mut client, 4096))
     let status = std.http_client.status(std.http_client.head(client))
     std.http_client.close(take client)
     status
 }
 
-@test
-fn loopback_browser_checks(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
-    let origin = result.unwrap(browser_origin_loopback("hTTp://LOCALHOST:3000"))
-    let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
-    let (stop, ending): (Sender[u64], Receiver[u64]) = channel.new(1)
-    let server = task.spawn(tasks, bytes 33554432, BrowserLawServer(listener: take listener,
-        clock: c, tasks, origin: take origin, stop: take ending), serve_browser_law)
-    let exact = Some(b"http://localhost:3000")
-    for method in["POST", "GET"] {
-        assert(browser_law_status(n, c, addr, method, exact, false, b"same-origin") == 204)
-        assert(browser_law_status(n, c, addr, method, exact, true, b"same-origin") == 403)
-        assert(browser_law_status(n, c, addr, method, exact, false, b"cross-site") == 403)
-        for other in[b"http://localhost:3001", b"http://localhost", b"https://localhost:3000",
-            b"http://example.com:3000", b"http://127.0.0.1:3000"] {
-            assert(browser_law_status(n, c, addr, method, Some(clone(other)), false,
-                b"same-origin") == 403)
-        }
-    }
-    assert(browser_law_status(n, c, addr, "POST", None, false, b"same-origin") == 403)
-    assert(browser_law_status(n, c, addr, "GET", None, false, b"same-origin") == 204)
+fn browser_law_stop(c: Clock, stop: Sender[u64], take server: Task[()]) waits {
     let until = std.clock.deadline_after_ms(host.mono_ns(c), 4000)
     result.unwrap(channel.send(stop, until))
     result.unwrap(task.join(take server))
+}
+
+@test
+fn law_csrf_prod_tailnet_loopback_and_nipio_origins(n: Net, c: Clock, tasks: Tasks) -> Result[(),
+    ()] waits {
+    let prod = result.unwrap(browser_origin("https://app.example"))
+    let tail = result.unwrap(browser_origin("https://app.tailnet.example:8455"))
+    let loopback = result.unwrap(browser_origin_loopback("http://localhost:3000"))
+    let preview = result.unwrap(browser_origin_http_explicit("http://192.0.2.1.nip.io:8456"))
+    let cases = [(take prod, b"HTTPS://APP.EXAMPLE:443", b"https://app.example:9999",
+        b"http://app.example"), (take tail, b"https://app.tailnet.example:8455",
+        b"https://app.tailnet.example:9999", b"http://app.tailnet.example:8455"), (take loopback,
+        b"http://localhost:3000", b"http://localhost:9999", b"https://localhost:3000"), (
+        take preview, b"http://192.0.2.1.nip.io:8456", b"http://192.0.2.1.nip.io:9999",
+        b"https://192.0.2.1.nip.io:8456")]
+    for (origin, good, wrong_port, wrong_scheme) in cases {
+        let (addr, stop, take server) = browser_law_start(n, c, tasks, origin_policy(clone(origin)))
+        assert(browser_law_status(n, c, addr, "POST", "/", [("Cookie", b"session=x"), ("Origin",
+            clone(good))]) == 204)
+        let denied: List[Bytes] = [clone(wrong_port), clone(wrong_scheme), b"https://evil.example"]
+        for bad in denied {
+            assert(browser_law_status(n, c, addr, "POST", "/", [("Cookie", b"session=x"), ("Origin",
+                clone(bad))]) == 403)
+        }
+        assert(browser_law_status(n, c, addr, "POST", "/", [("Cookie", b"session=x")]) == 403)
+        assert(browser_law_status(n, c, addr, "POST", "/", [("Cookie", b"session=x"), ("Origin",
+            clone(good)), ("Origin", clone(good))]) == 403)
+        assert(browser_law_status(n, c, addr, "POST", "/", [("Cookie", b"session=x"), (
+            "Sec-Fetch-Site", b"same-origin"), ("Sec-Fetch-Site", b"same-origin")]) == 403)
+        browser_law_stop(c, stop, take server)
+    }
+    Ok(())
+}
+
+@test
+fn law_csrf_no_referrer_origin_null_and_same_site_reject(n: Net, c: Clock, tasks: Tasks) -> Result[
+    (), ()] waits {
+    let origin = result.unwrap(browser_origin("https://app.example"))
+    let extra = result.unwrap(browser_origin("https://other.example"))
+    let (addr, stop, take server) = browser_law_start(n, c, tasks, origin_policy_with(take origin, [
+        take extra]))
+    for (site, received, status) in [(b" Same-Origin ", b"null", 204u16), (b"same-origin",
+        b"https://evil.example", 403u16), (b"same-site", b"https://app.example", 403u16), (
+        b"same-site", b"https://other.example", 204u16), (b"cross-site", b"https://evil.example",
+        403u16)] {
+        assert(browser_law_status(n, c, addr, "POST", "/", [("Cookie", b"session=x"), ("Origin",
+            clone(received)), ("Sec-Fetch-Site", clone(site))]) == status)
+    }
+    assert(browser_law_status(n, c, addr, "POST", "/", [("Cookie", b"session=x"), ("Origin",
+        b"https://app.example")]) == 204)
+    browser_law_stop(c, stop, take server)
+    Ok(())
+}
+
+@test
+fn law_csrf_stream_sse_ws_and_login_form(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let origin = result.unwrap(browser_origin_loopback("http://localhost:3000"))
+    let (addr, stop, take server) = browser_law_start(n, c, tasks, origin_policy(take origin))
+    assert(browser_law_status(n, c, addr, "GET", "/stream", [("Cookie", b"session=x"), (
+        "Sec-Fetch-Site", b"same-origin")]) == 204)
+    assert(browser_law_status(n, c, addr, "GET", "/stream", [("Cookie", b"session=x"), (
+        "Sec-Fetch-Site", b"same-origin"), ("Origin", b"http://localhost:3001")]) == 403)
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 4000))
+    let (take reader, take writer) = net.split(result.unwrap(host.connect(n, addr, until)))
+    let mut read = take reader
+    let mut write = take writer
+    let upgrade =
+        b"GET /stream HTTP/1.1\r\nHost: localhost\r\nCookie: session=x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-Fetch-Site: same-origin\r\n\r\n"
+    let mut offset = 0u64
+    while offset < list.len(upgrade) {
+        let sent = result.unwrap(
+            host.send_pair(mut write, list.slice(upgrade, offset, list.len(upgrade)), b"", until))
+        assert(sent > 0)
+        offset += sent
+    }
+    let mut status: Bytes = list.new()
+    assert(result.unwrap(std.net.read_exact(mut read, mut status, 12, until)))
+    assert(status == b"HTTP/1.1 403")
+    assert(browser_law_status(n, c, addr, "POST", "/login", [("Sec-Fetch-Site", b"cross-site"), (
+        "Sec-Fetch-Mode", b"navigate")]) == 403)
+    browser_law_stop(c, stop, take server)
+    Ok(())
+}
+
+@test
+fn law_return_to_open_redirect_matrix() -> Result[(), ()] {
+    let apex = result.unwrap(browser_origin("https://apex.test"))
+    let mut policy = return_to_with_origins([take apex])
+    policy.allowed_wildcard_bases = ["boards.test"]
+    for good in ["/w/doc", "/invite/slug/code?x=1", "https://apex.test/",
+        "https://a.boards.test/"] {
+        assert(result.unwrap(validate_return_to(good, policy)) == good)
+    }
+    for bad in ["//evil.com", "/\\evil.com", "/%5cevil.com", "/a%0d%0aSet-Cookie:x",
+        "https://user@apex.test/", "javascript:alert(1)", "https://a.b.boards.test/",
+        "https://apex.test:9999/", "https://a.boards.test:9999/", "https://a.notboards.test/"] {
+        let Error(Rejected) = validate_return_to(bad, policy) else {
+            fail("return target escaped the configured policy")
+        }
+    }
+    let mut long = string.from("/")
+    string.push_repeat(mut long, "a", 1024)
+    let Error(Rejected) = validate_return_to(long, policy) else {
+        fail("oversized return target accepted")
+    }
+    Ok(())
+}
+
+@test
+fn cookie_origin_policy(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let (addr, stop, take server) = browser_law_start(n, c, tasks,
+        origin_policy(result.unwrap(browser_origin("https://app.example"))))
+    let cookie: List[(String, Bytes)] = [("Cookie", b"session=x")]
+    assert(browser_law_status(n, c, addr, "GET", "/single", cookie) == 204)
+    assert(browser_law_status(n, c, addr, "POST", "/single", []) == 204)
+    assert(browser_law_status(n, c, addr, "POST", "/single", cookie) == 403)
+    browser_law_stop(c, stop, take server)
+    Ok(())
+}
+
+@test
+fn browser_stream_get(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let (addr, stop, take server) = browser_law_start(n, c, tasks,
+        origin_policy(result.unwrap(browser_origin("https://app.example"))))
+    assert(browser_law_status(n, c, addr, "GET", "/single-stream", [("Cookie", b"session=x"), (
+        "Sec-Fetch-Site", b"same-origin")]) == 204)
+    assert(browser_law_status(n, c, addr, "GET", "/single-stream", [("Cookie", b"session=x")]) ==
+        403)
+    assert(browser_law_status(n, c, addr, "GET", "/single-stream", [("Cookie", b"session=x"), (
+        "Origin", b"https://evil.example"), ("Sec-Fetch-Site", b"same-origin")]) == 403)
+    browser_law_stop(c, stop, take server)
+    Ok(())
+}
+
+@test
+fn loopback_browser_checks(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let policy = origin_policy(result.unwrap(browser_origin_loopback("hTTp://LOCALHOST:3000")))
+    let (addr, stop, take server) = browser_law_start(n, c, tasks, take policy)
+    for (method, path) in [("POST", "/single"), ("GET", "/single-stream")] {
+        assert(browser_law_status(n, c, addr, method, path, [("Cookie", b"session=x"), ("Origin",
+            b"http://localhost:3000"), ("Sec-Fetch-Site", b"same-origin")]) == 204)
+        for bad in [b"http://localhost:3001", b"http://localhost", b"https://localhost:3000",
+            b"http://example.com:3000", b"http://127.0.0.1:3000"] {
+            assert(browser_law_status(n, c, addr, method, path, [("Cookie", b"session=x"), (
+                "Origin", clone(bad)), ("Sec-Fetch-Site", b"same-origin")]) == 403)
+        }
+        assert(browser_law_status(n, c, addr, method, path, [("Cookie", b"session=x"), ("Origin",
+            b"http://localhost:3000"), ("Sec-Fetch-Site", b"cross-site")]) == 403)
+    }
+    browser_law_stop(c, stop, take server)
     Ok(())
 }

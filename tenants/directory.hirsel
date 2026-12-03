@@ -57,8 +57,8 @@ pub fn declare(mut d: store.Declare, label: String) -> Result[Directory, Error] 
     string.push(mut table, ".slugs")
     let aliases = store.declare_table(mut d, table, std.codec.key_string(),
         std.codec.of_bytes()) ?=> Store
-    Ok(Directory(name: clone(label), rows: take rows, slugs: store.finish(mut d,
-        take aliases) ?=> Store))
+    Ok(Directory(name: clone(label), rows: take rows,
+        slugs: store.finish(mut d, take aliases) ?=> Store))
 }
 
 pub fn name(dir: Directory) -> String {
@@ -140,8 +140,8 @@ pkg fn moved(mut tx: store.Tx, dir: Directory, id: Bytes, epoch: u32, template: 
             let _ = apply(mut tx, dir, id, Refused(epoch, Gone))?
             return Ok(())
         },
-        Some(why) => (clone(saved.template), Some(Unmoved(template: clone(template), refused: clone(
-            why)))),
+        Some(why) => (clone(saved.template), Some(
+            Unmoved(template: clone(template), refused: clone(why)))),
     }
     store.put(mut tx, dir.rows, id, Row(entry: clone(saved.entry), seed: clone(saved.seed),
         template: take held, unmoved: take unmoved)) ?=> Store

@@ -1,64 +1,100 @@
-# hirsel.lock: written by hirsel; do not edit.
-version = 2
-
-[[package]]
-id = "hirsel.ai/auth@1"
-version = "1.0.0"
-source = "member:auth"
-edges = ["hirsel.ai/effect@1", "runner@1", "std@1", "store@1"]
-
-[[package]]
-id = "hirsel.ai/coordination@1"
-version = "1.0.0"
-source = "member:coordination"
-edges = ["hirsel.ai/effect@1", "hirsel.ai/inbox@1", "jwtbind@1", "reservation@1", "runner@1", "std@1", "store@1"]
-
-[[package]]
-id = "hirsel.ai/effect@1"
-version = "1.0.0"
-source = "member:effect"
-edges = ["runner@1", "std@1", "store@1"]
-
-[[package]]
-id = "hirsel.ai/h2@4"
-version = "4.1.0"
-root = "sha256:bbf14fdc411a7a8e23323dfe9fb83a2794f6dda7efd66c0d4e1f439f31a977fc"
-source = "via:runner@1"
-edges = ["std@1"]
-
-[[package]]
-id = "hirsel.ai/inbox@1"
-version = "1.0.0"
-source = "member:inbox"
-edges = ["hirsel.ai/effect@1", "runner@1", "std@1", "store@1"]
-
-[[package]]
-id = "hirsel.ai/tenants@1"
-version = "1.0.0"
-source = "member:tenants"
-edges = ["runner@1", "std@1", "store@1"]
-
-[[package]]
-id = "jwtbind@1"
-source = "toolchain"
-edges = ["runner@1", "std@1", "store@1"]
-
-[[package]]
-id = "reservation@1"
-source = "toolchain"
-edges = ["std@1"]
-
-[[package]]
-id = "runner@1"
-source = "toolchain"
-edges = ["hirsel.ai/h2@4", "std@1", "store@1"]
-
-[[package]]
-id = "std@1"
-source = "toolchain"
-edges = []
-
-[[package]]
-id = "store@1"
-source = "toolchain"
-edges = ["std@1"]
+// hirsel.lock: written by hirsel; do not edit.
+pkg_v1.Lock(
+    packages: [
+        ("hirsel.ai/auth@1", LockRow(
+            kind: Member(
+                version: "1.1.0",
+                dir: "auth",
+            ),
+            edges: ["hirsel.ai/effect@1", "runner@1", "std@1", "store@1"],
+        )),
+        ("hirsel.ai/aws_sigv4@1", LockRow(
+            kind: Published(
+                version: "1.0.0",
+                root: "sha256:5ea699bda9694b417e0ba06d675cb8fd9b834f01cafc996da340643841405765",
+                source: Via("hirsel.ai/s3@1"),
+            ),
+            edges: ["std@1"],
+        )),
+        ("hirsel.ai/coordination@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "coordination",
+            ),
+            edges: ["hirsel.ai/effect@1", "hirsel.ai/inbox@1", "jwtbind@1", "reservation@1", "runner@1", "std@1", "store@1"],
+        )),
+        ("hirsel.ai/effect@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "effect",
+            ),
+            edges: ["runner@1", "std@1", "store@1"],
+        )),
+        ("hirsel.ai/h2@4", LockRow(
+            kind: Published(
+                version: "4.1.0",
+                root: "sha256:b3b55c8baecd749f0e6bcdafbe767e5c0ff52d2c9ef13643b3e44547da0c4915",
+                source: Via("runner@1"),
+            ),
+            edges: ["std@1"],
+        )),
+        ("hirsel.ai/h3@1", LockRow(
+            kind: Published(
+                version: "1.0.0",
+                root: "sha256:58ec4f421318afbed74bac79ecc203c318e3b6614565256cfd2f890a4f1a0389",
+                source: Via("runner@1"),
+            ),
+            edges: ["hirsel.ai/quic@1", "std@1"],
+        )),
+        ("hirsel.ai/inbox@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "inbox",
+            ),
+            edges: ["hirsel.ai/effect@1", "runner@1", "std@1", "store@1"],
+        )),
+        ("hirsel.ai/quic@1", LockRow(
+            kind: Published(
+                version: "1.0.0",
+                root: "sha256:f1b60d02e9a3874f15867df797332a12624b96b4da204a1ce30ee51bddce1939",
+                source: Via("hirsel.ai/h3@1"),
+            ),
+            edges: ["std@1"],
+        )),
+        ("hirsel.ai/s3@1", LockRow(
+            kind: Published(
+                version: "1.0.0",
+                root: "sha256:d28143523c578e613d1db7f6815b1108861d7dec119a9806fd61cb231569487e",
+                source: Via("runner@1"),
+            ),
+            edges: ["hirsel.ai/aws_sigv4@1", "std@1"],
+        )),
+        ("hirsel.ai/tenants@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "tenants",
+            ),
+            edges: ["runner@1", "std@1", "store@1"],
+        )),
+        ("jwtbind@1", LockRow(
+            kind: Toolchain,
+            edges: ["runner@1", "std@1", "store@1"],
+        )),
+        ("reservation@1", LockRow(
+            kind: Toolchain,
+            edges: ["std@1"],
+        )),
+        ("runner@1", LockRow(
+            kind: Toolchain,
+            edges: ["hirsel.ai/h2@4", "hirsel.ai/h3@1", "hirsel.ai/quic@1", "hirsel.ai/s3@1", "std@1", "store@1"],
+        )),
+        ("std@1", LockRow(
+            kind: Toolchain,
+            edges: [],
+        )),
+        ("store@1", LockRow(
+            kind: Toolchain,
+            edges: ["hirsel.ai/s3@1", "std@1"],
+        )),
+    ],
+)

@@ -1,0 +1,147 @@
+/// Automatic security prefixes or an explicitly configured wire name.
+pub type CookiePrefix: codec + key + send = Auto | Exact
+
+pub type CookieSpec: shareable + send {
+    name: String,
+    path: String,
+    secure: bool,
+    same_site: std.http_cookie.SameSite,
+    prefix: CookiePrefix
+}
+
+/// A host-only session cookie scoped to the entire origin.
+pub fn session_cookie(take name: String, secure: bool) -> CookieSpec {
+    CookieSpec(name: take name, path: "/", secure: secure, same_site: Lax, prefix: Auto)
+}
+
+/// A host-only pre-authentication cookie scoped to the authentication routes.
+pub fn preauth_cookie(take name: String, secure: bool) -> CookieSpec {
+    CookieSpec(name: take name, path: "/auth", secure: secure, same_site: Lax, prefix: Auto)
+}
+
+pub fn exact_cookie(take name: String, take path: String, secure: bool,
+    same_site: std.http_cookie.SameSite) -> CookieSpec {
+    CookieSpec(name: take name, path: take path, secure: secure, same_site: same_site,
+        prefix: Exact)
+}
+
+pub fn wire_name(spec: CookieSpec) -> String {
+    if spec.prefix == Exact || !spec.secure {
+        return clone(spec.name)
+    }
+    let mut name = string.from(if spec.path == "/" {
+        "__Host-"
+    } else {
+        "__Secure-"
+    })
+    string.push(mut name, spec.name)
+    take name
+}
+
+pub type CookieReadError: codec + key + send = Missing | Malformed | DuplicateName
+
+/// HTTP/2 can split Cookie across fields. A duplicate target name is ambiguous regardless of
+/// which field carries it.
+pub fn read_cookie(req: std.http.Request, spec: CookieSpec) -> Result[String, CookieReadError] {
+    let name = wire_name(spec)
+    let mut found: Option[String] = None
+    let mut pairs: List[std.http_cookie.Pair] = list.new()
+    let mut index = 0u64
+    while let Some(field) = std.http.field_at(req, b"cookie", index) {
+        std.http_cookie.parse_cookie(mut pairs, field, list.len(field)) ?=> |_| Malformed
+        for pair in pairs {
+            if list.slice(field, pair.name.start, pair.name.end) != string.as_bytes(name) {
+                continue
+            }
+            if found != None {
+                return Error(DuplicateName)
+            }
+            let start = pair.value.start
+            let end = pair.value.end
+            let value = if end > start && field[start] == b'"' {
+                list.slice(field, start + 1, end - 1)
+            } else {
+                list.slice(field, start, end)
+            }
+            found = Some(string.from_utf8(clone(value)) ?=> |_| Malformed)
+        }
+        index += 1
+    }
+    let Some(take value) = take found else {
+        return Error(Missing)
+    }
+    Ok(take value)
+}
+
+pub fn cookie_value(req: std.http.Request, spec: CookieSpec) -> Option[String] {
+    match read_cookie(req, spec) {
+        Ok(take value) => Some(take value),
+        Error(_) => None,
+    }
+}
+
+fn format_cookie(spec: CookieSpec, value: String, max_age_s: i64, expires: Option[
+    std.time.Timestamp]) -> Result[Bytes, auth.Error] {
+    let name = wire_name(spec)
+    if spec.name == "" || !std.string.starts_with(spec.path, "/") || (!spec.secure &&
+        (spec.same_site == SameSiteNone || std.string.starts_with(name, "__Secure-") ||
+        std.string.starts_with(name, "__Host-"))) || (std.string.starts_with(name, "__Host-") &&
+        spec.path != "/") {
+        return Error(Rejected)
+    }
+    let mut out: Bytes = list.new()
+    std.http_cookie.write_set_cookie(mut out, string.as_bytes(name), string.as_bytes(value), None,
+        Some(clone(string.as_bytes(spec.path))), expires, Some(max_age_s), spec.secure, true,
+        Some(spec.same_site)) ?=> |_| Rejected
+    Ok(take out)
+}
+
+pub fn format_set_cookie(spec: CookieSpec, value: String, max_age_s: i64) -> Result[Bytes,
+    auth.Error] {
+    if max_age_s <= 0 {
+        return Error(Rejected)
+    }
+    format_cookie(spec, value, max_age_s, None)
+}
+
+pub fn format_clear_cookie(spec: CookieSpec) -> Result[Bytes, auth.Error] {
+    format_cookie(spec, "", 0, std.time.from_unix(0, 0))
+}
+
+/// Credentials and authentication responses must stay out of shared caches.
+pub fn no_store(mut resp: std.http.Response) -> Result[(), auth.Error] {
+    std.http.header(mut resp, b"Cache-Control", b"no-store") ?=> |_| Rejected
+    Ok(())
+}
+
+pub fn set_cookie(mut resp: std.http.Response, spec: CookieSpec, value: String, max_age_s: i64) ->
+    Result[(), auth.Error] {
+    let wire = format_set_cookie(spec, value, max_age_s)?
+    std.http.header(mut resp, b"Set-Cookie", take wire) ?=> |_| Rejected
+    no_store(mut resp)
+}
+
+pub fn clear_cookie(mut resp: std.http.Response, spec: CookieSpec) -> Result[(), auth.Error] {
+    let value = format_clear_cookie(spec)?
+    std.http.header(mut resp, b"Set-Cookie", take value) ?=> |_| Rejected
+    no_store(mut resp)
+}
+
+/// 302 and 303 let the browser navigate without replaying a credential-bearing POST.
+pub fn redirect_no_store(status: u16, take location: String) -> Result[std.http.Response,
+    auth.Error] {
+    if status != 302 && status != 303 || location == "" {
+        return Error(Rejected)
+    }
+    for byte in string.as_bytes(location) {
+        if byte < 32 || byte == 127 {
+            return Error(Rejected)
+        }
+    }
+    let mut resp = std.http.response(status, b"", false) ?=> |_| Rejected
+    std.http.header(mut resp, b"Location", string.into_bytes(take location)) ?=> |_| Rejected
+    std.http.header(mut resp, b"Referrer-Policy", b"no-referrer") ?=> |_| Rejected
+    std.http.header(mut resp, b"X-Content-Type-Options", b"nosniff") ?=> |_| Rejected
+    no_store(mut resp)?
+    Ok(take resp)
+}

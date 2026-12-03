@@ -9,8 +9,8 @@ pub fn relying_party(rp_id: String, origin: BrowserOrigin) -> Result[RelyingPart
     let Some(Name(host)) = parsed.host else {
         return Error(Rejected)
     }
-    if !std.string.starts_with(origin.text, "https://") || rp_id == "" || string.slice(origin.text,
-        host.start, host.end) != rp_id {
+    if !origin_is_secure(origin) || rp_id == "" || string.slice(origin.text, host.start,
+        host.end) != rp_id {
         return Error(Rejected)
     }
     Ok(RelyingParty(rp_id: clone(rp_id), origin: clone(origin)))
@@ -32,8 +32,8 @@ pub fn begin_registration(mut tx: store.Tx, t: Tables, rp: RelyingParty, proof: 
         return Error(Rejected)
     }
     let generation = credential_generation(tx, t, rp.rp_id, handle)?
-    open_challenge(mut tx, t, seed, Enroll(clone(rp.rp_id), clone(rp.origin.text), clone(handle),
-        generation), ttl_ms)
+    open_challenge(mut tx, t, seed,
+        Enroll(clone(rp.rp_id), clone(rp.origin.text), clone(handle), generation), ttl_ms)
 }
 
 pub fn begin_assertion(mut tx: store.Tx, t: Tables, rp: RelyingParty, seed: ChallengeSeed,

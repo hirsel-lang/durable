@@ -29,8 +29,8 @@ fn client_bytes(kind: String, challenge: String, origin: String) -> Bytes {
 }
 
 fn site() -> auth.RelyingParty {
-    result.unwrap(auth.relying_party("client.test", result.unwrap(auth.browser_origin(
-        "https://client.test"))))
+    result.unwrap(auth.relying_party("client.test",
+        result.unwrap(auth.browser_origin("https://client.test"))))
 }
 
 type RegisterInput {
@@ -118,8 +118,8 @@ fn check_vectors(mut tx: store.Tx, env: AssertionInput) -> Result[(), auth.Error
 }
 
 fn passkey(c: Clock, r: Random, ed: bool) -> Result[(), store.Error] waits {
-    let mut db = result.unwrap(store.memory(c, r, store.writer_opening(Memory, 268435456,
-        store.default_settings())))
+    let mut db = result.unwrap(
+        store.memory(c, r, store.writer_opening(Memory, 268435456, store.default_settings())))
     let t = store.bind_declaration(mut db, Migrate, auth.declare)?
     let (take cookie, take registration) = auth.fresh(r)
     let (take browser, take first) = auth.fresh_challenge(r)
@@ -168,8 +168,8 @@ fn passkey(c: Clock, r: Random, ed: bool) -> Result[(), store.Error] waits {
     list.push(mut invalid, assertion(r, ed, nonce, "https://client.test", "client.test", 1, 1))
     list.push(mut invalid, assertion(r, ed, nonce, "https://client.test", "client.test", 4, 1))
     let valid = assertion(r, ed, nonce, "https://client.test", "client.test", 5, 1)
-    let vectors = AssertionInput(t: clone(t), browser: take second_browser, state: clone(
-        request.value.state), id: clone(id), invalid: take invalid, valid: take valid)
+    let vectors = AssertionInput(t: clone(t), browser: take second_browser,
+        state: clone(request.value.state), id: clone(id), invalid: take invalid, valid: take valid)
     let verified = store.run(mut db, None, vectors, check_vectors)?
     let Committed(_) = verified else {
         fail("valid UV assertion")

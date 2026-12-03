@@ -27,18 +27,20 @@ fn start_producer(dir: Dir, c: Clock, random: Random, tasks: Tasks, n: Net, outs
         mint_steps: runner.DEFAULT_STEPS)
     let mut entries = runner.triggers.empty_entries()
     result.unwrap(delivery.allow(mut entries, targets()))
-    let drive = runner.TriggerConfig(entries: take entries, author: store.Caller(issuer: 0,
-        subject: b"supervisor"))
+    let drive = runner.TriggerConfig(entries: take entries,
+        author: store.Caller(issuer: 0, subject: b"supervisor"))
     let grants: runner.Grants[Seed, Producer, AttemptLink] = runner.Grants(attempt: Some(take auth),
         call: None, claim: None, bind: None)
     let cfg: runner.PlaceConfig[Seed, Producer, AttemptLink, ()] = runner.PlaceConfig(startup: None,
         backing: runner.disk_backing(dir), sizes: settings().settings, selection: Reopen,
-        place: code.describe(producer_register), n_place: 4194304, schema: code.describe(
-        producer_schema), session: runner.wire_defaults(65536u64, std.http_origin.native_origin()),
-        max_sessions: 1u64, proxies: list.new(), publisher_bytes: Some(8388608), listen: Network(
-        std.net.localhost(0u16)), net: n, tasks, clock: c, random, telemetry: trace_sink,
-        stop: runner.Stop(lag_ms: 1u64, grace_ms: 2000u64), wire: None, grants: Some(take grants),
-        triggers: Some(take drive), idle: None, http: None, members: None)
+        place: code.describe(producer_register), n_place: 4194304,
+        schema: code.describe(producer_schema),
+        session: runner.wire_defaults(65536u64, std.http_origin.native_origin()),
+        max_sessions: 1u64, proxies: list.new(), publisher_bytes: Some(8388608),
+        listen: Network(std.net.localhost(0u16)), net: n, tasks, clock: c, random,
+        telemetry: trace_sink, stop: runner.Stop(lag_ms: 1u64, grace_ms: 2000u64), wire: None,
+        grants: Some(take grants), triggers: Some(take drive), idle: None, http: None,
+        members: None)
     let Server(stop: take stop, head: take run, ..) = start_place(take cfg)
     ProducerHostRun(stop: take stop, finished: take seen, run: take run)
 }
@@ -101,8 +103,8 @@ fn serve_reply(take job: HeldReply) waits {
 }
 
 fn request_at(c: Clock, from: Receiver[Bytes], path: String) -> bool waits {
-    let Ok(take raw) = channel.receive_until(from, At(c, std.clock.deadline_after_ms(host.mono_ns(
-        c), 4000))) else {
+    let Ok(take raw) = channel.receive_until(from,
+        At(c, std.clock.deadline_after_ms(host.mono_ns(c), 4000))) else {
         return false
     }
     let head = result.unwrap(string.from_utf8(take raw))
@@ -129,8 +131,8 @@ fn worker_recovery(root: Dir, c: Clock, r: Random, tasks: Tasks, n: Net, verifie
         let (net, port) = provide.net(bytes 65536)
         let (notify, arrived): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
         let (reply, receive_reply): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
-        let peer = task.spawn(tasks, bytes 1048576, HeldReply(port: take port, seen: take notify,
-            reply: take receive_reply), serve_reply)
+        let peer = task.spawn(tasks, bytes 1048576,
+            HeldReply(port: take port, seen: take notify, reply: take receive_reply), serve_reply)
         let host = start_producer(dir, c, r, tasks, n, net, trace_sink)
         let ProducerHostRun(stop: take stop, finished: take completed, run: take run) = take host
         if !request_at(c, arrived, if boundary == 0 {
@@ -174,8 +176,9 @@ fn worker_recovery(root: Dir, c: Clock, r: Random, tasks: Tasks, n: Net, verifie
         } else {
             let mut text = string.new()
             let mut scratch: Bytes = list.new()
-            result.unwrap(std.json.push_typed(mut text, (result.unwrap(
-                std.json.typed()) : std.json.Format[delivery.Proof]), verified, mut scratch))
+            result.unwrap(std.json.push_typed(mut text,
+                (result.unwrap(std.json.typed()) : std.json.Format[delivery.Proof]), verified,
+                mut scratch))
             let body = string.into_bytes(take text)
             let mut response = string.from(
                 "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ")

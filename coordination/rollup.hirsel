@@ -154,8 +154,8 @@ pub fn register[V: codec](mut d: store.Declare, tables: Tables[V], name: String,
         return Error(Foreign)
     }
     let projection = store.projection(mut d, name)?
-    let fold: store.Fold[Fold[V], Bytes, V, store.Error] = store.Fold(env: Fold(
-        namespace: string.from(name), tables: clone(tables)), apply: code.describe(apply),
+    let fold: store.Fold[Fold[V], Bytes, V, store.Error] = store.Fold(
+        env: Fold(namespace: string.from(name), tables: clone(tables)), apply: code.describe(apply),
         merge: code.describe(merge), drop: code.describe(drop_rows))
     store.projector(mut d, projection, source, Follower(take follower), fold, cadence, steps)?
     Ok(Source(name: string.from(name), projection: take projection, expected: take binding,
@@ -186,8 +186,8 @@ pub fn read[V](tx: store.Tx, sources: List[Source[V]]) -> Result[Read[V], store.
                 map.insert(mut rows, take key, take v)
             }
         }
-        list.push(mut images, Image(at: Position(name: string.from(source.name), binding: clone(
-            source.expected), position: live.position), rows: take rows))
+        list.push(mut images, Image(at: Position(name: string.from(source.name),
+            binding: clone(source.expected), position: live.position), rows: take rows))
     }
     Ok(Ready(take images))
 }

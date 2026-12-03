@@ -84,8 +84,8 @@ pub fn stage(mut tx: store.Tx, tables: Tables, workers: delivery.Tables, entries
         let notice = delivery.Notice(producer: clone(frozen.producer), message: clone(frozen.id),
             target: clone(item.id), payload: clone(frozen.payload))
         let key = slot(notice.producer, notice.message, notice.target) ?=> Store
-        let _ = delivery.stage(mut tx, workers, entries, key, item.send_to, item.lookup, Notify(
-            take notice), frozen.budget.backoff_ms)?
+        let _ = delivery.stage(mut tx, workers, entries, key, item.send_to, item.lookup,
+            Notify(take notice), frozen.budget.backoff_ms)?
     }
     Ok(())
 }
@@ -129,8 +129,8 @@ pub fn acknowledge(mut tx: store.Tx, tables: Tables, workers: delivery.Tables, a
     match ack.proof {
         Delivered(receipt) if receipt == notice => delivery.finish(mut tx, workers, saved,
             Confirmed(clone(ack.proof))) ?=> Store,
-        Refused(receipt, _) if receipt == notice => delivery.finish(mut tx, workers, saved, Dead(
-            clone(ack.proof))) ?=> Store,
+        Refused(receipt, _) if receipt == notice => delivery.finish(mut tx, workers, saved,
+            Dead(clone(ack.proof))) ?=> Store,
         NoProof => {
             let now = store.info(mut tx).at
             if exhausted(tx, tables, saved, now) ?=> Store {
@@ -194,8 +194,8 @@ pub fn lookup(tx: store.Tx, tables: Tables, proof: inbox.Verified, local: Bytes,
     if inbox.subject(proof) != notice.producer || local != notice.target {
         return Error(Invalid)
     }
-    match store.fetch(tx, tables.receipts, (clone(notice.producer), clone(notice.message), clone(
-        local))) ?=> Store {
+    match store.fetch(tx, tables.receipts,
+        (clone(notice.producer), clone(notice.message), clone(local))) ?=> Store {
         Some(take receipt) => Ok(take receipt),
         None => Ok(NoProof),
     }
@@ -206,8 +206,8 @@ pub fn exhausted(tx: store.Tx, tables: Tables, saved: delivery.Row, now: u64) ->
     let Notify(notice) = view saved.job.op else {
         return Error(MigrationFault)
     }
-    let Some(frozen) = store.fetch(tx, tables.messages, (clone(notice.producer), clone(
-        notice.message)))? else {
+    let Some(frozen) = store.fetch(tx, tables.messages,
+        (clone(notice.producer), clone(notice.message)))? else {
         return Error(NotFound)
     }
     Ok(saved.attempts >= frozen.budget.attempts || now - saved.first_ms >= frozen.budget.elapsed_ms)

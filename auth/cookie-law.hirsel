@@ -1,0 +1,166 @@
+fn cookie_reply_count(head: std.http_client.ResponseHead, name: Bytes, value: Bytes) -> u64 {
+    let mut count = 0u64
+    for i in 0u64 .. std.http_client.field_count(head) {
+        let (key, actual) = option.unwrap(std.http_client.field_at(head, i))
+        if std.http1.equal_ascii(key, name) && value == actual {
+            count += 1
+        }
+    }
+    count
+}
+
+fn cookie_law_route(req: std.http.Request, _scratch: Region, mut _reply: std.http.Responder,
+    _state: ()) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let plain = cookie.session_cookie("session", false)
+    let status: u16 = match cookie.read_cookie(req, plain) {
+        Ok(value) => if value == "expected" {
+            204
+        } else {
+            418
+        },
+        Error(DuplicateName) => if cookie.cookie_value(req, plain) == None {
+            409
+        } else {
+            418
+        },
+        Error(Missing) => 404,
+        Error(Malformed) => 400,
+    }
+    if std.http.path(req) == b"/read" {
+        return std.http.empty_reply(status, true)
+    }
+    let mut res = if std.http.path(req) == b"/clear" {
+        std.http.response(200, b"", true)?
+    } else {
+        let code = if std.http.path(req) == b"/see-other" {
+            303u16
+        } else {
+            302u16
+        }
+        result.unwrap(cookie.redirect_no_store(code, "/next"))
+    }
+    if std.http.path(req) == b"/clear" {
+        let spec = cookie.preauth_cookie("verifier", true)
+        let Error(Rejected) = cookie.set_cookie(mut res, spec, "value", 0) else {
+            fail("zero Max-Age accepted by set_cookie")
+        }
+        let Error(Rejected) = cookie.set_cookie(mut res, spec, "value", -1) else {
+            fail("negative Max-Age accepted by set_cookie")
+        }
+        result.unwrap(cookie.clear_cookie(mut res, spec))
+    }
+    Ok(Reply(take res))
+}
+
+fn serve_cookie_law(take job: (Listener, Clock, Tasks, Receiver[u64])) waits {
+    let (take listener, clock, tasks, take stop) = take job
+    let mut routes: std.router.Builder[()] = std.router.builder()
+    result.unwrap(std.router.add(mut routes, "GET", "/{case}", std.router.raw(cookie_law_route)))
+    let mut listeners: List[Listener] = list.with_capacity(1)
+    list.push(mut listeners, take listener)
+    let (errors, _) = provide.stderr(bytes 0, None)
+    result.unwrap(std.http.serve_with_stop(Listeners(take listeners), clock, tasks, errors,
+        std.http.defaults(), result.unwrap(std.router.build(take routes)), (), take stop))
+}
+
+fn cookie_law_start(n: Net, c: Clock, tasks: Tasks) -> (Addr, Sender[u64], Task[()]) waits {
+    let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let (stop, ending): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let server = task.spawn(tasks, bytes 33554432, (take listener, c, tasks, take ending),
+        serve_cookie_law)
+    (addr, stop, take server)
+}
+
+fn cookie_law_get(n: Net, c: Clock, addr: Addr, path: String, values: List[Bytes]) ->
+    std.http_client.ResponseHead waits {
+    let mut headers: List[std.http_client.Header] = list.new()
+    for value in values {
+        list.push(mut headers, std.http_client.Header(name: "Cookie", value: Public(clone(value))))
+    }
+    let req = std.http_client.Request(method: "GET", target: clone(path), headers: take headers,
+        body: Fixed(0))
+    let until = std.clock.deadline_after_ms(host.mono_ns(c), 4000)
+    let mut conn = result.unwrap(std.http_client.dial(n, addr, "localhost", c, req, until))
+    result.unwrap(std.http_client.finish_request(mut conn, 4096))
+    std.http_client.close_response(take conn)
+}
+
+fn cookie_law_stop(c: Clock, stop: Sender[u64], take server: Task[()]) waits {
+    result.unwrap(channel.send(stop, std.clock.deadline_after_ms(host.mono_ns(c), 4000)))
+    result.unwrap(task.join(take server))
+}
+
+@test
+fn law_cookie_clear_emits_max_age_zero_and_epoch(n: Net, c: Clock, tasks: Tasks) -> Result[(),
+    ()] waits {
+    let (addr, stop, take server) = cookie_law_start(n, c, tasks)
+    let head = cookie_law_get(n, c, addr, "/clear", [])
+    let expected =
+        b"__Secure-verifier=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; Path=/auth; Secure; HttpOnly; SameSite=Lax"
+    assert(std.http_client.status(head) == 200)
+    assert(cookie_reply_count(head, b"Set-Cookie", expected) == 1)
+    assert(cookie_reply_count(head, b"Cache-Control", b"no-store") == 1)
+    let parsed = result.unwrap(std.http_cookie.parse_set_cookie(expected))
+    assert(parsed.max_age == Some(0) && parsed.expires == std.time.from_unix(0, 0))
+    assert(parsed.secure && parsed.http_only && parsed.same_site == Some(Lax))
+    assert(result.unwrap(cookie.format_clear_cookie(cookie.preauth_cookie("verifier", false))) ==
+        b"verifier=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; Path=/auth; HttpOnly; SameSite=Lax")
+    cookie_law_stop(c, stop, take server)
+    Ok(())
+}
+
+@test
+fn law_cookie_http2_multi_header_and_duplicate_tossing(n: Net, c: Clock, tasks: Tasks) -> Result[(),
+    ()] waits {
+    let (addr, stop, take server) = cookie_law_start(n, c, tasks)
+    let cases: List[(List[Bytes], u16)] = [([b"theme=dark", b"session=expected"], 204u16), ([
+        b"session=other", b"session=expected"], 409u16), ([b"session=other; session=expected"],
+        409u16), ([b"theme=dark", b"broken"], 400u16), ([b"theme=dark"], 404u16)]
+    for (fields, status) in cases {
+        assert(std.http_client.status(cookie_law_get(n, c, addr, "/read", fields)) == status)
+    }
+    cookie_law_stop(c, stop, take server)
+    Ok(())
+}
+
+@test
+fn law_cookie_auto_host_and_secure_prefixes() -> Result[(), ()] {
+    let cases = [(cookie.session_cookie("login", true),
+        b"__Host-login=x; Max-Age=60; Path=/; Secure; HttpOnly; SameSite=Lax"), (
+        cookie.preauth_cookie("login", true),
+        b"__Secure-login=x; Max-Age=60; Path=/auth; Secure; HttpOnly; SameSite=Lax"), (
+        cookie.session_cookie("login", false),
+        b"login=x; Max-Age=60; Path=/; HttpOnly; SameSite=Lax"), (cookie.exact_cookie("login", "/",
+        true, Strict), b"login=x; Max-Age=60; Path=/; Secure; HttpOnly; SameSite=Strict")]
+    for (spec, wire) in cases {
+        assert(result.unwrap(cookie.format_set_cookie(spec, "x", 60)) == wire)
+    }
+    let invalid = cookie.exact_cookie("__Host-login", "/auth", true, Lax)
+    let Error(Rejected) = cookie.format_set_cookie(invalid, "x", 60) else {
+        fail("invalid __Host- scope")
+    }
+    Ok(())
+}
+
+@test
+fn law_redirect_refuses_307_and_crlf(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    for code in [307u16, 308u16] {
+        let Error(Rejected) = cookie.redirect_no_store(code, "/a") else {
+            fail("redirect would replay request body")
+        }
+    }
+    let Error(Rejected) = cookie.redirect_no_store(302, "/a\r\nX-Evil: 1") else {
+        fail("redirect allowed header injection")
+    }
+    let (addr, stop, take server) = cookie_law_start(n, c, tasks)
+    for (path, code) in [("/found", 302u16), ("/see-other", 303u16)] {
+        let head = cookie_law_get(n, c, addr, path, [])
+        assert(std.http_client.status(head) == code)
+        assert(cookie_reply_count(head, b"Cache-Control", b"no-store") == 1)
+        assert(cookie_reply_count(head, b"Referrer-Policy", b"no-referrer") == 1)
+        assert(cookie_reply_count(head, b"X-Content-Type-Options", b"nosniff") == 1)
+        assert(cookie_reply_count(head, b"Location", b"/next") == 1)
+    }
+    cookie_law_stop(c, stop, take server)
+    Ok(())
+}

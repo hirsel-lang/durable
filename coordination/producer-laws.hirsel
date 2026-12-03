@@ -35,16 +35,18 @@ fn worker(g: Seed, _caller: runner.Caller, take job: delivery.Job) -> Result[(),
     limits.redirects = Return
     limits.conns_max = 1
     limits.waiters_max = 1
-    let pool = result.unwrap(std.http_client.pool(g.link.net, g.link.clock, g.link.tasks, System,
-        limits))
+    let pool = result.unwrap(
+        std.http_client.pool(g.link.net, g.link.clock, g.link.tasks, System, limits))
     let client = std.http_client.handle(pool)
-    let credential = result.unwrap(secret.seal(clone(string.as_bytes(SESSION_TWO)),
-        "tls_send(kit.test)"))
+    let credential = result.unwrap(
+        secret.seal(clone(string.as_bytes(SESSION_TWO)), "tls_send(kit.test)"))
     let mut resolver = effect.place.resolver(g.link.clock, 4000)
-    effect.place.grant(mut resolver, clone(job.target), result.unwrap(std.http_client.endpoint(
-        client, "https://kit.test")), "/receive", secret.share(credential))
-    effect.place.grant(mut resolver, clone(job.lookup), result.unwrap(std.http_client.endpoint(
-        client, "https://kit.test")), "/lookup", secret.share(credential))
+    effect.place.grant(mut resolver, clone(job.target),
+        result.unwrap(std.http_client.endpoint(client, "https://kit.test")), "/receive",
+        secret.share(credential))
+    effect.place.grant(mut resolver, clone(job.lookup),
+        result.unwrap(std.http_client.endpoint(client, "https://kit.test")), "/lookup",
+        secret.share(credential))
     let result = delivery.run_worker(g.context, take resolver, 32768, take job, work_body)
     let ok = match result {
         Ok(()) => true,
@@ -109,7 +111,7 @@ fn notice_target(id: Bytes) -> fanout.Target {
 
 fn notice_message() -> fanout.Message {
     let mut items: List[fanout.Target] = list.new()
-    for id in[b"B", b"A", b"C", b"A"] {
+    for id in [b"B", b"A", b"C", b"A"] {
         list.push(mut items, notice_target(id))
     }
     fanout.Message(producer: b"checkout", id: b"news", targets: take items, payload: b"payload",
@@ -165,8 +167,8 @@ fn work(db: store.Db, h: Producer, take which: ReadWork) -> delivery.Row waits {
         None, ((clone(h) : Producer), take which), fn(tx: store.Tx, env: (Producer, ReadWork)) ->
         Result[Option[delivery.Row], store.Error] {
         match env.1 {
-            Target(id) => fanout.target_status(tx, env.0 .workers, b"checkout", b"news", id),
-            Version(v) => outbox.delivery_row(tx, env.0 .workers, b"checkout", b"statement", v),
+            Target(id) => fanout.target_status(tx, env.0.workers, b"checkout", b"news", id),
+            Version(v) => outbox.delivery_row(tx, env.0.workers, b"checkout", b"statement", v),
         }
     }))
     let Seen(store.Seen(value: Ok(Some(take row)), ..)) = take looked else {
@@ -214,8 +216,8 @@ fn fanout_publication(root: Dir, c: Clock, r: Random, tasks: Tasks, net: Net,
     let pz = send_proof(net, c, server, SESSION_ONE, z.wire_key, z.job.op)
     act(mut db, h, Acknowledge(evidence(a, pa)))
     act(mut db, h, Acknowledge(evidence(b, NoProof)))
-    let rolled = store.run(mut db, None, ((clone(h) : Producer), (FailFold(evidence(z,
-        pz)) : Action)), action)?
+    let rolled = store.run(mut db, None,
+        ((clone(h) : Producer), (FailFold(evidence(z, pz)) : Action)), action)?
     if let Aborted(_) = rolled {} else {
         fail("DLQ failure published")
     }
@@ -261,8 +263,9 @@ fn fanout_publication(root: Dir, c: Clock, r: Random, tasks: Tasks, net: Net,
     let receipt = send_proof(net, c, server, SESSION_TWO, current.wire_key, current.job.op)
     act(mut reopened, again, Acknowledge(evidence(current, receipt)))
     let (_, last) = summary(reopened, again)
-    require(last.drain == None && last.latest.version == 5 && last.latest.value == Some(
-        b"recreated"), "wrong high-water after recreation")
+    require(
+        last.drain == None && last.latest.version == 5 && last.latest.value == Some(b"recreated"),
+        "wrong high-water after recreation")
     require(post(net, c, server.addr, "/lookup", SESSION_TWO, b"read-sink", current.job.op).proof ==
         Some(Published(clone(last.latest))), "remote differs from producer")
     store.close(take reopened)?

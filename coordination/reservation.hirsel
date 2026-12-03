@@ -109,8 +109,8 @@ fn issue(mut tx: store.Tx, workers: delivery.Tables, targets: delivery.Targets, 
     for work in reservation.order.eligible(state.order) {
         let route = view state.addresses[(int.widen(work.terms.id.leg) : u64)]
         let _ = delivery.stage(mut tx, workers, targets, phase_key(work.terms,
-            work.phase) ?=> Store, route.send_to, route.lookup, Participant(Command(terms: clone(
-            work.terms), phase: work.phase)), state.backoff_ms)?
+            work.phase) ?=> Store, route.send_to, route.lookup,
+            Participant(Command(terms: clone(work.terms), phase: work.phase)), state.backoff_ms)?
     }
     Ok(())
 }
@@ -155,8 +155,8 @@ pub fn submit(mut tx: store.Tx, orders: Orders, workers: delivery.Tables, target
     let state = Checkout(submission: Submission(client: clone(client), plan: clone(plan)),
         order: take order, addresses: take addresses, backoff_ms)
     let key = delivery.encode_key(id) ?=> Store
-    let _ = runner.triggers.write_for(mut tx, triggers, entries, deadline_entry, id, At(
-        plan.expires_at), Obligation(clone(key))) ?=> Trigger
+    let _ = runner.triggers.write_for(mut tx, triggers, entries, deadline_entry, id,
+        At(plan.expires_at), Obligation(clone(key))) ?=> Trigger
     issue(mut tx, workers, targets, state)?
     store.put(mut tx, orders.rows, key, state) ?=> Store
     store.put(mut tx, orders.requests, request_key, id) ?=> Store

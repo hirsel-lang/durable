@@ -36,8 +36,8 @@ pub type Session: codec + send {
 pub fn declare(mut d: store.Declare) -> Result[Tables, store.Error] {
     Ok(Tables(sessions: table(mut d, "auth.sessions")?, ceremonies: table(mut d, "auth.ceremony")?,
         providers: table(mut d, "auth.jwks")?, credentials: table(mut d, "auth.credentials")?,
-        generations: table(mut d, "auth.credential-generations")?, invalidations: table(mut d,
-        "auth.invalidations")?))
+        generations: table(mut d, "auth.credential-generations")?,
+        invalidations: table(mut d, "auth.invalidations")?))
 }
 
 fn table[V: codec](mut d: store.Declare, name: String) -> Result[store.Table[String, V],
@@ -91,8 +91,9 @@ pub fn create(mut tx: store.Tx, t: Tables, registration: Registration, principal
     if let Some(_) = store.fetch(tx, t.sessions, registration.id) ?=> |_| Unavailable {
         return Error(Rejected)
     }
-    let row = Row(origin: info.id.store, digest: clone(registration.digest), subject: clone(
-        principal), expires_at_ms: info.at + ttl_ms, renewed_at_ms: info.at, ends_by_ms: ends_by)
+    let row = Row(origin: info.id.store, digest: clone(registration.digest),
+        subject: clone(principal), expires_at_ms: info.at + ttl_ms, renewed_at_ms: info.at,
+        ends_by_ms: ends_by)
     store.put(mut tx, t.sessions, registration.id, row) ?=> |_| Unavailable
     Ok(())
 }
@@ -152,8 +153,9 @@ pub fn bind_session(reader: store.Reader, snap: store.Snapshot, t: Tables, cooki
     let row = store.get(reader, snap, t.sessions, id) ?=> |_| Unavailable
     let (origin, _) = store.table_identity(t.sessions)
     let session = checked(id, digest, row, origin, host.wall_ms(clock)) ?=> |_| Rejected
-    let caller = runner.BoundCaller(caller: store.Caller(issuer: issuer, subject: clone(
-        string.as_bytes(id))), expires_at_ms: Some(session.expires_at_ms))
+    let caller = runner.BoundCaller(
+        caller: store.Caller(issuer: issuer, subject: clone(string.as_bytes(id))),
+        expires_at_ms: Some(session.expires_at_ms))
     watched(service, Local(Invalidation(origin, id: take id)), take caller, clock)
 }
 
@@ -170,17 +172,43 @@ pub fn renew(mut tx: store.Tx, t: Tables, proof: Proof, ttl_ms: u64) -> Result[S
     if ttl_ms == 0 || row.origin != info.id.store || info.at >= row.expires_at_ms {
         return Error(Rejected)
     }
+    renew_row(mut tx, t, id, take row, info.at, ttl_ms)
+}
+
+/// Verifies a cookie and renews only after the configured interval elapses.
+/// A zero interval disables automatic renewal.
+pub fn verify_and_renew(mut tx: store.Tx, t: Tables, cookie: String, ttl_ms: u64,
+    renew_after_ms: u64) -> Result[(Session, bool), Error] {
+    let (id, digest) = parts(cookie)?
+    let info = store.info(mut tx)
+    let found = store.fetch(tx, t.sessions, id) ?=> |_| Unavailable
+    let session = checked(id, digest, found, info.id.store, info.at)?
+    if renew_after_ms == 0 || info.at < session.renewed_at_ms || info.at - session.renewed_at_ms <
+        renew_after_ms {
+        return Ok((take session, false))
+    }
+    if ttl_ms == 0 {
+        return Error(Rejected)
+    }
+    let Some(take row) = take found else {
+        return Error(Rejected)
+    }
+    Ok((renew_row(mut tx, t, id, take row, info.at, ttl_ms)?, true))
+}
+
+fn renew_row(mut tx: store.Tx, t: Tables, id: String, take row: Row, now_ms: u64, ttl_ms: u64) ->
+    Result[Session, Error] {
     let mut renewed = take row
-    let wanted = match int.checked_add(info.at, ttl_ms) {
+    let wanted = match int.checked_add(now_ms, ttl_ms) {
         Some(end) => order.min(end, renewed.ends_by_ms),
         None => renewed.ends_by_ms,
     }
     if wanted > renewed.expires_at_ms {
         renewed.expires_at_ms = wanted
     }
-    renewed.renewed_at_ms = info.at
+    renewed.renewed_at_ms = now_ms
     let session = Session(origin: renewed.origin, id: clone(id), subject: clone(renewed.subject),
-        expires_at_ms: renewed.expires_at_ms, renewed_at_ms: info.at)
+        expires_at_ms: renewed.expires_at_ms, renewed_at_ms: now_ms)
     store.put(mut tx, t.sessions, id, renewed) ?=> |_| Unavailable
     Ok(take session)
 }

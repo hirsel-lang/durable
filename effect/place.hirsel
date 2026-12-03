@@ -27,8 +27,8 @@ pub fn resolver(clock: Clock, timeout_ms: u64) -> Resolver {
 /// Installed by the attempt grant mint. Only the logical reference goes in Store.
 pub fn grant(mut r: Resolver, take name: PlaceRef, take endpoint: std.http_client.Endpoint,
     take path: String, take credential: Secret) {
-    map.insert(mut r.routes, take name, Route(endpoint: take endpoint, path: take path,
-        credential: take credential))
+    map.insert(mut r.routes, take name,
+        Route(endpoint: take endpoint, path: take path, credential: take credential))
 }
 
 pub type Ack: codec {
@@ -57,10 +57,10 @@ pub fn send(r: Resolver, key: Bytes, take request_body: Command) -> Option[Resul
     if let Error(_) = std.http_client.idempotency_key(mut headers, key) {
         return Some(Error(InvalidKey))
     }
-    list.push(mut headers, std.http_client.Header(name: "Content-Type", value: Public(
-        b"application/json")))
-    list.push(mut headers, std.http_client.Header(name: "Authorization", value: Protected(
-        b"Bearer ", secret.share(route.credential))))
+    list.push(mut headers,
+        std.http_client.Header(name: "Content-Type", value: Public(b"application/json")))
+    list.push(mut headers, std.http_client.Header(name: "Authorization",
+        value: Protected(b"Bearer ", secret.share(route.credential))))
     let mut segments: List[std.http_client.Segment] = list.new()
     list.push(mut segments, Plain(take body))
     let request = std.http_client.Call(method: "POST", target: clone(route.path),

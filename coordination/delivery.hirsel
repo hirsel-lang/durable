@@ -444,9 +444,9 @@ pub fn bind[G: send, H: shareable + inert + send](mut reg: runner.Registry[G, H]
     inbox.bind(mut reg, verify, accept, scoped fn(take key: Bytes) -> runner.HttpBinding {
         let mut fields: List[runner.FieldSource] = list.new()
         list.push(mut fields, runner.FieldSource(field: "operation", source: Body))
-        runner.HttpBinding(op: string.from(endpoint.op), method: Post, path: string.from(
-            endpoint.path), entry: take key, fields: take fields, mode: Keyed, ok_status: 200,
-            error_status: 409, body_max: endpoint.body_max, arg_max: endpoint.arg_max,
-            deadline_ms: endpoint.deadline_ms, steps: endpoint.steps)
+        runner.HttpBinding(op: string.from(endpoint.op), method: Post,
+            path: string.from(endpoint.path), entry: take key, fields: take fields, mode: Keyed,
+            ok_status: 200, error_status: 409, body_max: endpoint.body_max,
+            arg_max: endpoint.arg_max, deadline_ms: endpoint.deadline_ms, steps: endpoint.steps)
     }, take rule, endpoint.arg_max, endpoint.steps)
 }

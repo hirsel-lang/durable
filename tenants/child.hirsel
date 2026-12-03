@@ -97,8 +97,8 @@ pub fn verify(hub: Secret, presented: Bytes, now_ms: u64) -> Result[Bound, Rejec
     let Ok(k) = mac_key(hub, directory, parts[1]) else {
         return Error(Mac)
     }
-    let expected = copied(std.hmac.sha256(k, tagged(b"tenants.v1.call", signed(directory, parts[1],
-        expires_ms))))
+    let expected = copied(
+        std.hmac.sha256(k, tagged(b"tenants.v1.call", signed(directory, parts[1], expires_ms))))
     if !std.hmac.equal(expected, parts[3]) {
         return Error(Mac)
     }

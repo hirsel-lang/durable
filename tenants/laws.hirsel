@@ -110,8 +110,8 @@ fn a_late_answer_for_an_old_epoch_changes_nothing() -> Result[(), ()] {
     if again.entry.epoch == first.entry.epoch {
         fail("an entry added again keeps its epoch, so it would name a tombstoned key")
     }
-    let late = result.unwrap(lifecycle.step(Some(clone(again.entry)), (Refused(first.entry.epoch,
-        Gone) : lifecycle.Event)))
+    let late = result.unwrap(lifecycle.step(Some(clone(again.entry)),
+        (Refused(first.entry.epoch, Gone) : lifecycle.Event)))
     if late.entry.state != (Creating : lifecycle.State) || late.entry.epoch != again.entry.epoch ||
         late.effect != (Nothing : lifecycle.Effect) {
         fail("a refusal for the removed epoch changed the entry added after it")
@@ -304,8 +304,8 @@ fn ops_gen() -> std.prop.Gen[List[Op]] {
         let n = std.prop.below(mut src, 14)
         let mut out: List[Op] = list.with_capacity(n)
         for _ in 0u64 .. n {
-            list.push(mut out, Op(kind: std.prop.below(mut src, 4), which: std.prop.below(mut src,
-                4), delivered: std.prop.below(mut src, 3) != 0))
+            list.push(mut out, Op(kind: std.prop.below(mut src, 4),
+                which: std.prop.below(mut src, 4), delivered: std.prop.below(mut src, 3) != 0))
         }
         take out
     }, fn(ops: List[Op], mut out: String) {
@@ -346,8 +346,8 @@ fn a_credential_binds_only_its_own_directory_and_key() -> Result[(), ()] {
     if me.body != b"body" {
         fail("the seed does not carry the application's bytes")
     }
-    if child.verify(h, child.credential(me, mine, 100), 50) != Ok(child.Bound(directory: "sessions",
-        key: clone(mine), expires_ms: 100)) {
+    if child.verify(h, child.credential(me, mine, 100), 50) != Ok(
+        child.Bound(directory: "sessions", key: clone(mine), expires_ms: 100)) {
         fail("the child's own credential was not bound to its directory and key")
     }
     if child.verify(h, child.credential(me, theirs, 100), 50) != Error(Mac) {
@@ -373,8 +373,9 @@ fn sessions(mut d: store.Declare) -> Result[directory.Directory, store.Error] {
 }
 
 fn refused_gone(key: Bytes) -> effects.Ack {
-    effects.Ack(job: effects.Job(directory: "sessions", key: clone(key), call: Ensure(b"seed",
-        None)), answer: Refused(Gone))
+    effects.Ack(
+        job: effects.Job(directory: "sessions", key: clone(key), call: Ensure(b"seed", None)),
+        answer: Refused(Gone))
 }
 
 fn state_of(tx: store.Tx, dir: directory.Directory, id: Bytes) -> Result[(u32, lifecycle.State),
@@ -388,8 +389,8 @@ fn state_of(tx: store.Tx, dir: directory.Directory, id: Bytes) -> Result[(u32, l
 @test
 fn an_answer_settles_the_entry_and_epoch_its_key_names(r: Random) -> Result[(), store.Error] waits {
     let (time, _) = provide.clock(0u64, 0u64)
-    let mut db = result.unwrap(store.memory(time, r, store.writer_opening(Memory, 268435456,
-        store.default_settings())))
+    let mut db = result.unwrap(
+        store.memory(time, r, store.writer_opening(Memory, 268435456, store.default_settings())))
     let dir = store.bind_declaration(mut db, Migrate, sessions)?
     let done = store.run(mut db, None, dir, fn(mut tx, d) -> Result[(), directory.Error] {
         let a = tenant(0)

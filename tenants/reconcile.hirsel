@@ -8,8 +8,7 @@ pub fn plan(rows: List[(Bytes, lifecycle.Entry)], children: List[Bytes]) -> List
     let mut intended: Map[Bytes, (Bytes, u32)] = map.new()
     for row in rows {
         if lifecycle.wanted(row.1) {
-            map.insert(mut intended, directory.key(row.0, row.1 .epoch), (clone(row.0),
-                row.1 .epoch))
+            map.insert(mut intended, directory.key(row.0, row.1.epoch), (clone(row.0), row.1.epoch))
         }
     }
     let mut unwanted: List[Bytes] = list.new()
@@ -22,8 +21,8 @@ pub fn plan(rows: List[(Bytes, lifecycle.Entry)], children: List[Bytes]) -> List
     let mut missing: List[(Bytes, u32)] = list.new()
     for row in rows {
         if lifecycle.wanted(row.1) {
-            if let Some(_) = map.get(intended, directory.key(row.0, row.1 .epoch)) {
-                list.push(mut missing, (clone(row.0), row.1 .epoch))
+            if let Some(_) = map.get(intended, directory.key(row.0, row.1.epoch)) {
+                list.push(mut missing, (clone(row.0), row.1.epoch))
             }
         }
     }

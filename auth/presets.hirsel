@@ -1,0 +1,89 @@
+fn endpoint(origin: String, path: String, suffix: String) -> String {
+    let mut url = string.from(origin)
+    string.push(mut url, path)
+    string.push(mut url, suffix)
+    take url
+}
+
+fn checked(take spec: oidc_client.ProviderSpec) -> Result[oidc_client.ProviderSpec, auth.Error] {
+    oidc_client.validate_provider(spec, Tls(System))?
+    Ok(take spec)
+}
+
+/// WorkOS AuthKit via the User Management endpoints.
+pub fn workos_authkit(take client_id: String, take redirect_uri: String, take api_origin: Option[
+    String], confidential: bool) -> Result[oidc_client.ProviderSpec, auth.Error] {
+    if !std.string.starts_with(client_id, "client_") || string.byte_len(client_id) == 7 {
+        return Error(Rejected)
+    }
+    for byte in string.as_bytes(client_id) {
+        if !(int.is_ascii_alpha(byte) || int.is_ascii_digit(byte) || byte == b'_') {
+            return Error(Rejected)
+        }
+    }
+    let origin: String = match take api_origin {
+        Some(take value) => take value,
+        None => "https://api.workos.com",
+    }
+    let trusted = auth.browser_origin(origin)?
+    let base = auth.origin_text(trusted)
+    let issuer = endpoint(base, "/user_management/", client_id)
+    let keys = endpoint(base, "/sso/jwks/", client_id)
+    let mode: auth.ClientAuthMode = if confidential {
+        ClientSecretPost
+    } else {
+        PublicPkceOnly
+    }
+    checked(oidc_client.ProviderSpec(issuer: take issuer, client_id: take client_id,
+        authorization_endpoint: endpoint(base, "/user_management/authorize", ""),
+        token_endpoint: endpoint(base, "/user_management/authenticate", ""),
+        jwks_uri: Some(take keys), redirect_uri: take redirect_uri, scopes: list.new(),
+        extra_authorize_params: [("provider", "authkit")], client_auth: mode,
+        verification: WorkOsAuthKit,
+        logout: WorkOsSessions(endpoint(base, "/user_management/sessions/logout", "")),
+        leeway_secs: 30, signing_algorithms: oidc_client.default_signing_algorithms()))
+}
+
+pub fn google(take client_id: String, take redirect_uri: String, take hosted_domain: Option[
+    String]) -> Result[oidc_client.ProviderSpec, auth.Error] {
+    let extra: List[(String, String)] = match take hosted_domain {
+        Some(take domain) => [("hd", take domain)],
+        None => list.new(),
+    }
+    checked(oidc_client.ProviderSpec(issuer: "https://accounts.google.com",
+        client_id: take client_id,
+        authorization_endpoint: "https://accounts.google.com/o/oauth2/v2/auth",
+        token_endpoint: "https://oauth2.googleapis.com/token",
+        jwks_uri: Some("https://www.googleapis.com/oauth2/v3/certs"),
+        redirect_uri: take redirect_uri, scopes: ["openid", "profile", "email"],
+        extra_authorize_params: take extra, client_auth: ClientSecretPost,
+        verification: OidcIdToken, logout: LocalOnly, leeway_secs: 30,
+        signing_algorithms: oidc_client.default_signing_algorithms()))
+}
+
+pub fn github(take client_id: String, take redirect_uri: String) -> Result[oidc_client.ProviderSpec,
+    auth.Error] {
+    checked(oidc_client.ProviderSpec(issuer: "https://github.com", client_id: take client_id,
+        authorization_endpoint: "https://github.com/login/oauth/authorize",
+        token_endpoint: "https://github.com/login/oauth/access_token", jwks_uri: None,
+        redirect_uri: take redirect_uri, scopes: ["read:user", "user:email"],
+        extra_authorize_params: list.new(), client_auth: ClientSecretPost,
+        verification: OAuth2UserInfo("https://api.github.com/user", "api.github.com"),
+        logout: LocalOnly, leeway_secs: 30, signing_algorithms: list.new()))
+}
+
+pub fn generic_oidc(take issuer: String, take client_id: String,
+    take authorization_endpoint: String, take token_endpoint: String, take jwks_uri: String,
+    take redirect_uri: String, take scopes: List[String], client_auth: oidc_client.ClientAuthMode,
+    take end_session_endpoint: Option[String]) -> Result[oidc_client.ProviderSpec, auth.Error] {
+    let logout: oidc_client.LogoutMode = match take end_session_endpoint {
+        Some(take url) => OidcEndSession(take url),
+        None => LocalOnly,
+    }
+    checked(oidc_client.ProviderSpec(issuer: take issuer, client_id: take client_id,
+        authorization_endpoint: take authorization_endpoint, token_endpoint: take token_endpoint,
+        jwks_uri: Some(take jwks_uri), redirect_uri: take redirect_uri, scopes: take scopes,
+        extra_authorize_params: list.new(), client_auth: client_auth, verification: OidcIdToken,
+        logout: take logout, leeway_secs: 30,
+        signing_algorithms: oidc_client.default_signing_algorithms()))
+}

@@ -94,8 +94,8 @@ pkg fn stage_removal(mut tx: store.Tx, w: Worker, dir: directory.Directory, key:
 
 pkg fn stage_move(mut tx: store.Tx, w: Worker, dir: directory.Directory, key: Bytes,
     template: places.Template, fates: places.Fates) -> Result[(), directory.Error] {
-    schedule(mut tx, w, Job(directory: directory.name(dir), key: clone(key), call: Upgrade(clone(
-        template), clone(fates))))
+    schedule(mut tx, w, Job(directory: directory.name(dir), key: clone(key),
+        call: Upgrade(clone(template), clone(fates))))
 }
 
 fn send(grant: Grant, _step: Bytes, take job: Job) -> Result[Answer, ()] waits {

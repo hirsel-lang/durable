@@ -77,9 +77,13 @@ pub fn begin_oidc(mut tx: store.Tx, t: Tables, issuer: String, seed: ChallengeSe
     }
     let prompt = open_challenge(mut tx, t, seed, Oidc(clone(issuer), clone(p.config.client_id)),
         ttl_ms)?
+    oidc_request(take prompt, seed)
+}
+
+fn oidc_request(take challenge: Challenge, seed: ChallengeSeed) -> Result[OidcRequest, Error] {
     let mut code_challenge = string.new()
     std.base64.encode_url(mut code_challenge, seed.browser_digest, false)
-    Ok(OidcRequest(challenge: take prompt, code_challenge: take code_challenge))
+    Ok(OidcRequest(challenge: take challenge, code_challenge: take code_challenge))
 }
 
 type Extra {
@@ -111,8 +115,8 @@ fn verify_id(p: Provider, keys: std.jwt.PublicKeys, nonce: String, id_token: Str
     list.push(mut other, Es256)
     list.push(mut other, EdDsa)
     let rules = std.jwt.Rules(allow: std.jwt.Allow(first: Rs256, rest: take other),
-        now_secs: now_ms / 1000, leeway_secs: 0, iss: Some(clone(p.issuer)), aud: Some(clone(
-        p.client_id)), require_exp: true)
+        now_secs: now_ms / 1000, leeway_secs: 0, iss: Some(clone(p.issuer)),
+        aud: Some(clone(p.client_id)), require_exp: true)
     let jwt = std.jwt.verify_jwt_public(id_token, rules, keys) ?=> |_| Rejected
     let Some(sub) = view jwt.claims.sub else {
         return Error(Rejected)
@@ -145,4 +149,9 @@ pub fn finish_oidc(mut tx: store.Tx, t: Tables, state: String, browser: String, 
     let identity = verify_id(p.config, jwks.keys, row.nonce, id_token, now)?
     consume(mut tx, t, state)?
     Ok(take identity)
+}
+
+/// The parsed public verification keys in an admitted provider document.
+pub fn provider_public_keys(jwks: ProviderJwks) -> View[std.jwt.PublicKeys] in jwks {
+    view jwks.keys
 }

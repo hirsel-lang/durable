@@ -150,8 +150,9 @@ fn hub_grant(class: places.Places, mac: Secret) -> effects.Grant {
 }
 
 fn hub_mint(link: HubLink, _h: Hub, ctx: runner.TriggerContext) -> Result[HubSeed, Capacity] {
-    Ok(HubSeed(context: runner.share_trigger_context(ctx), link: HubLink(class: places.within(
-        link.class, b""), hub: secret.share(link.hub), finished: channel.sender(link.finished))))
+    Ok(HubSeed(context: runner.share_trigger_context(ctx), link: HubLink(
+        class: places.within(link.class, b""), hub: secret.share(link.hub),
+        finished: channel.sender(link.finished))))
 }
 
 fn hub_fold(mut tx: store.Tx, h: Hub, ack: effects.Ack) -> Result[(), ()] {
@@ -232,8 +233,8 @@ fn start_hub(dir: Dir, c: Clock, random: Random, tasks: Tasks, n: Net, class: pl
     let Ok(()) = effects.allow(mut entries, hub_jobs(steps)) else {
         fail("the worker entry was not admitted")
     }
-    let drive = runner.TriggerConfig(entries: take entries, author: store.Caller(issuer: 0,
-        subject: b"hub"))
+    let drive = runner.TriggerConfig(entries: take entries,
+        author: store.Caller(issuer: 0, subject: b"hub"))
     let grants: runner.Grants[HubSeed, Hub, HubLink] = runner.Grants(attempt: Some(take auth),
         call: None, claim: None, bind: None)
     let mut session = runner.wire_defaults(65536u64, std.http_origin.native_origin())
@@ -241,10 +242,10 @@ fn start_hub(dir: Dir, c: Clock, random: Random, tasks: Tasks, n: Net, class: pl
     let cfg: runner.PlaceConfig[HubSeed, Hub, HubLink, ()] = runner.PlaceConfig(startup: None,
         backing: runner.disk_backing(dir), sizes: hub_settings().settings, selection: Reopen,
         place: code.describe(hub_register), n_place: 4194304, schema: code.describe(hub_schema),
-        session: take session, max_sessions: 1u64, proxies: list.new(), publisher_bytes: Some(
-        8388608), listen: Network(std.net.localhost(0u16)), net: n, tasks, clock: c, random,
-        telemetry: trace_sink, stop: runner.Stop(lag_ms: 1u64, grace_ms: 2000u64), wire: None,
-        grants: Some(take grants), triggers: Some(take drive), idle: None, http: None,
+        session: take session, max_sessions: 1u64, proxies: list.new(),
+        publisher_bytes: Some(8388608), listen: Network(std.net.localhost(0u16)), net: n, tasks,
+        clock: c, random, telemetry: trace_sink, stop: runner.Stop(lag_ms: 1u64, grace_ms: 2000u64),
+        wire: None, grants: Some(take grants), triggers: Some(take drive), idle: None, http: None,
         members: None)
     let (stop, ending): (Sender[()], Receiver[()]) = channel.new(1)
     let (watch, watching): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) =
@@ -319,7 +320,7 @@ fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(p: p
     let inputs: (Hub, List[Bytes]) = (clone(h), take children)
     let staged = store.run(mut db, None, inputs, fn(mut tx, t) -> Result[List[reconcile.Drift],
         directory.Error] {
-        reconcile.repair(mut tx, hub_jobs(t.0 .steps), t.0 .sessions, t.1)
+        reconcile.repair(mut tx, hub_jobs(t.0.steps), t.0.sessions, t.1)
     })
     let drift = hub_committed(mut db, take staged)
     let mut expected: List[reconcile.Drift] = list.new()
@@ -332,8 +333,8 @@ fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(p: p
     let hosted = start_hub(dir, c, r, tasks, n, p, mac, h.steps, trace_sink)
     let HubRun(stop: take stop, finished: take completed, run: take run) = take hosted
     for _ in 0u64 .. 2u64 {
-        match channel.receive_until(completed, At(c, std.clock.deadline_after_ms(host.mono_ns(c),
-            8000))) {
+        match channel.receive_until(completed,
+            At(c, std.clock.deadline_after_ms(host.mono_ns(c), 8000))) {
             Ok(true) => {},
             Ok(false) => fail("a staged job did not finish its steps"),
             Error(_) => {
@@ -482,7 +483,7 @@ fn move_job(key: Bytes, to: places.Template) -> effects.Job {
 fn settle_in(mut db: store.Db, h: Hub, ack: effects.Ack) waits {
     let inputs: (Hub, effects.Ack) = (clone(h), clone(ack))
     let settled = store.run(mut db, None, inputs, fn(mut tx, t) -> Result[(), directory.Error] {
-        effects.settle(mut tx, t.0 .sessions, t.1)
+        effects.settle(mut tx, t.0.sessions, t.1)
     })
     hub_committed(mut db, take settled)
 }
@@ -491,7 +492,7 @@ fn row_in(mut db: store.Db, h: Hub, id: Bytes) -> directory.Row waits {
     let inputs: (Hub, Bytes) = (clone(h), clone(id))
     let read = store.run(mut db, None, inputs, fn(mut tx, t) -> Result[directory.Row,
         directory.Error] {
-        Ok(option.unwrap(directory.row(tx, t.0 .sessions, t.1)?))
+        Ok(option.unwrap(directory.row(tx, t.0.sessions, t.1)?))
     })
     hub_committed(mut db, take read)
 }
@@ -500,15 +501,15 @@ fn step_in(mut db: store.Db, h: Hub, page: List[Bytes], to: places.Template) -> 
     let inputs: (Hub, List[Bytes], places.Template) = (clone(h), clone(page), clone(to))
     let stepped = store.run(mut db, None, inputs, fn(mut tx, t) -> Result[rollout.Step,
         directory.Error] {
-        rollout.step(mut tx, hub_jobs(t.0 .steps), t.0 .sessions, t.1, t.2, release())
+        rollout.step(mut tx, hub_jobs(t.0.steps), t.0.sessions, t.1, t.2, release())
     })
     hub_committed(mut db, take stepped)
 }
 
 fn memory_db(r: Random) -> store.Db {
     let (time, _) = provide.clock(0u64, 0u64)
-    result.unwrap(store.memory(time, r, store.writer_opening(Memory, 268435456,
-        store.default_settings())))
+    result.unwrap(
+        store.memory(time, r, store.writer_opening(Memory, 268435456, store.default_settings())))
 }
 
 // Binds the Hub's schema and adds each of `ids` on `on`.
@@ -519,7 +520,7 @@ fn hub_with(mut db: store.Db, ids: List[Bytes], on: places.Template) -> Hub wait
     let inputs: (Hub, List[Bytes], places.Template) = (clone(h), clone(ids), clone(on))
     let added = store.run(mut db, None, inputs, fn(mut tx, t) -> Result[(), directory.Error] {
         for id in t.1 {
-            let _ = directory.add(mut tx, t.0 .sessions, id, b"seed", Some(clone(t.2)))?
+            let _ = directory.add(mut tx, t.0.sessions, id, b"seed", Some(clone(t.2)))?
         }
         Ok(())
     })
@@ -633,10 +634,10 @@ fn a_move_cut_before_its_row_write_settles_once_on_retry(r: Random) -> Result[()
         "the step did not stage the child's move")?
     let first = moved_on(mut class, key, 2u8)
     // The cut: the fold's transaction writes the row and never commits.
-    let inputs: (Hub, effects.Ack) = (clone(h), effects.Ack(job: move_job(key, new), answer: clone(
-        first)))
+    let inputs: (Hub, effects.Ack) = (clone(h), effects.Ack(job: move_job(key, new),
+        answer: clone(first)))
     let cut = store.run(mut db, None, inputs, fn(mut tx, t) -> Result[(), ()] {
-        let _ = effects.settle(mut tx, t.0 .sessions, t.1)
+        let _ = effects.settle(mut tx, t.0.sessions, t.1)
         Error(())
     })
     let Ok(Aborted(_)) = take cut else {

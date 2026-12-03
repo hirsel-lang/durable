@@ -6,24 +6,14 @@
 expires `ttl_ms` after creation. `lifetime_ms` is its maximum lifetime, fixed at creation and
 at least `ttl_ms`: no renewal moves the expiry past creation plus `lifetime_ms`.
 
-`auth.renew(tx, t, proof, ttl_ms)` slides a verified session's expiry to
-`min(now + ttl_ms, created + lifetime_ms)`. It never moves the expiry earlier, and it keeps the
-session id and cookie value. A session revoked or expired at `now` is refused with `Rejected`,
-so a renewal never resurrects one. The returned Session carries the new `expires_at_ms` and
-`renewed_at_ms = now`. How often to renew is the caller's policy. For example, a handler
-renews only when `auth.renewed_at_ms(proof)` is at least a day old:
+`auth.renew(mut tx, t, proof, ttl_ms)` slides a verified session's expiry to
+`min(now + ttl_ms, created + lifetime_ms)`. The expiry never moves earlier, and the
+session keeps its id and cookie value. A revoked or expired session returns `Rejected`.
 
-```hirsel
-fn session_expiry(mut tx: store.Tx, t: auth.Tables, cookie: String) -> Result[u64, auth.Error] {
-    auth.with_session(mut tx, t, cookie, scoped fn(mut inner: store.Tx, proof: auth.Proof) ->
-        Result[u64, auth.Error] {
-        if store.info(mut inner).at - auth.renewed_at_ms(proof) < 86400000 {
-            return Ok(auth.expires_at_ms(proof))
-        }
-        Ok(auth.renew(mut inner, t, proof, 604800000)?.expires_at_ms)
-    })
-}
-```
+For cookie-bearing HTTP requests, `auth.verify_and_renew(mut tx, t, cookie, ttl_ms,
+renew_after_ms)` verifies the session and writes a renewal only when the interval has
+elapsed. It returns the session and a boolean indicating whether to refresh the cookie.
+Pass zero for `renew_after_ms` to skip automatic renewal.
 
 `verify`, the Runner adapter behind `auth.transact`, the session monitor and new scoped tokens
 read the renewed expiry. A wire bound before the renewal keeps the expiry it bound with and
@@ -32,22 +22,54 @@ closes that wire through the session monitor.
 
 ## Browser origin checks
 
-Configure an HTTPS origin with `auth.browser_origin(value)`. For local development
-and tests, use `auth.browser_origin_loopback(value)` with `http://127.0.0.1`,
-`http://localhost`, or `http://[::1]`. An explicit port must be between 1 and
-65535. The loopback constructor lowercases the ASCII scheme and host and accepts
-only an origin without userinfo, path, query, fragment, or whitespace.
+Use `auth.browser_origin` for HTTPS. The constructor lowercases the ASCII scheme and
+host, removes the default port, and preserves any other valid port. Use
+`auth.browser_origin_loopback` for HTTP on `127.0.0.1`, `localhost`, or `[::1]`.
+`auth.browser_origin_http_explicit` opts into a specific non-loopback HTTP preview
+origin. Passkey relying parties require HTTPS.
 
-Both constructors return a `BrowserOrigin` for `auth.check_request` and
-`auth.check_stream`. When the checks require an Origin header, it must match
-the configured text exactly, including any explicit port. Passkey relying
-parties require HTTPS.
+`auth.origin_policy` trusts one origin. `auth.origin_policy_with` can also trust
+explicit cross-origin peers. On unsafe cookie-bearing requests, `auth.check_csrf`
+checks `Sec-Fetch-Site` and `Origin`, with an exact-origin fallback for browsers that
+omit Fetch Metadata. Use `auth.check_stream_csrf` for SSE and WebSockets and
+`auth.check_login_csrf` for unauthenticated form posts. `auth.validate_return_to`
+checks the destination against a relative-path or explicit origin policy.
+
+## OIDC at the HTTP edge
+
+Configure a provider with `auth.presets` or `auth.oidc_client.discover_provider`, then
+start an `auth.oidc_client.OidcRuntime` with the application's network and clock grants.
+Discovery requires an exact issuer match and carries the provider's asymmetric signature
+allowlist into verification. The runtime narrows any client secret to the token endpoint's
+TLS host. With `ClientSecretBasic`, supply a Secret containing the already Base64-encoded
+RFC 6749 client credentials. With `ClientSecretPost`, supply the original Secret. Public
+PKCE clients accept no Secret. The explicit `LoopbackHttpTestOnly` transport sends only
+public-client PKCE credentials over HTTP, confined to numeric loopback addresses.
+
+`auth.edge` provides login, callback, session, and logout handlers. Pass scoped functions
+that connect those handlers to the application's transactions. The login transaction uses
+`auth.begin_oidc_flow` to record the redirect and optional application metadata. The
+callback computes `auth.challenge_proof` outside the Store and passes the digest to
+`auth.claim_oidc_flow`. A successful claim spends the ceremony before the client sends the
+authorization code. The completion transaction receives verified identity data and a
+fresh session registration. The callback clears the pre-authentication cookie on both
+success and refusal.
+
+`auth.cookie` handles repeated Cookie fields and refuses ambiguous names. Its standard
+HTTPS cookies use `__Host-` for sessions and `__Secure-` for scoped pre-authentication.
+`clear_cookie` sends both epoch `Expires` and `Max-Age=0` with the configured scope.
+
+The runtime verifies JWTs with a bounded `auth.jwks` cache. A key miss can request one
+rate-limited refresh. Successful refreshes replace the snapshot, and verification refuses
+stale keys. `auth.oidc_client.verify_backchannel_logout` verifies a logout token and returns
+its `jti` and session or subject. The application owns replay tracking and revocation.
 
 ## Scoped bearer credentials
 
 Use `auth.mint_scoped` to issue a short-lived token for one issuer, audience and
-action. Send the compact token as UTF-8 bytes in Hello. The generated client
-supplies those bytes through its `credential` option. See the
+action. Pass the compact token as UTF-8 bytes in the generated client's `credential`
+option. The client sends `Authorization: Bearer <token>` on the `hirsel.11` upgrade.
+The binder receives the complete Authorization value. See the
 [SDK client example](https://github.com/hirsel-lang/hirsel/blob/main/docs/spec/sdk.md#scoped-bearer-credentials).
 
 Bind `hirsel.ai/auth@1` under the `auth` alias in the Place manifest. In its
@@ -128,7 +150,8 @@ token with `tls_send(<token endpoint name>)`. No `String` copy of either is kept
 refresh, `refresh_token` is the rotated token, or a share of the one sent when the provider
 keeps it.
 
-`OAuth2Error` is `Provider(ErrorCode)` for a 400 or 401 with an RFC 6749 §5.2 body, where
+`OAuth2Error` is `Provider(ErrorCode)` for an RFC 6749 §5.2 error body in a 400, 401,
+or 200 response, where
 `ErrorCode` is `InvalidRequest`, `InvalidClient`, `InvalidGrant`, `UnauthorizedClient`,
 `UnsupportedGrantType`, `InvalidScope` or `Unrecognized`, or `Local(Error)`: `Rejected` for a
 refused state, a malformed or incomplete response or another status, `Unavailable` for a

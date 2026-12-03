@@ -21,8 +21,8 @@ fn notify_peer(_grant: (), _caller: runner.Caller, take _notice: auth.Invalidati
 /// bound wire and refuses a rebind.
 @test
 fn scoped_invalidation(c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Error] waits {
-    let mut source = result.unwrap(store.memory(c, r, store.writer_opening(Memory, 268435456,
-        store.default_settings())))
+    let mut source = result.unwrap(
+        store.memory(c, r, store.writer_opening(Memory, 268435456, store.default_settings())))
     let h = store.bind_declaration(mut source, Migrate, issuer_schema)?
     let (take cookie, take registration) = auth.fresh(r)
     let args: (auth.Tables, auth.Registration, String) = (clone(h.authn), take registration,
@@ -47,17 +47,17 @@ fn scoped_invalidation(c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Er
     let signer = scoped_signer(r, ED_PRIVATE)
     let verifier = scoped_public()
     let scope = auth.Scope(issuer: "source", audience: "target", action: "read")
-    let token = result.unwrap(auth.mint_scoped(signer, EdDsa, scope, result_row.value, host.wall_ms(
-        c), 30000))
-    let scoped_access = result.unwrap(auth.verify_scoped(token, verifier, EdDsa, scope,
-        host.wall_ms(c)))
-    let mut target = result.unwrap(store.memory(c, r, store.writer_opening(Memory, 268435456,
-        store.default_settings())))
+    let token = result.unwrap(
+        auth.mint_scoped(signer, EdDsa, scope, result_row.value, host.wall_ms(c), 30000))
+    let scoped_access = result.unwrap(
+        auth.verify_scoped(token, verifier, EdDsa, scope, host.wall_ms(c)))
+    let mut target = result.unwrap(
+        store.memory(c, r, store.writer_opening(Memory, 268435456, store.default_settings())))
     let dest = store.bind_declaration(mut target, Migrate, auth.declare)?
     let branch = store.main_branch(target)
     let head = store.follow(mut target, branch)?
-    let (service, take worker) = result.unwrap(auth.monitor(tasks, c, store.reader(target,
-        store.READER_PIN_MIN)?, head, dest, 8, 1048576))
+    let (service, take worker) = result.unwrap(
+        auth.monitor(tasks, c, store.reader(target, store.READER_PIN_MIN)?, head, dest, 8, 1048576))
     let admitted = result.unwrap(auth.bind_scoped(scoped_access, 7, service, c))
     if list.len(admitted.binding.caller.subject) == 22 {
         fail("scoped token yielded a full session id")
@@ -68,13 +68,13 @@ fn scoped_invalidation(c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Er
         let op = result.unwrap(effect.operation(code.describe(notify_peer)))
         let mut allowed = runner.triggers.empty_entries()
         result.unwrap(effect.allow(mut allowed, op))
-        auth.revoke_and_notify(mut tx, env.0 .authn, env.1 .id, env.0 .steps, allowed, op)
+        auth.revoke_and_notify(mut tx, env.0.authn, env.1.id, env.0.steps, allowed, op)
     })?
     let Committed(take sent) = take emitted else {
         fail("atomic revoke and effect")
     }
-    if let Pending = effect.status(store.reader(source, store.READER_PIN_MIN)?, store.snapshot(
-        source), h.triggers, sent.value)? {} else {
+    if let Pending = effect.status(store.reader(source, store.READER_PIN_MIN)?,
+        store.snapshot(source), h.triggers, sent.value)? {} else {
         fail("push absent after commit")
     }
     let applied: (auth.Tables, auth.Invalidation, store.StoreId) = (take dest, clone(notice),
@@ -83,7 +83,7 @@ fn scoped_invalidation(c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Er
         if let Ok(_) = auth.invalidate(mut tx, env.0, env.2, env.1) {
             fail("wrong source")
         }
-        auth.invalidate(mut tx, env.0, env.1 .origin, env.1)
+        auth.invalidate(mut tx, env.0, env.1.origin, env.1)
     })?
     let Committed(_) = received else {
         fail("invalidation commit")
