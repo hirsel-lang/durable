@@ -31,7 +31,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: hirsel-lang/hirsel
-          ref: f7110b6114762c09900b268cc6e6846e9d686ead
+          ref: 2b07d650f7465e4e3ea98e0396f70f7829bad0e0
           path: hirsel-source
           persist-credentials: false
       - name: Build the pinned Hirsel toolchain

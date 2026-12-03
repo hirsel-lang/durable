@@ -147,128 +147,11 @@ pub fn validate_provider(spec: ProviderSpec, transport: auth.Transport) -> Resul
     Ok(())
 }
 
-type FetchResult = Result[(u16, Bytes), auth.Error]
-
-type FetchCall: send {
-    request: std.http_client.Fetch,
-    deadline: u64,
-    response: Sender[FetchResult]
-}
-
-type FetchWorker: send {
-    call: FetchCall,
-    client: std.http_client.Client,
-    finished: Sender[u64],
-    index: u64
-}
-
-fn fetch_worker(take work: FetchWorker) waits {
-    let FetchWorker(call: take call, client: take http, finished: take finished, index: index) =
-        take work
-    let made = fetch(http, call.request, call.deadline)
-    let _ = channel.try_send(call.response, take made)
-    let _ = channel.try_send(finished, index)
-}
-
-fn fetch(http: std.http_client.Client, req: std.http_client.Fetch, until: u64) ->
-    FetchResult waits {
-    let mut body: Bytes = list.new()
-    let head = std.http_client.fetch_all(http, mut body, req, until) ?=> |_| Unavailable
-    Ok((std.http_client.status(head), take body))
-}
-
-type Dispatcher: send {
-    calls: Receiver[FetchCall],
-    ready: Sender[bool],
-    trust: Trust,
-    net: Net,
-    clock: Clock,
-    tasks: Tasks
-}
-
-const CONNECTIONS: u16 = 8
-
-const WAITERS: u16 = 32
-
-type InFlight {
-    worker: Task[()],
-    deadline: u64
-}
-
-fn rejoin(mut jobs: Map[u64, InFlight], id: u64, expired: bool) waits {
-    let Some(InFlight(worker: take worker, ..)) = map.remove(mut jobs, id) else {
-        return
-    }
-    if expired {
-        let _ = std.task.cancel_join(take worker)
-    } else {
-        let _ = task.join(take worker)
-    }
-}
-
-// Hirsel gap: the std HTTP pool handle is send-only and has no sharing operation.
-// The owner mints a handle for each bounded in-flight request on its one pool.
-fn dispatch(take job: Dispatcher) waits {
-    let Dispatcher(calls: take calls, ready: take ready, trust: take trust, net: net, clock: clock,
-        tasks: tasks) = take job
-    let mut limits = std.http_client.limits(std.jwt.MAX_TOKEN * 2)
-    limits.redirects = Return
-    limits.conns_max = CONNECTIONS
-    limits.waiters_max = WAITERS
-    let Ok(take pool) = std.http_client.pool(net, clock, tasks, take trust, limits) else {
-        let _ = channel.try_send(ready, false)
-        return
-    }
-    let _ = channel.try_send(ready, true)
-    let (to, done): (Sender[u64], Receiver[u64]) = channel.new(int.widen(CONNECTIONS))
-    let mut jobs: Map[u64, InFlight] = map.new()
-    let mut index = 0u64
-    loop {
-        while let Ok(id) = channel.try_receive(done) {
-            rejoin(mut jobs, id, false)
-        }
-        while map.len(jobs) == int.widen(CONNECTIONS) {
-            let mut first = 0u64
-            let mut deadline = 18446744073709551615u64
-            for (id, active) in jobs {
-                if active.deadline <= deadline {
-                    first = id
-                    deadline = active.deadline
-                }
-            }
-            match channel.receive_until(done, At(clock, deadline)) {
-                Ok(id) => rejoin(mut jobs, id, false),
-                Error(Empty) => rejoin(mut jobs, first, true),
-                Error(Closed) => return,
-            }
-        }
-        let Ok(take call) = channel.receive(calls) else {
-            return
-        }
-        if host.mono_ns(clock) >= call.deadline {
-            let _ = channel.try_send(call.response, Error(Unavailable))
-            continue
-        }
-        let deadline = call.deadline
-        let work = FetchWorker(call: take call, client: std.http_client.handle(pool),
-            finished: channel.sender(to), index: index)
-        match task.try_spawn(tasks, bytes 2097152, take work, fetch_worker) {
-            Ok(take worker) => {
-                map.insert(mut jobs, index, InFlight(worker: take worker, deadline: deadline))
-                index += 1
-            },
-            Error((_, take refused)) => {
-                let _ = channel.try_send(refused.call.response, Error(Unavailable))
-            },
-        }
-    }
-}
-
 pub opaque type OidcClient: send {
     spec: Arc[ProviderSpec],
     secret: Option[Secret],
     transport: auth.Transport,
-    calls: Sender[FetchCall],
+    http: std.http_client.Client,
     keys: Option[jwks.JwksHandle],
     clock: Clock
 }
@@ -276,7 +159,7 @@ pub opaque type OidcClient: send {
 pub opaque type OidcRuntime {
     client: OidcClient,
     keys: Option[jwks.JwksCache],
-    dispatcher: Task[()]
+    pool: std.http_client.Pool
 }
 
 fn share_transport(transport: auth.Transport) -> auth.Transport {
@@ -296,8 +179,8 @@ pub fn share_client(c: OidcClient) -> OidcClient {
         None => None,
     }
     OidcClient(spec: arc.share(c.spec), secret: take credential,
-        transport: share_transport(c.transport), calls: channel.sender(c.calls), keys: take keys,
-        clock: c.clock)
+        transport: share_transport(c.transport), http: std.http_client.share(c.http),
+        keys: take keys, clock: c.clock)
 }
 
 pub fn client(rt: OidcRuntime) -> OidcClient {
@@ -305,8 +188,8 @@ pub fn client(rt: OidcRuntime) -> OidcClient {
 }
 
 pub fn stop(take rt: OidcRuntime) waits {
-    let OidcRuntime(keys: take keys, dispatcher: take dispatcher, ..) = take rt
-    let _ = std.task.cancel_join(take dispatcher)
+    let OidcRuntime(keys: take keys, pool: take pool, ..) = take rt
+    let _ = take pool
     if let Some(take cache) = take keys {
         jwks.stop(take cache)
     }
@@ -355,28 +238,26 @@ pub fn start(take spec: ProviderSpec, take client_secret: Option[Secret],
         Some(cache) => Some(jwks.handle(cache)),
         None => None,
     }
-    let (calls, incoming): (Sender[FetchCall], Receiver[FetchCall]) = channel.new(
-        int.widen(WAITERS))
-    let (ready, wait): (Sender[bool], Receiver[bool]) = channel.new(1)
-    let setup = Dispatcher(calls: take incoming, ready: take ready,
-        trust: auth.transport_trust(transport), net: net, clock: clock, tasks: tasks)
-    let dispatcher = task.try_spawn(tasks, bytes 33554432, take setup, dispatch) ?=> |_| Unavailable
-    let Ok(true) = channel.receive(wait) else {
-        return Error(Unavailable)
-    }
+    let mut limits = std.http_client.limits(std.jwt.MAX_TOKEN * 2)
+    limits.redirects = Return
+    limits.conns_max = 8
+    limits.waiters_max = 32
+    let pool = std.http_client.pool(net, clock, tasks, auth.transport_trust(transport),
+        limits) ?=> |_| Unavailable
     let runtime = OidcClient(spec: arc.new(take spec), secret: take credential,
-        transport: take transport, calls: take calls, keys: take handle, clock: clock)
-    Ok(OidcRuntime(client: take runtime, keys: take keys, dispatcher: take dispatcher))
+        transport: take transport, http: std.http_client.handle(pool), keys: take handle,
+        clock: clock)
+    Ok(OidcRuntime(client: take runtime, keys: take keys, pool: take pool))
 }
 
-fn request(c: OidcClient, take req: std.http_client.Fetch, deadline: u64) -> FetchResult waits {
+fn request(c: OidcClient, req: std.http_client.Fetch, deadline: u64) -> Result[(u16, Bytes),
+    auth.Error] waits {
     if host.mono_ns(c.clock) >= deadline {
         return Error(Unavailable)
     }
-    let (reply, answer): (Sender[FetchResult], Receiver[FetchResult]) = channel.new(1)
-    channel.try_send(c.calls,
-        FetchCall(request: take req, deadline: deadline, response: take reply)) ?=> |_| Unavailable
-    channel.receive_until(answer, At(c.clock, deadline)) ?=> |_| Unavailable
+    let mut body: Bytes = list.new()
+    let head = std.http_client.fetch_all(c.http, mut body, req, deadline) ?=> |_| Unavailable
+    Ok((std.http_client.status(head), take body))
 }
 
 fn param(mut writer: std.uri.FormWriter, mut query: Bytes, name: Bytes, value: String) {
@@ -576,7 +457,7 @@ fn user_info(c: OidcClient, fields: Map[String, String], endpoint: String, host:
         value: Public(b"hirsel-auth"))]
     let req = std.http_client.Fetch(method: "GET", url: clone(endpoint), headers: take headers,
         body: list.new())
-    let (status, take body) = request(c, take req, deadline)?
+    let (status, take body) = request(c, req, deadline)?
     if status != 200 {
         return Error(if status >= 500 {
             Unavailable
@@ -616,7 +497,7 @@ pub fn exchange_and_verify(c: OidcClient, claimed: auth.ClaimedOidc, code: Strin
     let _ = effective_redirect_uri(c, Some(clone(claimed.redirect_uri))) ?=> Local
     let req = auth.oidc_token_request(c.spec.token_endpoint, c.spec.client_id, claimed.redirect_uri,
         code, preauth_cookie, c.spec.client_auth, c.secret, c.transport) ?=> Local
-    let (status, take body) = request(c, take req, deadline_ns) ?=> Local
+    let (status, take body) = request(c, req, deadline_ns) ?=> Local
     let text = auth.token_document(status, take body)?
     let fields = members(text) ?=> Local
     let verified = match c.spec.verification {

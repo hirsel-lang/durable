@@ -59,7 +59,7 @@ fn serve_cookie_law(take job: (Listener, Clock, Tasks, Receiver[u64])) waits {
     let mut listeners: List[Listener] = list.with_capacity(1)
     list.push(mut listeners, take listener)
     let (errors, _) = provide.stderr(bytes 0, None)
-    result.unwrap(std.http.serve_with_stop(Listeners(take listeners), clock, tasks, errors,
+    result.unwrap(std.http.serve_with_stop(Listeners(take listeners, None), clock, tasks, errors,
         std.http.defaults(), result.unwrap(std.router.build(take routes)), (), take stop))
 }
 

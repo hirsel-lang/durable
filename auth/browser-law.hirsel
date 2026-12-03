@@ -67,7 +67,7 @@ fn serve_browser_law(take job: BrowserLawServer) waits {
     let mut sockets: List[Listener] = list.with_capacity(1)
     list.push(mut sockets, take listener)
     let (errors, _) = provide.stderr(bytes 0, None)
-    result.unwrap(std.http.serve_with_stop(Listeners(take sockets), clock, tasks, errors,
+    result.unwrap(std.http.serve_with_stop(Listeners(take sockets, None), clock, tasks, errors,
         std.http.defaults(), result.unwrap(std.router.build(take routes)), take policy, take stop))
 }
 

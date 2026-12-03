@@ -5,7 +5,7 @@ archive=$1
 pack_report=$2
 read -r id version root < "$pack_report"
 test "$id" = hirsel.ai/auth@1
-test "$version" = 1.1.0
+test "$version" = 1.1.1
 [[ $root =~ ^sha256:[0-9a-f]{64}$ ]]
 
 fixture=$(mktemp -d)
