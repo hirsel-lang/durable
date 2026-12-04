@@ -109,27 +109,37 @@ fn extras(s: String, mut c: std.json.Cursor) -> Result[Extra, std.json.Error] {
     })
 }
 
+/// Signature and registered claim rules shared by pinned and refreshed public keys.
+pub fn id_token_rules(issuer: String, client_id: String, take allow: std.jwt.Allow, now_ms: u64,
+    leeway_secs: u64) -> std.jwt.Rules {
+    std.jwt.Rules(allow: take allow, now_secs: now_ms / 1000, leeway_secs, iss: Some(clone(issuer)),
+        aud: Some(clone(client_id)), require_exp: true)
+}
+
+/// OIDC claims required after signature and registered claim verification.
+pub fn id_token_subject(claims: std.jwt.Claims, client_id: String, nonce: String) -> Result[String,
+    Error] {
+    let Some(sub) = view claims.sub else {
+        return Error(Rejected)
+    }
+    if sub == "" || string.byte_len(sub) > 255 || claims.iat == None || nonce == "" {
+        return Error(Rejected)
+    }
+    let extra = std.json.decode(claims.json, extras) ?=> |_| Rejected
+    if extra.nonce != Some(clone(nonce)) || (list.len(claims.aud) > 1 || extra.azp != None) &&
+        extra.azp != Some(clone(client_id)) {
+        return Error(Rejected)
+    }
+    Ok(clone(sub))
+}
+
 fn verify_id(p: Provider, keys: std.jwt.PublicKeys, nonce: String, id_token: String, now_ms: u64) ->
     Result[Identity, Error] {
-    let mut other: List[std.jwt.Alg] = list.new()
-    list.push(mut other, Es256)
-    list.push(mut other, EdDsa)
-    let rules = std.jwt.Rules(allow: std.jwt.Allow(first: Rs256, rest: take other),
-        now_secs: now_ms / 1000, leeway_secs: 0, iss: Some(clone(p.issuer)),
-        aud: Some(clone(p.client_id)), require_exp: true)
+    let allow = std.jwt.Allow(first: Rs256, rest: [Es256, EdDsa])
+    let rules = id_token_rules(p.issuer, p.client_id, take allow, now_ms, 0)
     let jwt = std.jwt.verify_jwt_public(id_token, rules, keys) ?=> |_| Rejected
-    let Some(sub) = view jwt.claims.sub else {
-        return Error(Rejected)
-    }
-    if sub == "" || string.byte_len(sub) > 255 || jwt.claims.iat == None {
-        return Error(Rejected)
-    }
-    let extra = std.json.decode(jwt.claims.json, extras) ?=> |_| Rejected
-    if extra.nonce != Some(clone(nonce)) || (list.len(jwt.claims.aud) > 1 || extra.azp != None) &&
-        extra.azp != Some(clone(p.client_id)) {
-        return Error(Rejected)
-    }
-    Ok(Identity(issuer: clone(p.issuer), subject: clone(sub)))
+    Ok(Identity(issuer: clone(p.issuer), subject: id_token_subject(jwt.claims, p.client_id,
+        nonce)?))
 }
 
 pub fn finish_oidc(mut tx: store.Tx, t: Tables, state: String, browser: String, id_token: String,

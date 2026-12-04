@@ -1,0 +1,372 @@
+type IdTokenCase {
+    subject: String,
+    issuer: String,
+    audience: String,
+    registered: String,
+    nonce: bool,
+    authorized_party: String,
+    accepted: bool
+}
+
+fn corpus_case(subject: String, audience: String, registered: String, nonce: bool, party: String,
+    accepted: bool) -> IdTokenCase {
+    IdTokenCase(subject: clone(subject), issuer: ISS, audience: clone(audience),
+        registered: clone(registered), nonce: nonce, authorized_party: clone(party),
+        accepted: accepted)
+}
+
+fn corpus_token(entry: IdTokenCase, nonce: String, r: Random) -> String {
+    let mut claims = string.from("{\"iss\":")
+    std.json.push_quoted(mut claims, entry.issuer)
+    string.push(mut claims, ",\"sub\":")
+    std.json.push_quoted(mut claims, entry.subject)
+    string.push(mut claims, ",\"aud\":")
+    string.push(mut claims, entry.audience)
+    string.push(mut claims, entry.registered)
+    string.push(mut claims, entry.authorized_party)
+    string.push(mut claims, ",\"nonce\":")
+    std.json.push_quoted(mut claims, if entry.nonce {
+        clone(nonce)
+    } else {
+        "wrong nonce"
+    })
+    string.push(mut claims, "}")
+    law_sign(r, claims, None)
+}
+
+@test
+fn law_id_token_policy_store_and_waiting_verifier_agree(r: Random, tasks: Tasks) -> Result[(),
+    store.Error] waits {
+    let (c, take wall) = provide.clock(0, 1000000)
+    let mut db = store.memory(c, r,
+        store.writer_opening(Memory, 268435456, store.default_settings()))?
+    let tables = store.bind_declaration(mut db, Migrate, auth.declare)?
+    let pinned = result.unwrap(auth.parse_provider_jwks(JWKS))
+    let install_args: (auth.Tables, auth.ProviderJwks) = (clone(tables), clone(pinned))
+    let installed = store.run(mut db, None, take install_args, fn(mut tx, args) -> Result[(),
+        auth.Error] {
+        let p = auth.Provider(issuer: ISS, client_id: CLIENT,
+            token_endpoint: "https://issuer.test/token", redirect_uri: EDGE_REDIRECT)
+        auth.cache_provider(mut tx, args.0, p, args.1, 1100000)
+    })?
+    let Committed(_) = installed else {
+        fail("provider was not installed")
+    }
+    let spec = test_oidc(PublicPkceOnly)
+    let aud = "\"client +~\""
+    let multi = "[\"client +~\",\"another\"]"
+    let times = ",\"iat\":900,\"exp\":1100"
+    let mut at_limit = string.new()
+    for _ in 0u64 .. 255u64 {
+        string.push(mut at_limit, "x")
+    }
+    let mut over_limit = string.from(at_limit)
+    string.push(mut over_limit, "x")
+    let mut foreign_issuer = corpus_case("42", aud, times, true, "", false)
+    foreign_issuer.issuer = "https://foreign.test"
+    let entries = [
+        corpus_case("42", aud, times, true, "", true),
+        corpus_case(at_limit, aud, times, true, "", true),
+        corpus_case(over_limit, aud, times, true, "", false),
+        corpus_case("", aud, times, true, "", false),
+        corpus_case("42", aud, times, false, "", false),
+        corpus_case("42", "\"foreign\"", times, true, "", false),
+        corpus_case("42", aud, ",\"exp\":1100", true, "", false),
+        corpus_case("42", aud, ",\"iat\":900", true, "", false),
+        corpus_case("42", aud, ",\"iat\":1001,\"exp\":1100", true, "", false),
+        corpus_case("42", aud, ",\"iat\":900,\"exp\":1000", true, "", false),
+        corpus_case("42", multi, times, true, "", false),
+        corpus_case("42", multi, times, true, ",\"azp\":\"client +~\"", true),
+        corpus_case("42", multi, times, true, ",\"azp\":\"foreign\"", false),
+        corpus_case("42", aud, times, true, ",\"azp\":\"foreign\"", false),
+        corpus_case("42", aud, times, true, ",\"azp\":null", false),
+        take foreign_issuer,
+    ]
+    for entry in entries {
+        let (take verifier, take seed) = auth.fresh_challenge(r)
+        let open_args: (auth.Tables, auth.ChallengeSeed) = (clone(tables), take seed)
+        let opened = store.run(mut db, None, take open_args, fn(mut tx, args) -> Result[
+            auth.OidcRequest, auth.Error] {
+            auth.begin_oidc(mut tx, args.0, ISS, args.1, 60000)
+        })?
+        let Committed(done) = opened else {
+            fail("the Store ceremony was not opened")
+        }
+        let prompt = view done.value.challenge
+        let token = corpus_token(entry, prompt.challenge, r)
+        let finish_args: (auth.Tables, String, String, String, auth.ProviderJwks) = (clone(tables),
+            clone(prompt.state), clone(verifier), clone(token), clone(pinned))
+        let checked = store.run(mut db, None, take finish_args, fn(mut tx, args) -> Result[
+            auth.Identity, auth.Error] {
+            auth.finish_oidc(mut tx, args.0, args.1, args.2, args.3, args.4)
+        })?
+        let (n, take peer) = tls_edge_peer(tasks, test_grant("id_token", token, ""), 2, false)
+        let runtime = result.unwrap(
+            oidc_client.start(clone(spec), None, Some(JWKS), Tls(System), n, c, r, tasks))
+        let client = oidc_client.client(runtime)
+        let ceremony = edge_claim(spec, prompt.challenge)
+        let tokens = result.unwrap(
+            oidc_client.exchange_tokens(client, ceremony, "code", verifier, EDGE_DEADLINE))
+        let verified = oidc_client.verify(client, ceremony, tokens, EDGE_DEADLINE)
+        if entry.accepted {
+            let Committed(stored) = checked else {
+                fail("Store refused an admitted ID token")
+            }
+            let waiting = result.unwrap(take verified)
+            assert(stored.value.issuer == waiting.issuer && waiting.issuer == ISS)
+            assert(stored.value.subject == waiting.subject && waiting.subject == entry.subject)
+        } else {
+            let Aborted(refused) = checked else {
+                fail("Store admitted an invalid ID token")
+            }
+            let Rejected = refused.value else {
+                fail("Store refused for a reason other than the ID token")
+            }
+            let Error(Rejected) = verified else {
+                fail("waiting verifier admitted an invalid ID token")
+            }
+        }
+        let Some(_) = result.unwrap(task.join(take peer)) else {
+            fail("the token request was not observed")
+        }
+        oidc_client.stop(take runtime)
+    }
+    let _ = take wall
+    Ok(())
+}
+
+@test
+fn law_signed_access_client_binding_and_opaque_reply(r: Random, tasks: Tasks) -> Result[(),
+    auth.Error] waits {
+    let (c, take wall) = provide.clock(0, 1000000)
+    let mut spec = test_oidc(PublicPkceOnly)
+    spec.verification = SignedTokens
+    let token = law_sign(r,
+        "{\"iss\":\"https://issuer.test\",\"sub\":\"42\",\"client\":\"client +~\",\"other\":\"wrong\",\"aud\":\"client +~\",\"iat\":900,\"exp\":1100}",
+        None)
+    for (extra, present) in [
+        (",\"profile\":{\"label\":\"Test User\"}", false),
+        (",\"id_token\":null,\"profile\":{\"label\":\"Test User\"}", true),
+        (",\"id_token\":{},\"profile\":{\"label\":\"Test User\"}", true),
+    ] {
+        let mut suffix = string.from(extra)
+        string.push(mut suffix, ",\"refresh_token\":{\"secret\":\"private-refresh\"}")
+        let (n, take server) = tls_edge_peer(tasks, test_grant("access_token", token, suffix), 2,
+            false)
+        let rt = oidc_client.start(clone(spec), None, Some(JWKS), Tls(System), n, c, r, tasks)?
+        let client = oidc_client.client(rt)
+        let ceremony = edge_claim(spec, "nonce")
+        let tokens = result.unwrap(
+            oidc_client.exchange_tokens(client, ceremony, "code", EDGE_VERIFIER, EDGE_DEADLINE))
+        assert(oidc_client.has_id_token(tokens) == present)
+        assert(
+            oidc_client.extension_object(tokens, "profile")? == Some("{\"label\":\"Test User\"}"))
+        for key in ["access_token", "refresh_token", "id_token", "missing"] {
+            assert(oidc_client.extension_object(tokens, key)? == None)
+        }
+        let signed = oidc_client.verify_access_jwt(client, tokens, StringClaim("client"),
+            EDGE_DEADLINE)?
+        assert(signed.sub == Some("42") && signed.iss == Some(ISS))
+        let audience = oidc_client.verify_access_jwt(client, tokens, Audience, EDGE_DEADLINE)?
+        assert(audience.sub == Some("42"))
+        for key in ["other", "missing", ""] {
+            let Error(Rejected) = oidc_client.verify_access_jwt(client, tokens,
+                StringClaim(clone(key)), EDGE_DEADLINE) else {
+                fail("admitted a missing or foreign binding")
+            }
+        }
+        let Error(Rejected) = oidc_client.verify_id_token(client, ceremony, tokens,
+            EDGE_DEADLINE) else {
+            fail("an absent or malformed ID token was accepted")
+        }
+        let Error(Rejected) = oidc_client.verify(client, ceremony, tokens, EDGE_DEADLINE) else {
+            fail("custom mode used the built-in verifier")
+        }
+        let Some(_) = result.unwrap(task.join(take server)) else {
+            fail("the token request was not observed")
+        }
+        oidc_client.stop(take rt)
+    }
+    let _ = take wall
+    Ok(())
+}
+
+fn user_info_case(r: Random, tasks: Tasks, c: Clock, selector: oidc_client.UserInfoSubject,
+    profile: String, want: Option[String]) -> Result[(), auth.Error] waits {
+    let (api, take service) = provide.net(bytes 65536)
+    let mut spec = test_oidc(PublicPkceOnly)
+    spec.verification = OAuth2UserInfo("https://issuer.test/user", "issuer.test", clone(selector))
+    spec.include_nonce = false
+    spec.jwks_uri = None
+    let wire = http_token_reply("200 OK", "{\"access_token\":\"private-user-token\"}", true)
+    let answered = http_token_reply("200 OK", profile, false)
+    let peer = task.spawn(tasks, bytes 1048576, ExchangePeer(net: take service, reply: take wire,
+        expect: ["&code=", "&code_verifier="], secrets: 2, requests: 2,
+        profile: Some(take answered)), token_peer)
+    let runtime = oidc_client.start(clone(spec), None, None, Tls(System), api, c, r, tasks)?
+    let client = oidc_client.client(runtime)
+    let authz = oidc_client.authorization_url(client, auth.OidcRequest(
+        challenge: auth.Challenge(state: "st", challenge: "unique-nonce"), code_challenge: "proof"),
+        None)?
+    assert(string.find(authz, 0, "&nonce=") == None)
+    assert(string.find(authz, 0, "&state=st") != None)
+    assert(string.find(authz, 0, "&code_challenge=proof") != None)
+    assert(string.find(authz, 0, "&code_challenge_method=S256") != None)
+    let ceremony = edge_claim(spec, "unique-nonce")
+    let tokens = result.unwrap(
+        oidc_client.exchange_tokens(client, ceremony, "code", EDGE_VERIFIER, EDGE_DEADLINE))
+    assert(oidc_client.extension_object(tokens, "access_token")? == None)
+    let verified = oidc_client.verify(client, ceremony, tokens, EDGE_DEADLINE)
+    if let Some(subject) = view want {
+        let identity = result.unwrap(take verified)
+        assert(identity.subject == subject && identity.issuer == ISS)
+    } else {
+        let Error(Rejected) = verified else {
+            fail("invalid user-info subject was accepted")
+        }
+    }
+    let Some(take sealed) = result.unwrap(task.join(take peer)) else {
+        fail("token exchange or protected user-info access was not observed")
+    }
+    assert(list.len(sealed) == 3)
+    let _ = result.unwrap(secret.narrow(sealed[2], "tls_send(issuer.test)"))
+    oidc_client.stop(take runtime)
+    Ok(())
+}
+
+@test
+fn law_user_info_subject_is_explicit_and_bearer_is_protected(r: Random, tasks: Tasks) -> Result[(),
+    auth.Error] waits {
+    let (c, take wall) = provide.clock(0, 1000000)
+    let sub: oidc_client.UserInfoSubject = TextField("sub")
+    let id: oidc_client.UserInfoSubject = TextOrUnsignedField("id")
+    user_info_case(r, tasks, c, sub, "{\"sub\":\"subject\",\"id\":12}", Some("subject"))?
+    user_info_case(r, tasks, c, id, "{\"sub\":\"ignored\",\"id\":18446744073709551615}",
+        Some("18446744073709551615"))?
+    user_info_case(r, tasks, c, id, "{\"id\":\"0012\"}", Some("0012"))?
+    for invalid in ["{\"sub\":\"fallback\"}", "{\"id\":null}", "{\"id\":\"\"}",
+        "{\"id\":18446744073709551616}", "{\"id\":-1}", "{\"id\":1.0}", "{\"id\":1e2}"] {
+        user_info_case(r, tasks, c, id, invalid, None)?
+    }
+    user_info_case(r, tasks, c, sub, "{\"id\":12}", None)?
+    user_info_case(r, tasks, c, sub, "{\"sub\":12}", None)?
+    let _ = take wall
+    Ok(())
+}
+
+@test
+fn law_oauth_token_error_precedence_and_duplicate_members(n: Net, real: Clock, r: Random,
+    tasks: Tasks) -> Result[(), auth.Error] waits {
+    let (c, take wall) = provide.clock(0, 1000000)
+    let (take base, take remote, take seen, take stop, take server) = json_peer(n, real, tasks,
+        "{}")
+    let mut spec = test_oidc(PublicPkceOnly)
+    spec.issuer = clone(base)
+    spec.authorization_endpoint = test_url(base, "/authorize")
+    spec.token_endpoint = test_url(base, "/token")
+    spec.redirect_uri = test_url(base, "/callback")
+    spec.jwks_uri = None
+    for reserved in ["state", "redirect_uri", "code_challenge", "nonce"] {
+        spec.extra_authorize_params = [(clone(reserved), "https://foreign.test")]
+        let Error(Rejected) = oidc_client.validate_provider(spec, LoopbackHttpTestOnly) else {
+            fail("authorization security parameter could be overridden")
+        }
+    }
+    spec.extra_authorize_params = list.new()
+    spec.include_nonce = false
+    let Error(Rejected) = oidc_client.validate_provider(spec, LoopbackHttpTestOnly) else {
+        fail("standard OIDC startup did not require a nonce")
+    }
+    spec.include_nonce = true
+    let rt = oidc_client.start(clone(spec), None, Some(JWKS), LoopbackHttpTestOnly, n, c, r, tasks)?
+    let client = oidc_client.client(rt)
+    let ceremony = edge_claim(spec, "nonce")
+    let rejected: auth.OAuth2Error = Local(Rejected)
+    let replies: List[(u16, String, auth.OAuth2Error)] = [
+        (200u16, "{\"error\":\"invalid_grant\",\"id_token\":{},\"access_token\":null}", Provider(
+            InvalidGrant)),
+        (400u16, "{\"error\":\"invalid_scope\"}", Provider(InvalidScope)),
+        (401u16, "{\"error\":\"invalid_client\"}", Provider(InvalidClient)),
+        (200u16, "{\"error\":\"unknown_code\"}", Provider(Unrecognized)),
+        (200u16, "{\"error\":\"\",\"id_token\":\"present\"}", clone(rejected)),
+        (200u16, "{\"error\":null,\"id_token\":\"present\"}", clone(rejected)),
+        (400u16, "{\"error\":4}", clone(rejected)),
+        (401u16, "{\"error\":\"invalid_client\",\"err\\u006fr\":\"invalid_scope\"}", clone(
+            rejected)),
+        (200u16, "{\"id_token\":null,\"id_token\":\"present\"}", clone(rejected)),
+        (200u16, "{\"profile\":{},\"profile\":{}}", clone(rejected)),
+        (400u16, "{\"id_token\":\"present\"}", clone(rejected)),
+        (503u16, "{\"error\":\"invalid_client\"}", Local(Unavailable)),
+    ]
+    for (status, text, expect) in replies {
+        latest.publish(remote, arc.new(JsonPeerReply(status: status, text: clone(text))))
+        let Error(cause) = oidc_client.exchange_tokens(client, ceremony, "code", EDGE_VERIFIER,
+            EDGE_DEADLINE) else {
+            fail("error reply was accepted")
+        }
+        let same = match (view cause, view expect) {
+                (Provider(InvalidGrant), Provider(InvalidGrant))
+                | (Provider(InvalidScope), Provider(InvalidScope))
+                | (Provider(InvalidClient), Provider(InvalidClient))
+                | (Provider(Unrecognized), Provider(Unrecognized))
+                | (Local(Rejected), Local(Rejected))
+                | (Local(Unavailable), Local(Unavailable)) => true,
+            _ => false,
+        }
+        assert(same)
+        json_seen(seen, b"/token")
+        no_json_fetch(seen)
+    }
+    oidc_client.stop(take rt)
+    json_peer_stop(real, stop, take server)
+    let _ = take wall
+    Ok(())
+}
+
+@test
+fn law_logout_modes_validate_decoded_names_and_encode_once(r: Random, tasks: Tasks) -> Result[(),
+    auth.Error] waits {
+    let (c, take wall) = provide.clock(0, 1000000)
+    let (n, take unused) = provide.net(bytes 0)
+    let mut spec = test_oidc(PublicPkceOnly)
+    let invalid_modes: List[oidc_client.LogoutMode] = [
+        FrontChannel("https://issuer.test/logout", "", "return"),
+        FrontChannel("https://issuer.test/logout", "session", ""),
+        FrontChannel("https://issuer.test/logout", "same", "same"),
+        FrontChannel("https://issuer.test/logout?%73ess%69on=existing", "session", "return"),
+        FrontChannel("https://issuer.test/logout?return+url=existing", "session", "return url"),
+        FrontChannel("https://issuer.test/logout?%zz=x", "session", "return"),
+        FrontChannel("https://issuer.test/logout#fragment", "session", "return"),
+        OidcEndSession("https://issuer.test/logout?post_logout_redirect_%75ri=existing"),
+    ]
+    for bad in invalid_modes {
+        spec.logout = clone(bad)
+        let Error(Rejected) = oidc_client.validate_provider(spec, Tls(System)) else {
+            fail("invalid logout endpoint or parameter configuration")
+        }
+    }
+    let destination = "https://client.test/ok?x=%2B&y=two words"
+    let modes: List[(oidc_client.LogoutMode, Option[String])] = [
+        (LocalOnly, None),
+        (OidcEndSession("https://issuer.test/logout"), Some(
+            "https://issuer.test/logout?post_logout_redirect_uri=https%3A%2F%2Fclient.test%2Fok%3Fx%3D%252B%26y%3Dtwo+words")),
+        (FrontChannel("https://issuer.test/logout?keep=%2B", "session id", "next"), Some(
+            "https://issuer.test/logout?keep=%2B&session+id=id+%2B%25&next=https%3A%2F%2Fclient.test%2Fok%3Fx%3D%252B%26y%3Dtwo+words")),
+    ]
+    for (mode, wanted) in modes {
+        spec.logout = clone(mode)
+        let rt = oidc_client.start(clone(spec), None, Some(JWKS), Tls(System), n, c, r, tasks)?
+        let client = oidc_client.client(rt)
+        assert(oidc_client.logout_url(client, Some("id +%"), destination) == wanted)
+        if let FrontChannel(..) = mode {
+            assert(oidc_client.logout_url(client, None, destination) == None)
+            assert(oidc_client.logout_url(client, Some(""), destination) == None)
+        } else {
+            assert(oidc_client.logout_url(client, None, destination) == wanted)
+        }
+        oidc_client.stop(take rt)
+    }
+    let _ = take unused
+    let _ = take wall
+    Ok(())
+}

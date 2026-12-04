@@ -37,10 +37,10 @@ checks the destination against a relative-path or explicit origin policy.
 
 ## OIDC at the HTTP edge
 
-Configure a provider with `auth.presets` or `auth.oidc_client.discover_provider`, then
-start an `auth.oidc_client.OidcRuntime` with the application's network and clock grants.
-Discovery requires an exact issuer match and carries the provider's asymmetric signature
-allowlist into verification. The runtime narrows any client secret to the token endpoint's
+Configure a static `auth.oidc_client.ProviderSpec` or obtain one with
+`auth.oidc_client.discover_provider`. Start an `OidcRuntime` with the application's network
+and clock grants. Discovery requires an exact issuer match and carries the issuer's
+asymmetric signature allowlist into verification. The runtime narrows any client secret to the token endpoint's
 TLS host. With `ClientSecretBasic`, supply a Secret containing the already Base64-encoded
 RFC 6749 client credentials. With `ClientSecretPost`, supply the original Secret. Public
 PKCE clients accept no Secret. The explicit `LoopbackHttpTestOnly` transport sends only
@@ -51,9 +51,30 @@ that connect those handlers to the application's transactions. The login transac
 `auth.begin_oidc_flow` to record the redirect and optional application metadata. The
 callback computes `auth.challenge_proof` outside the Store and passes the digest to
 `auth.claim_oidc_flow`. A successful claim spends the ceremony before the client sends the
-authorization code. The completion transaction receives verified identity data and a
-fresh session registration. The callback clears the pre-authentication cookie on both
-success and refusal.
+authorization code. The callback exchanges that code once and passes the request-local
+`TokenReply` and the exchange deadline to the verifier hook. It generates a session
+registration after the verifier returns an identity, then calls the completion transaction.
+The callback clears the pre-authentication cookie on success and refusal.
+
+Use `oidc_client.verify` for standard OIDC or OAuth user-info. `OidcIdToken` requires
+`include_nonce: true`, which discovery sets. `OAuth2UserInfo` takes the TLS endpoint,
+its host and an explicit subject selector. `TextField("sub")` requires a nonempty string.
+`TextOrUnsignedField("id")` accepts nonempty text or an unsigned 64-bit integer rendered
+in decimal. Pure OAuth can omit the nonce. Both modes send state and S256 proof.
+
+Use `SignedTokens` with public keys and an application verifier for issuer-specific token
+responses. `has_id_token` reports member presence, including invalid values. Verify a
+present ID token with `verify_id_token` using the ceremony nonce. For a signed access
+token, `verify_access_jwt` checks the signature, issuer, times and an explicit client
+binding (`Audience` or `StringClaim(name)`). `extension_object` reads a named
+application response object. Bind any profile data used for sign-in to the verified subject.
+Token values stay inside the reply.
+
+`LocalOnly` leaves logout at the application. `OidcEndSession(endpoint)` adds
+`post_logout_redirect_uri`. `FrontChannel(endpoint, session_param, return_param)`
+adds the session ID and return target using the configured parameter names. It omits
+the provider redirect when the session ID is missing or empty. The edge applies the
+application's return policy and checks POST and CSRF before revoking the local session.
 
 `auth.cookie` handles repeated Cookie fields and refuses ambiguous names. Its standard
 HTTPS cookies use `__Host-` for sessions and `__Secure-` for scoped pre-authentication.
@@ -72,7 +93,7 @@ option. The client sends `Authorization: Bearer <token>` on the `hirsel.11` upgr
 The binder receives the complete Authorization value. See the
 [SDK client example](https://github.com/hirsel-lang/hirsel/blob/main/docs/spec/sdk.md#scoped-bearer-credentials).
 
-Bind `hirsel.ai/auth@1` under the `auth` alias in the Place manifest. In its
+Bind `hirsel.ai/auth@2` under the `auth` alias in the Place manifest. In its
 bind mint, configure the verifier with the key, algorithm
 and accepted scope. The key and clock reach `bind_app` through the per-bind grant.
 
@@ -106,8 +127,8 @@ The returned Session keeps its own expiry, so a bound wire lives until the sourc
 
 ## OAuth 2.0 authorization code
 
-For third-party APIs (GitHub, Google and the like) that grant an access token without an ID
-token: RFC 6749 §4.1 with RFC 7636 PKCE S256. OIDC sign-in is this flow plus ID-token
+Use RFC 6749 §4.1 with RFC 7636 PKCE S256 for third-party APIs that grant an access
+token. OIDC sign-in is this flow plus ID-token
 verification: `exchange_oidc` sends the same token request and reads the same response.
 
 1. `auth.fresh_challenge(r)` gives the verifier for the browser's HttpOnly pre-auth cookie and
@@ -116,7 +137,7 @@ verification: `exchange_oidc` sends the same token request and reads the same re
    S256 digest) and returns the authorization URL with `response_type=code`, `client_id`,
    `redirect_uri`, `scope` (space-joined), `state`, `code_challenge` and
    `code_challenge_method=S256`. The endpoints must be `https`, and `client.resource_names`
-   must list at least one TLS-3 name pattern (`api.github.com`, `*.googleapis.com`).
+   must list at least one TLS-3 name pattern (`api.example.test`, `*.resources.example.test`).
 2. On the redirect, `auth.claim_oauth2(mut tx, t, state, browser) -> Result[Claim, Error]`
    deletes the row. A second claim of the same state, a foreign browser or an expired state is
    `Rejected`. The state is spent before the code is disclosed.

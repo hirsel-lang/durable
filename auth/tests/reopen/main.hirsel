@@ -1,0 +1,78 @@
+const ISSUER: String = "https://issuer.test"
+
+const JWKS: String =
+    "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}]}"
+
+fn seed_store(mut db: store.Db, tables: auth.Tables, r: Random, out: Stdout) waits {
+    let (take cookie, take reg) = auth.fresh(r)
+    let (take verifier, take seed) = auth.fresh_challenge(r)
+    let keys = result.unwrap(auth.parse_provider_jwks(JWKS))
+    let fixture: (auth.Tables, auth.Registration, auth.ChallengeSeed, auth.ProviderJwks) =
+        (clone(tables), take reg, take seed, take keys)
+    let outcome = result.unwrap(store.run(mut db, None, take fixture, fn(mut tx, data) ->
+        Result[String, auth.Error] {
+        let p = auth.Provider(issuer: ISSUER, client_id: "fixture",
+            token_endpoint: "https://issuer.test/token", redirect_uri: "https://app.test/cb")
+        auth.cache_provider(mut tx, data.0, p, data.3, 1100000)?
+        auth.create(mut tx, data.0, data.1, b"existing-principal", 60000, 60000)?
+        let req = auth.begin_oidc_flow(mut tx, data.0, ISSUER, "fixture", "https://app.test/cb",
+            "/app", b"existing-metadata", data.2, 60000)?
+        Ok(clone(req.challenge.state))
+    }))
+    let Committed(done) = outcome else {
+        fail("could not write Auth 1 data")
+    }
+    result.unwrap(store.durable(mut db, done.ticket))
+    result.unwrap(stdout.write(out, cookie))
+    result.unwrap(stdout.write(out, "\n"))
+    result.unwrap(stdout.write(out, verifier))
+    result.unwrap(stdout.write(out, "\n"))
+    result.unwrap(stdout.write(out, done.value))
+    result.unwrap(stdout.write(out, "\n"))
+}
+
+fn verify_store(mut db: store.Db, tables: auth.Tables, argv: Args) waits {
+    let reader = result.unwrap(store.reader(db, store.READER_PIN_MIN))
+    let keys = result.unwrap(auth.load_provider_jwks(reader, store.snapshot(db), tables, ISSUER))
+    assert(std.jwt.public_len(auth.provider_public_keys(keys)) == 1)
+    let verifier = option.unwrap(args.get(argv, 2))
+    let proof = result.unwrap(auth.challenge_proof(verifier))
+    let values: (auth.Tables, String, String, auth.ChallengeProof) = (clone(tables),
+        clone(option.unwrap(args.get(argv, 1))), clone(option.unwrap(args.get(argv, 3))),
+        take proof)
+    let outcome = result.unwrap(store.run(mut db, None, take values, fn(mut tx, data) ->
+        Result[(), auth.Error] {
+        let session = auth.verify(mut tx, data.0, data.1)?
+        assert(session.subject == b"existing-principal" && session.expires_at_ms == 1060000)
+        let claimed = auth.claim_oidc_flow(mut tx, data.0, data.2, data.3, Some(ISSUER))?
+        assert(claimed.app_meta == b"existing-metadata" && claimed.return_to == "/app")
+        assert(claimed.issuer == ISSUER && claimed.client_id == "fixture")
+        let Error(Rejected) = auth.claim_oidc_flow(mut tx, data.0, data.2, data.3, None) else {
+            fail("reopened ceremony admitted a replay")
+        }
+        Ok(())
+    }))
+    let Committed(_) = outcome else {
+        fail("could not use Auth 1 data in Auth 2")
+    }
+}
+
+pub fn main(d: Dir, r: Random, tasks: Tasks, argv: Args, out: Stdout) -> Result[(), Exit] waits {
+    let phase = option.unwrap(args.get(argv, 0))
+    let (clock, take wall) = provide.clock(0, 1000000)
+    let mut options = store.writer_opening(Directory, 268435456, store.default_settings())
+    options.settings.create = Some(phase == "seed")
+    let mut db = result.unwrap(store.open(tasks, d, clock, r, options))
+    if phase == "seed" {
+        let tables = result.unwrap(store.bind_declaration(mut db, Migrate, auth.declare))
+        seed_store(mut db, tables, r, out)
+    } else {
+        assert(phase == "reopen")
+        let tables = result.unwrap(store.bind_declaration(mut db, Open, auth.declare))
+        verify_store(mut db, tables, argv)
+        result.unwrap(stdout.write(out, "reopened existing Auth data\n"))
+    }
+    result.unwrap(store.close(take db))
+    let _ = take wall
+    Ok(())
+}

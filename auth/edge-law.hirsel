@@ -92,6 +92,7 @@ type LawEdge: send {
     cfg: edge.EdgeConfig,
     oidc: oidc_client.OidcClient,
     calls: Sender[LawCall],
+    claimed_flow: Latest[ClaimNotice],
     random: Random,
     clock: Clock
 }
@@ -122,9 +123,19 @@ fn law_edge_route(req: std.http.Request, _scratch: Region, mut _out: std.http.Re
                 iss))) ?=> |_| ExpiredOrReplayed else {
                 fail("claim returned the wrong outcome")
             }
+            latest.publish(state.claimed_flow, arc.new(ClaimNotice(committed: true)))
             Ok(take row)
+        }, scoped fn(client: oidc_client.OidcClient, row: auth.ClaimedOidc,
+            tokens: oidc_client.TokenReply, deadline: u64) -> Result[oidc_client.VerifiedIdentity,
+            auth.Error] waits {
+            assert(!latest.read(state.claimed_flow).committed)
+            assert(deadline > host.mono_ns(state.clock))
+            let mut who = oidc_client.verify_id_token(client, row, tokens, deadline)?
+            who.name = Some("verified by callback")
+            Ok(take who)
         }, scoped fn(row: auth.ClaimedOidc, who: oidc_client.VerifiedIdentity,
             take reg: auth.Registration) -> Result[edge.CallbackCommit, edge.CallbackError] waits {
+            assert(who.name == Some("verified by callback"))
             let Completed(take made) = law_store(state,
                 Complete(clone(row.return_to), clone(who.subject),
                 take reg)) ?=> |_| Internal else {
@@ -186,7 +197,8 @@ fn serve_law_edge(take args: (Listener, Clock, Tasks, LawEdge, Receiver[u64])) w
     let (errors, _) = provide.stderr(bytes 0, None)
     let make: scoped[view] fn() -> LawEdge = fn() -> LawEdge {
         LawEdge(cfg: clone(state.cfg), oidc: oidc_client.share_client(state.oidc),
-            calls: channel.sender(state.calls), random: state.random, clock: state.clock)
+            calls: channel.sender(state.calls), claimed_flow: latest.handle(state.claimed_flow),
+            random: state.random, clock: state.clock)
     }
     result.unwrap(std.http.serve_with_factory(take sockets, c, tasks, errors, std.http.defaults(),
         result.unwrap(std.router.build(take routes)), 4096, make, Some(take stop)))
@@ -284,13 +296,15 @@ fn law_edge_full_lifecycle_headers_csrf_and_error_cookie_clear(n: Net, real: Clo
     r: Random) -> Result[(), ()] waits {
     let (c, take wall) = provide.clock(0, 1000000)
     let mut hand = take wall
-    let (take issuer, take remote, take seen, take stop_peer, take provider) = json_peer(n, real,
-        tasks, "{}")
+    let claimed_flow = latest.new(arc.new(ClaimNotice(committed: false)))
+    let (take issuer, take remote, take seen, take stop_peer, take provider) = json_peer_with_claim(
+        n, real, tasks, "{}", Some(latest.handle(claimed_flow)))
     let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 16))
     let mut app = string.from("http://127.0.0.1:")
     std.string.push_uint(mut app, int.widen(addr.port), 10, 0, '0')
     let mut spec = test_oidc(PublicPkceOnly)
     spec.issuer = clone(issuer)
+    spec.verification = SignedTokens
     spec.authorization_endpoint = test_url(issuer, "/authorize")
     spec.token_endpoint = test_url(issuer, "/token")
     spec.jwks_uri = None
@@ -308,8 +322,8 @@ fn law_edge_full_lifecycle_headers_csrf_and_error_cookie_clear(n: Net, real: Clo
         preauth_cookie: cookie.preauth_cookie("preauth", false), session_ttl_ms: EDGE_TTL,
         session_max_lifetime_ms: EDGE_LIFETIME, renew_after_ms: EDGE_RENEW,
         challenge_ttl_ms: EDGE_CHALLENGE, callback_timeout_ms: 8000, return_to_param: "next")
-    let state = LawEdge(cfg: take cfg, oidc: oidc_client.client(runtime), calls: take tx, random: r,
-        clock: c)
+    let state = LawEdge(cfg: take cfg, oidc: oidc_client.client(runtime), calls: take tx,
+        claimed_flow: take claimed_flow, random: r, clock: c)
     let (stop_edge, ending): (Sender[u64], Receiver[u64]) = channel.new(1)
     let server = task.spawn(tasks, bytes 33554432, (take listener, real, tasks, take state,
         take ending), serve_law_edge)
@@ -321,6 +335,16 @@ fn law_edge_full_lifecycle_headers_csrf_and_error_cookie_clear(n: Net, real: Clo
     let late = edge_http(n, real, addr, "GET", callback_path(expired),
         delivered_cookie(expired, "preauth="), None)
     assert(std.http_client.status(late) == 410 && preauth_cleared(late))
+    no_json_fetch(seen)
+    let bad = edge_http(n, real, addr, "GET", "/auth/login?next=/app", None, None)
+    let bad_cookie = delivered_cookie(bad, "preauth=")
+    latest.publish(remote, arc.new(JsonPeerReply(status: 200, text: "{\"id_token\":null}")))
+    let refused_token = edge_http(n, real, addr, "GET", callback_path(bad), bad_cookie, None)
+    assert(std.http_client.status(refused_token) == 502 && preauth_cleared(refused_token))
+    assert(delivered_cookie(refused_token, "session=") == None)
+    json_seen(seen, b"/token")
+    let refused_replay = edge_http(n, real, addr, "GET", callback_path(bad), bad_cookie, None)
+    assert(std.http_client.status(refused_replay) == 410 && preauth_cleared(refused_replay))
     no_json_fetch(seen)
     let denied = edge_http(n, real, addr, "GET", "/auth/login?next=/deny", None, None)
     publish_login_token(r, issuer, authorize_pair(denied, b"nonce"), remote)

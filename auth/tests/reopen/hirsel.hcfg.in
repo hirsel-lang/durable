@@ -1,0 +1,13 @@
+pkg_v1.Package(
+    name: "local/auth-reopen",
+    version: "1.0.0",
+    min_hirsel: "0.4.4",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main")],
+    dependencies: [
+        ("auth", Published(package: "hirsel.ai/auth", major: @AUTH_MAJOR@, root: "@AUTH_ROOT@",
+            locator: @AUTH_LOCATOR@, authority: [Dir, Net, Clock, Random, Tasks, Secret])),
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("store", Toolchain(package: "store", major: 1, authority: [])),
+    ],
+)

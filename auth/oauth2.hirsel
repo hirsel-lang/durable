@@ -1,7 +1,7 @@
 /// A third-party OAuth 2.0 client registration (RFC 6749 §2). The client
 /// secret is not part of it: each token call takes it as a Secret.
 /// `resource_names` are the TLS-3 name patterns of the resource servers the
-/// access token is sealed to (its `tls_send` uses), for example `api.github.com`.
+/// access token is sealed to (its `tls_send` uses).
 pub type Client: codec + send {
     client_id: String,
     authorize_endpoint: String,

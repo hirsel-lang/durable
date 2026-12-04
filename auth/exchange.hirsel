@@ -89,98 +89,66 @@ fn read_text(s: String, mut c: std.json.Cursor) -> Result[String, std.json.Error
     Ok(take decoded)
 }
 
-fn text_once(mut slot: Option[String], s: String, mut c: std.json.Cursor) -> Result[(),
-    std.json.Error] {
-    if slot != None {
-        return Error(Syntax(0))
-    }
-    slot = std.json.read_option(s, mut c, read_text)?
-    Ok(())
+pub fn json_members(text: String) -> Result[Map[String, String], Error] {
+    Ok(std.json.decode(text, fn(s: String, mut cursor: std.json.Cursor) -> Result[Map[String,
+        String], std.json.Error] {
+        std.json.record_of(s, mut cursor, map.new(), fn(key: String, input: String,
+            mut value: std.json.Cursor, mut out: Map[String, String]) -> Result[(),
+            std.json.Error] {
+            if map.contains(out, key) {
+                return Error(Syntax(0))
+            }
+            let raw = std.json.read_raw(input, mut value)?
+            map.insert(mut out, clone(key), clone(raw))
+            Ok(())
+        })
+    }) ?=> |_| Rejected)
 }
 
-/// Reads a token string and seals it under `uses` at once. An empty token is
-/// refused; the decoded text is moved into the Secret.
-fn sealed_once(mut slot: Option[Secret], uses: String, s: String, mut c: std.json.Cursor) -> Result[
-    (), std.json.Error] {
-    if let Some(_) = slot {
-        return Error(Syntax(0))
+fn token_field[T](fields: Map[String, String], key: String, read: scoped fn(String,
+    mut std.json.Cursor) -> Result[T, std.json.Error]) -> Result[Option[T], Error] {
+    let Some(raw) = map.get(fields, key) else {
+        return Ok(None)
     }
-    let Some(take text) = std.json.read_option(s, mut c, read_text)? else {
-        return Ok(())
+    if raw == "null" {
+        return Ok(None)
+    }
+    Ok(Some(std.json.decode(raw, read) ?=> |_| Rejected))
+}
+
+fn seal_token(fields: Map[String, String], field: String, uses: String) -> Result[Option[Secret],
+    Error] {
+    let Some(take text) = token_field(fields, field, read_text)? else {
+        return Ok(None)
     }
     if text == "" {
-        return Error(Syntax(0))
+        return Error(Rejected)
     }
-    slot = Some(secret.seal(string.into_bytes(take text), uses) ?=> |_| Syntax(0))
-    Ok(())
+    Ok(Some(secret.seal(string.into_bytes(take text), uses) ?=> |_| Rejected))
 }
 
-fn token_response(s: String, mut cursor: std.json.Cursor, sealing: Option[Sealing]) -> Result[Reply,
-    std.json.Error] {
-    let seed = Reply(access_token: None, token_type: None, expires_in: None, refresh_token: None,
-        scope: None, id_token: None)
-    std.json.record_of(s, mut cursor, take seed, fn(k: String, text: String, mut v: std.json.Cursor,
-        mut out: Reply) -> Result[(), std.json.Error] {
-        if k == "access_token" || k == "refresh_token" {
-            let Some(p) = view sealing else {
-                return std.json.skip_value(text, mut v)
-            }
-            if k == "access_token" {
-                sealed_once(mut out.access_token, p.access, text, mut v)?
-            } else {
-                sealed_once(mut out.refresh_token, p.refresh, text, mut v)?
-            }
-        } else if k == "token_type" {
-            text_once(mut out.token_type, text, mut v)?
-        } else if k == "scope" {
-            text_once(mut out.scope, text, mut v)?
-        } else if k == "id_token" {
-            text_once(mut out.id_token, text, mut v)?
-        } else if k == "expires_in" {
-            if let Some(_) = out.expires_in {
-                return Error(Syntax(0))
-            }
-            out.expires_in = std.json.read_option(text, mut v, std.json.read_u64)?
-        } else {
-            std.json.skip_value(text, mut v)?
-        }
-        Ok(())
-    })
+fn token_response(fields: Map[String, String], sealing: Option[Sealing]) -> Result[Reply, Error] {
+    let (take access, take refresh) = match sealing {
+        Some(p) => (seal_token(fields, "access_token", p.access)?, seal_token(fields,
+            "refresh_token", p.refresh)?),
+        None => (None, None),
+    }
+    Ok(Reply(access_token: take access, token_type: token_field(fields, "token_type", read_text)?,
+        expires_in: token_field(fields, "expires_in", std.json.read_u64)?,
+        refresh_token: take refresh, scope: token_field(fields, "scope", read_text)?,
+        id_token: token_field(fields, "id_token", read_text)?))
 }
 
-fn error_response(s: String, mut cursor: std.json.Cursor) -> Result[Option[ErrorCode],
-    std.json.Error] {
-    let seed: Option[ErrorCode] = None
-    std.json.record_of(s, mut cursor, take seed, fn(k: String, text: String, mut v: std.json.Cursor,
-        mut out: Option[ErrorCode]) -> Result[(), std.json.Error] {
-        if k == "error" {
-            if let Some(_) = out {
-                return Error(Syntax(0))
-            }
-            let word = read_text(text, mut v)?
-            if word == "" {
-                return Ok(())
-            }
-            out = Some(if word == "invalid_request" {
-                InvalidRequest
-            } else if word == "invalid_client" {
-                InvalidClient
-            } else if word == "invalid_grant" {
-                InvalidGrant
-            } else if word == "unauthorized_client" {
-                UnauthorizedClient
-            } else if word == "unsupported_grant_type" {
-                UnsupportedGrantType
-            } else if word == "invalid_scope" {
-                InvalidScope
-            } else {
-                Unrecognized
-            })
-        } else {
-            std.json.skip_value(text, mut v)?
-        }
-        Ok(())
-    })
+fn error_code(word: String) -> ErrorCode {
+    match word {
+        "invalid_request" => InvalidRequest,
+        "invalid_client" => InvalidClient,
+        "invalid_grant" => InvalidGrant,
+        "unauthorized_client" => UnauthorizedClient,
+        "unsupported_grant_type" => UnsupportedGrantType,
+        "invalid_scope" => InvalidScope,
+        _ => Unrecognized,
+    }
 }
 
 fn tls_send_use(url: String) -> Result[String, Error] {
@@ -296,11 +264,8 @@ fn token_call(x: Exchanger, endpoint: String, take form: Form, take access: Opti
     let mut body: Bytes = list.new()
     let head = std.http_client.fetch_all(std.http_client.handle(x.pool), mut body, request,
         deadline_ns) ?=> |_| Local(Unavailable)
-    let text = token_document(std.http_client.status(head), take body)?
-    Ok(std.json.decode(text, fn(s: String, mut c: std.json.Cursor) -> Result[Reply,
-        std.json.Error] {
-        token_response(s, mut c, sealing)
-    }) ?=> |_| Local(Rejected))
+    let fields = token_fields(std.http_client.status(head), take body)?
+    Ok(token_response(fields, sealing) ?=> Local)
 }
 
 fn token_request(endpoint: String, take form: Form, basic: Option[Secret]) ->
@@ -373,7 +338,7 @@ pub fn oidc_token_request(endpoint: String, client_id: String, redirect_uri: Str
 }
 
 /// Checks the status and the OAuth error member before reading a successful grant.
-pub fn token_document(status: u16, take body: Bytes) -> Result[String, OAuth2Error] {
+pub fn token_fields(status: u16, take body: Bytes) -> Result[Map[String, String], OAuth2Error] {
     if status >= 500 {
         return Error(Local(Unavailable))
     }
@@ -381,13 +346,18 @@ pub fn token_document(status: u16, take body: Bytes) -> Result[String, OAuth2Err
         return Error(Local(Rejected))
     }
     let text = string.from_utf8(take body) ?=> |_| Local(Rejected)
-    if let Some(code) = std.json.decode(text, error_response) ?=> |_| Local(Rejected) {
-        return Error(Provider(code))
+    let fields = json_members(text) ?=> Local
+    if let Some(raw) = map.get(fields, "error") {
+        let word = std.json.decode(raw, read_text) ?=> |_| Local(Rejected)
+        if word == "" {
+            return Error(Local(Rejected))
+        }
+        return Error(Provider(error_code(word)))
     }
     if status != 200 {
         return Error(Local(Rejected))
     }
-    Ok(take text)
+    Ok(take fields)
 }
 
 /// RFC 6749 §4.1.3 with the RFC 7636 verifier. The code and verifier travel

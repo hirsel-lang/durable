@@ -84,9 +84,11 @@ pub fn handle_login[E](req: std.http.Request, cfg: EdgeConfig, client: oidc_clie
 
 fn callback(req: std.http.Request, cfg: EdgeConfig, client: oidc_client.OidcClient, random: Random,
     clock: Clock, claim_tx: scoped fn(String, take auth.ChallengeProof, Option[String]) -> Result[
-    auth.ClaimedOidc, CallbackError] waits, complete_tx: scoped fn(auth.ClaimedOidc,
-    oidc_client.VerifiedIdentity, take auth.Registration) -> Result[CallbackCommit,
-    CallbackError] waits) -> Result[std.http.Response, CallbackError] waits {
+    auth.ClaimedOidc, CallbackError] waits, verify: scoped fn(oidc_client.OidcClient,
+    auth.ClaimedOidc, oidc_client.TokenReply, u64) -> Result[oidc_client.VerifiedIdentity,
+    auth.Error] waits, complete_tx: scoped fn(auth.ClaimedOidc, oidc_client.VerifiedIdentity,
+    take auth.Registration) -> Result[CallbackCommit, CallbackError] waits) -> Result[
+    std.http.Response, CallbackError] waits {
     if std.http.method(req) != b"GET" {
         return Error(MissingParams)
     }
@@ -114,8 +116,9 @@ fn callback(req: std.http.Request, cfg: EdgeConfig, client: oidc_client.OidcClie
     let target = auth.validate_return_to(claimed.return_to, cfg.return_to) ?=> |_| ExpiredOrReplayed
     let deadline = order.min(std.http.handler_deadline(req),
         std.clock.deadline_after_ms(host.mono_ns(clock), cfg.callback_timeout_ms))
-    let verified = oidc_client.exchange_and_verify(client, claimed, code, verifier,
+    let reply = oidc_client.exchange_tokens(client, claimed, code, verifier,
         deadline) ?=> |_| ExchangeFailed
+    let verified = verify(client, claimed, reply, deadline) ?=> |_| ExchangeFailed
     let (take session, take registration) = auth.fresh(random)
     let decision = complete_tx(claimed, verified, take registration)?
     let location = match take decision {
@@ -133,11 +136,14 @@ fn callback(req: std.http.Request, cfg: EdgeConfig, client: oidc_client.OidcClie
 /// Consumes the Store ceremony before the exchange, then clears the verifier on every response.
 pub fn handle_callback(req: std.http.Request, cfg: EdgeConfig, client: oidc_client.OidcClient,
     random: Random, clock: Clock, claim_tx: scoped fn(String, take auth.ChallengeProof, Option[
-    String]) -> Result[auth.ClaimedOidc, CallbackError] waits, complete_tx: scoped fn(
-    auth.ClaimedOidc, oidc_client.VerifiedIdentity, take auth.Registration) -> Result[
-    CallbackCommit, CallbackError] waits, render_error: scoped fn(CallbackError) -> Result[
-    std.http.Response, auth.Error]) -> Result[std.http.Response, auth.Error] waits {
-    let mut response = match callback(req, cfg, client, random, clock, claim_tx, complete_tx) {
+    String]) -> Result[auth.ClaimedOidc, CallbackError] waits, verify: scoped fn(
+    oidc_client.OidcClient, auth.ClaimedOidc, oidc_client.TokenReply, u64) -> Result[
+    oidc_client.VerifiedIdentity, auth.Error] waits, complete_tx: scoped fn(auth.ClaimedOidc,
+    oidc_client.VerifiedIdentity, take auth.Registration) -> Result[CallbackCommit,
+    CallbackError] waits, render_error: scoped fn(CallbackError) -> Result[std.http.Response,
+    auth.Error]) -> Result[std.http.Response, auth.Error] waits {
+    let mut response = match callback(req, cfg, client, random, clock, claim_tx, verify,
+        complete_tx) {
         Ok(take reply) => take reply,
         Error(take failure) => match render_error(failure) {
             Ok(take reply) => {
