@@ -449,8 +449,25 @@ fn law_workos_authkit_preset_access_and_id_token_shapes(r: Random, tasks: Tasks)
         workos_case(r, tasks, c, spec, test_grant("id_token", id, card), "nonce"))
     assert(verified_id.subject == "user_42" && verified_id.email == Some("a@example.test"))
     assert(verified_id.email_verified == Some(true))
-    let Error(Local(Rejected)) = workos_case(r, tasks, c, spec,
-        test_grant("id_token", id, ",\"user\":{\"id\":\"wrong\",\"email\":\"a@example.test\"}"),
+    let display = result.unwrap(workos_case(r, tasks, c, spec, test_grant("id_token", id,
+        ",\"user\":{\"id\":\"user_42\",\"name\":\" Profile Name \",\"first_name\":\"Ignored\"}"),
+        "nonce"))
+    assert(display.name == Some("Profile Name"))
+    let parts = result.unwrap(workos_case(r, tasks, c, spec, test_grant("id_token", id,
+        ",\"user\":{\"id\":\"user_42\",\"name\":\" \",\"first_name\":\" First \",\"last_name\":\" Last \"}"),
+        "nonce"))
+    assert(parts.name == Some("First Last"))
+    let blank = result.unwrap(workos_case(r, tasks, c, spec, test_grant("id_token", id,
+        ",\"user\":{\"id\":\"user_42\",\"first_name\":\" \",\"last_name\":\"\"}"), "nonce"))
+    assert(blank.name == None)
+    let signed_name = law_sign(r,
+        "{\"iss\":\"https://issuer.test/user_management/client_example\",\"sub\":\"user_42\",\"aud\":\"client_example\",\"nonce\":\"nonce\",\"iat\":900,\"exp\":1100,\"name\":\"Signed Name\"}",
+        None)
+    let signed = result.unwrap(workos_case(r, tasks, c, spec, test_grant("id_token", signed_name,
+        ",\"user\":{\"id\":\"user_42\",\"name\":\"Profile Name\"}"), "nonce"))
+    assert(signed.name == Some("Signed Name"))
+    let Error(Local(Rejected)) = workos_case(r, tasks, c, spec, test_grant("id_token", id,
+        ",\"user\":{\"id\":\"wrong\",\"name\":\"Wrong User\",\"email\":\"a@example.test\"}"),
         "nonce") else {
         fail("ID token was accepted for a different user object")
     }

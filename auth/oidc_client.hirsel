@@ -446,6 +446,31 @@ fn verify_workos(c: OidcClient, fields: Map[String, String], deadline: u64) -> R
     identity(c.spec.issuer, sub, profile, jwt.claims.json, Some(required_text(claims, "sid")?))
 }
 
+fn workos_display_name(profile: Map[String, String]) -> Result[Option[String], auth.Error] {
+    if let Some(full) = field_text(profile, "name")? {
+        let trimmed = std.string.trim(full)
+        if trimmed != "" {
+            return Ok(Some(clone(trimmed)))
+        }
+    }
+    let mut name = string.new()
+    for key in ["first_name", "last_name"] {
+        if let Some(component) = field_text(profile, key)? {
+            let trimmed = std.string.trim(component)
+            if trimmed != "" {
+                if name != "" {
+                    string.push(mut name, " ")
+                }
+                string.push(mut name, trimmed)
+            }
+        }
+    }
+    if name == "" {
+        return Ok(None)
+    }
+    Ok(Some(take name))
+}
+
 fn verify_workos_id(c: OidcClient, claimed: auth.ClaimedOidc, fields: Map[String, String],
     deadline: u64) -> Result[VerifiedIdentity, auth.Error] waits {
     let token = required_text(fields, "id_token")?
@@ -456,6 +481,9 @@ fn verify_workos_id(c: OidcClient, claimed: auth.ClaimedOidc, fields: Map[String
     let profile = members(user)?
     if required_text(profile, "id")? != verified.subject {
         return Error(Rejected)
+    }
+    if verified.name == None {
+        verified.name = workos_display_name(profile)?
     }
     if let Some(take email) = field_text(profile, "email")? {
         let email_verified = field_bool(profile, "email_verified")?
