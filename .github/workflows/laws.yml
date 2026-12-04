@@ -16,6 +16,17 @@ env:
   HIRSEL_JOBS: "2"
 
 jobs:
+  released-toolchain:
+    uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@main
+    with:
+      package-paths: |-
+        coordination
+        effect
+        inbox
+        auth
+        tenants
+      package-allow: '{"coordination":"Dir,Net,Clock,Random,Tasks,Secret","effect":"Dir,Net,Clock,Secret","auth":"Dir,Net,Clock,Random,Tasks,Secret","tenants":"Clock,Tasks,Secret,Places"}'
+
   laws:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -28,23 +39,9 @@ jobs:
         with:
           path: library
           persist-credentials: false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          repository: hirsel-lang/hirsel
-          ref: 2b07d650f7465e4e3ea98e0396f70f7829bad0e0
-          path: hirsel-source
-          persist-credentials: false
-      - name: Build the pinned Hirsel toolchain
-        working-directory: hirsel-source
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap lld python3-venv zstd
-          rustup toolchain install --no-self-update
-          cargo fetch --locked
-          python3 tools/buck2/prepare.py --local
-          prefix=$(.buck2/bin/buck2 build -j2 --show-full-simple-output //:hirsel-toolchain)
-          test -x "$prefix/hirsel"
-          echo "$prefix" >> "$GITHUB_PATH"
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@c0d19bc1976d1e777f43f163c7fe201866ac9b8c # v0.4.4-pre
+      - name: Fetch locked dependencies
+        run: hirsel fetch . --locked
       - name: Check formatting
         run: |
           hirsel fmt --check effect inbox auth coordination tenants
