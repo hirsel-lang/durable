@@ -445,8 +445,36 @@ fn law_workos_authkit_preset_access_and_id_token_shapes(r: Random, tasks: Tasks)
     let id = law_sign(r,
         "{\"iss\":\"https://issuer.test/user_management/client_example\",\"sub\":\"user_42\",\"aud\":\"client_example\",\"nonce\":\"nonce\",\"iat\":900,\"exp\":1100}",
         None)
-    assert(result.unwrap(workos_case(r, tasks, c, spec, test_grant("id_token", id, card),
-        "nonce")).subject == "user_42")
+    let verified_id = result.unwrap(
+        workos_case(r, tasks, c, spec, test_grant("id_token", id, card), "nonce"))
+    assert(verified_id.subject == "user_42" && verified_id.email == Some("a@example.test"))
+    assert(verified_id.email_verified == Some(true))
+    let Error(Local(Rejected)) = workos_case(r, tasks, c, spec,
+        test_grant("id_token", id, ",\"user\":{\"id\":\"wrong\",\"email\":\"a@example.test\"}"),
+        "nonce") else {
+        fail("ID token was accepted for a different user object")
+    }
+    let unbound = result.unwrap(workos_case(r, tasks, c, spec,
+        test_grant("id_token", id, ",\"email\":\"unbound@example.test\""), "nonce"))
+    assert(unbound.email == None && unbound.email_verified == None)
+    let signed_email = law_sign(r,
+        "{\"iss\":\"https://issuer.test/user_management/client_example\",\"sub\":\"user_42\",\"aud\":\"client_example\",\"nonce\":\"nonce\",\"iat\":900,\"exp\":1100,\"email\":\"a@example.test\",\"email_verified\":true}",
+        None)
+    let Error(Local(Rejected)) = workos_case(r, tasks, c, spec, test_grant("id_token", signed_email,
+        ",\"user\":{\"id\":\"user_42\",\"email\":\"other@example.test\"}"), "nonce") else {
+        fail("ID token and WorkOS user emails disagreed")
+    }
+    let Error(Local(Rejected)) = workos_case(r, tasks, c, spec, test_grant("id_token", signed_email,
+        ",\"user\":{\"id\":\"user_42\",\"email\":\"a@example.test\",\"email_verified\":false}"),
+        "nonce") else {
+        fail("ID token and WorkOS user email verification disagreed")
+    }
+    let unattached_flag = law_sign(r,
+        "{\"iss\":\"https://issuer.test/user_management/client_example\",\"sub\":\"user_42\",\"aud\":\"client_example\",\"nonce\":\"nonce\",\"iat\":900,\"exp\":1100,\"email_verified\":true}",
+        None)
+    let profile_only = result.unwrap(workos_case(r, tasks, c, spec, test_grant("id_token",
+        unattached_flag, ",\"user\":{\"id\":\"user_42\",\"email\":\"a@example.test\"}"), "nonce"))
+    assert(profile_only.email == Some("a@example.test") && profile_only.email_verified == None)
     let Error(Local(Rejected)) = workos_case(r, tasks, c, spec, test_grant("id_token", id, card),
         "wrong") else {
         fail("mismatched nonce accepted")

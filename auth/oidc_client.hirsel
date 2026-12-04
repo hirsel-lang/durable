@@ -446,6 +446,34 @@ fn verify_workos(c: OidcClient, fields: Map[String, String], deadline: u64) -> R
     identity(c.spec.issuer, sub, profile, jwt.claims.json, Some(required_text(claims, "sid")?))
 }
 
+fn verify_workos_id(c: OidcClient, claimed: auth.ClaimedOidc, fields: Map[String, String],
+    deadline: u64) -> Result[VerifiedIdentity, auth.Error] waits {
+    let token = required_text(fields, "id_token")?
+    let mut verified = verify_id(c, claimed, token, deadline)?
+    let Some(user) = map.get(fields, "user") else {
+        return Ok(take verified)
+    }
+    let profile = members(user)?
+    if required_text(profile, "id")? != verified.subject {
+        return Error(Rejected)
+    }
+    if let Some(take email) = field_text(profile, "email")? {
+        let email_verified = field_bool(profile, "email_verified")?
+        if let Some(token_email) = view verified.email {
+            if token_email != email || (verified.email_verified != None && email_verified != None &&
+                verified.email_verified != email_verified) {
+                return Error(Rejected)
+            }
+        }
+        if verified.email == None {
+            // The email and its verification flag must come from the same source.
+            verified.email = Some(take email)
+            verified.email_verified = email_verified
+        }
+    }
+    Ok(take verified)
+}
+
 fn user_info(c: OidcClient, fields: Map[String, String], endpoint: String, host: String,
     deadline: u64) -> Result[VerifiedIdentity, auth.Error] waits {
     let access = required_text(fields, "access_token")?
@@ -504,7 +532,7 @@ pub fn exchange_and_verify(c: OidcClient, claimed: auth.ClaimedOidc, code: Strin
         OidcIdToken => verify_id(c, claimed, required_text(fields, "id_token") ?=> Local,
             deadline_ns),
         WorkOsAuthKit => if map.contains(fields, "id_token") {
-            verify_id(c, claimed, required_text(fields, "id_token") ?=> Local, deadline_ns)
+            verify_workos_id(c, claimed, fields, deadline_ns)
         } else {
             verify_workos(c, fields, deadline_ns)
         },
