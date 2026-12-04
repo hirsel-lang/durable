@@ -7,10 +7,10 @@ fn seed_store(mut db: store.Db, tables: auth.Tables, r: Random, out: Stdout) wai
     let (take cookie, take reg) = auth.fresh(r)
     let (take verifier, take seed) = auth.fresh_challenge(r)
     let keys = result.unwrap(auth.parse_provider_jwks(JWKS))
-    let fixture: (auth.Tables, auth.Registration, auth.ChallengeSeed, auth.ProviderJwks) =
-        (clone(tables), take reg, take seed, take keys)
-    let outcome = result.unwrap(store.run(mut db, None, take fixture, fn(mut tx, data) ->
-        Result[String, auth.Error] {
+    let fixture: (auth.Tables, auth.Registration, auth.ChallengeSeed, auth.ProviderJwks) = (clone(
+        tables), take reg, take seed, take keys)
+    let outcome = result.unwrap(store.run(mut db, None, take fixture, fn(mut tx, data) -> Result[
+        String, auth.Error] {
         let p = auth.Provider(issuer: ISSUER, client_id: "fixture",
             token_endpoint: "https://issuer.test/token", redirect_uri: "https://app.test/cb")
         auth.cache_provider(mut tx, data.0, p, data.3, 1100000)?
@@ -37,11 +37,10 @@ fn verify_store(mut db: store.Db, tables: auth.Tables, argv: Args) waits {
     assert(std.jwt.public_len(auth.provider_public_keys(keys)) == 1)
     let verifier = option.unwrap(args.get(argv, 2))
     let proof = result.unwrap(auth.challenge_proof(verifier))
-    let values: (auth.Tables, String, String, auth.ChallengeProof) = (clone(tables),
-        clone(option.unwrap(args.get(argv, 1))), clone(option.unwrap(args.get(argv, 3))),
-        take proof)
-    let outcome = result.unwrap(store.run(mut db, None, take values, fn(mut tx, data) ->
-        Result[(), auth.Error] {
+    let values: (auth.Tables, String, String, auth.ChallengeProof) = (clone(tables), clone(
+        option.unwrap(args.get(argv, 1))), clone(option.unwrap(args.get(argv, 3))), take proof)
+    let outcome = result.unwrap(store.run(mut db, None, take values, fn(mut tx, data) -> Result[(),
+        auth.Error] {
         let session = auth.verify(mut tx, data.0, data.1)?
         assert(session.subject == b"existing-principal" && session.expires_at_ms == 1060000)
         let claimed = auth.claim_oidc_flow(mut tx, data.0, data.2, data.3, Some(ISSUER))?

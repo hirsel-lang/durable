@@ -7,7 +7,7 @@ This workspace contains five packages for durable Places. They require Hirsel
 | --- | --- |
 | `hirsel.ai/effect@1` | Durable effects and processed-message indexes |
 | `hirsel.ai/inbox@1` | Durable message delivery and deduplication |
-| [`hirsel.ai/auth@1`](auth/README.md) | Authentication, OIDC HTTP handlers, sessions, and scoped credentials |
+| [`hirsel.ai/auth@2`](auth/README.md) | Authentication, OIDC HTTP handlers, sessions, and scoped credentials |
 | `hirsel.ai/coordination@1` | Durable delivery, reservations, quotas, fanout, and rollups |
 | `hirsel.ai/tenants@1` | Child Place directories, lifecycle, and template rollouts |
 

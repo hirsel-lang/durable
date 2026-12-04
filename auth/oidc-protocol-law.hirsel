@@ -141,8 +141,12 @@ fn law_signed_access_client_binding_and_opaque_reply(r: Random, tasks: Tasks) ->
     let (c, take wall) = provide.clock(0, 1000000)
     let mut spec = test_oidc(PublicPkceOnly)
     spec.verification = SignedTokens
+    // A claim-bound token names its client in the claim instead of an audience.
     let token = law_sign(r,
-        "{\"iss\":\"https://issuer.test\",\"sub\":\"42\",\"client\":\"client +~\",\"other\":\"wrong\",\"aud\":\"client +~\",\"iat\":900,\"exp\":1100}",
+        "{\"iss\":\"https://issuer.test\",\"sub\":\"42\",\"client\":\"client +~\",\"other\":\"wrong\",\"iat\":900,\"exp\":1100}",
+        None)
+    let audience_token = law_sign(r,
+        "{\"iss\":\"https://issuer.test\",\"sub\":\"42\",\"client\":\"client +~\",\"aud\":\"client +~\",\"iat\":900,\"exp\":1100}",
         None)
     for (extra, present) in [
         (",\"profile\":{\"label\":\"Test User\"}", false),
@@ -167,8 +171,10 @@ fn law_signed_access_client_binding_and_opaque_reply(r: Random, tasks: Tasks) ->
         let signed = oidc_client.verify_access_jwt(client, tokens, StringClaim("client"),
             EDGE_DEADLINE)?
         assert(signed.sub == Some("42") && signed.iss == Some(ISS))
-        let audience = oidc_client.verify_access_jwt(client, tokens, Audience, EDGE_DEADLINE)?
-        assert(audience.sub == Some("42"))
+        let Error(Rejected) = oidc_client.verify_access_jwt(client, tokens, Audience,
+            EDGE_DEADLINE) else {
+            fail("audience binding admitted a token with no audience")
+        }
         for key in ["other", "missing", ""] {
             let Error(Rejected) = oidc_client.verify_access_jwt(client, tokens,
                 StringClaim(clone(key)), EDGE_DEADLINE) else {
@@ -187,6 +193,24 @@ fn law_signed_access_client_binding_and_opaque_reply(r: Random, tasks: Tasks) ->
         }
         oidc_client.stop(take rt)
     }
+    let (n, take server) = tls_edge_peer(tasks, test_grant("access_token", audience_token, ""), 2,
+        false)
+    let rt = oidc_client.start(clone(spec), None, Some(JWKS), Tls(System), n, c, r, tasks)?
+    let client = oidc_client.client(rt)
+    let ceremony = edge_claim(spec, "nonce")
+    let tokens = result.unwrap(
+        oidc_client.exchange_tokens(client, ceremony, "code", EDGE_VERIFIER, EDGE_DEADLINE))
+    let audience = oidc_client.verify_access_jwt(client, tokens, Audience, EDGE_DEADLINE)?
+    let wanted: List[String] = ["client +~"]
+    assert(audience.sub == Some("42") && audience.aud == wanted)
+    let Error(Rejected) = oidc_client.verify_access_jwt(client, tokens, StringClaim("client"),
+        EDGE_DEADLINE) else {
+        fail("claim binding admitted a token that names an audience")
+    }
+    let Some(_) = result.unwrap(task.join(take server)) else {
+        fail("the token request was not observed")
+    }
+    oidc_client.stop(take rt)
     let _ = take wall
     Ok(())
 }

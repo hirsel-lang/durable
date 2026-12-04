@@ -66,7 +66,9 @@ Use `SignedTokens` with public keys and an application verifier for issuer-speci
 responses. `has_id_token` reports member presence, including invalid values. Verify a
 present ID token with `verify_id_token` using the ceremony nonce. For a signed access
 token, `verify_access_jwt` checks the signature, issuer, times and an explicit client
-binding (`Audience` or `StringClaim(name)`). `extension_object` reads a named
+binding. `Audience` requires the token's only audience to be the client ID;
+`StringClaim(name)` requires the named claim to equal it and the token to name no
+audience. `extension_object` reads a named
 application response object. Bind any profile data used for sign-in to the verified subject.
 Token values stay inside the reply.
 

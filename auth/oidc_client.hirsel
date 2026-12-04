@@ -9,7 +9,9 @@ pub type TokenVerificationMode: codec + key + shareable + send =
     | SignedTokens
     | OAuth2UserInfo(String, String, UserInfoSubject)
 
-/// Bind a signed OAuth access token to this client's configured identifier.
+/// Binds a signed OAuth access token to this client's configured identifier:
+/// the token's single audience, or a named claim when the provider issues no
+/// audience.
 pub type ClientBinding = Audience | StringClaim(String)
 
 pub type LogoutMode: codec + key + shareable + send =
@@ -475,6 +477,8 @@ pub fn verify_access_jwt(c: OidcClient, reply: TokenReply, client_binding: Clien
         return Error(Rejected)
     }
     let token = std.json.decode(raw, string_value) ?=> |_| Rejected
+    // A claim-bound token names no audience: an audience for another service
+    // would bound it to that service instead of this client.
     let aud: Option[String] = match client_binding {
         Audience => Some(clone(c.spec.client_id)),
         StringClaim(_) => None,
