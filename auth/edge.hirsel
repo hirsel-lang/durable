@@ -183,6 +183,7 @@ fn logout_json(url: Option[String]) -> Result[std.http.Response, auth.Error] {
 }
 
 /// Protects the revocation transaction with a CSRF check before reading the session cookie.
+/// revoke_tx returns the logout_hint stored with the session, if any.
 pub fn handle_logout(req: std.http.Request, cfg: EdgeConfig, client: Option[oidc_client.OidcClient],
     format: LogoutFormat, post_logout_return_to: String, revoke_tx: scoped fn(Option[String]) ->
     Result[Option[String], auth.Error] waits) -> Result[std.http.Response, auth.Error] waits {
@@ -208,10 +209,10 @@ pub fn handle_logout(req: std.http.Request, cfg: EdgeConfig, client: Option[oidc
     }
     let _ = cookie.format_clear_cookie(cfg.session_cookie)?
     let current = cookie.cookie_value(req, cfg.session_cookie)
-    let sid = revoke_tx(current)?
+    let hint = revoke_tx(current)?
     let provider_url = match view client {
         Some(c) => match take target {
-            Some(take return_to) => oidc_client.logout_url(c, sid, take return_to),
+            Some(take return_to) => oidc_client.logout_url(c, hint, take return_to),
             None => None,
         },
         None => None,

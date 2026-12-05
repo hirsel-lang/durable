@@ -49,6 +49,7 @@ jobs:
           hirsel fmt --check --data auth/tests/escape/hirsel.hcfg.in
           hirsel fmt --check --data auth/tests/reopen/hirsel.hcfg.in
           hirsel fmt --check --data auth/tests/reopen/hirsel-old.hcfg.in
+          hirsel fmt --check --data auth/tests/interop/hirsel.hcfg.in
       - name: Check, audit, pack, and test the workspace packages
         run: |
           for member in effect inbox auth coordination tenants; do

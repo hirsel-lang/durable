@@ -75,12 +75,17 @@ passes. `Audience` requires the token's only audience to be the client ID;
 audience. `extension_object` reads a named
 application response object. Bind any profile data used for sign-in to the verified
 subject, and treat the subject as optional unless `claims.sub` is present. Token
-values stay inside the reply.
+values stay inside the reply, except the ID token an `OidcEndSession` client returns as its
+logout hint.
 
-`LocalOnly` leaves logout at the application. `OidcEndSession(endpoint)` adds
-`post_logout_redirect_uri`. `FrontChannel(endpoint, session_param, return_param)`
-adds the session ID and return target using the configured parameter names. It omits
-the provider redirect when the session ID is missing or empty. The edge applies the
+`VerifiedIdentity.logout_hint` is what the provider needs to end this sign-in: the
+verified ID token for `OidcEndSession`, the `sid` for `FrontChannel`, and nothing for
+`LocalOnly`. Store it with the session `auth.create` returns and return it from the
+logout transaction. `LocalOnly` leaves logout at the application. `OidcEndSession(endpoint)`
+adds `id_token_hint` and `post_logout_redirect_uri`, as RP-Initiated Logout 1.0 lets a
+provider require. `FrontChannel(endpoint, session_param, return_param)` adds the session ID
+and return target using the configured parameter names. Both provider modes omit the provider
+redirect when the hint is missing or empty, so a passkey session ends locally. The edge applies the
 application's return policy and checks POST and CSRF before revoking the local session.
 An empty logout target drops the provider redirect but still revokes the session and
 clears the browser cookie.

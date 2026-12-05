@@ -1,0 +1,33 @@
+# One dex for the auth-interop job. ci/auth-interop.sh fills the @...@ fields.
+issuer: https://localhost:@DEX_PORT@/dex
+storage:
+  type: sqlite3
+  config:
+    file: /data/dex.db
+web:
+  https: 127.0.0.1:@DEX_PORT@
+  tlsCert: /data/tls.crt
+  tlsKey: /data/tls.key
+expiry:
+  idTokens: "@ID_TOKEN_EXPIRY@"
+sessions:
+  cookieName: @COOKIE@
+  absoluteLifetime: "1h"
+  validIfNotUsedFor: "1h"
+oauth2:
+  skipApprovalScreen: true
+  pkce:
+    enforce: true
+    codeChallengeMethodsSupported: ["S256"]
+staticClients:
+  - id: interop-app
+    public: true
+    name: Interop App
+    redirectURIs: ["https://localhost:@APP_PORT@/auth/callback"]
+    postLogoutRedirectURIs: ["https://localhost:@APP_PORT@/signed-out"]
+enablePasswordDB: true
+staticPasswords:
+  - email: "ada@example.test"
+    hash: "@PASSWORD_HASH@"
+    username: "ada"
+    userID: "08a8684b-db88-4b73-90a9-3cd1661f5466"

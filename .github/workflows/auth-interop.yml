@@ -1,0 +1,43 @@
+name: Auth interop
+on:
+  push:
+    branches: [main]
+    paths:
+      - auth/**
+      - ci/auth-interop.sh
+      - .github/workflows/auth-interop.yml
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  HIRSEL_JOBS: "2"
+
+jobs:
+  auth-interop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: library
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: library
+          persist-credentials: false
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@c0d19bc1976d1e777f43f163c7fe201866ac9b8c # v0.4.4-pre
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+      - name: Fetch locked dependencies
+        run: hirsel fetch . --locked
+      - name: Drive the packed auth library against dex in Chromium
+        run: bash ci/auth-interop.sh
