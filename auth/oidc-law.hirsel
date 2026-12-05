@@ -420,3 +420,33 @@ fn law_oidc_client_secret_narrowed_and_never_escapes(r: Random, tasks: Tasks) ->
     let _ = take wall
     Ok(())
 }
+
+@test
+fn law_backchannel_logout_rejects_nonce_and_id_token_replay(r: Random, tasks: Tasks) -> Result[(),
+    ()] waits {
+    let (c, take wall) = provide.clock(0, 1000000)
+    let (n, take unused) = provide.net(bytes 0)
+    let rt = result.unwrap(
+        oidc_client.start(test_oidc(PublicPkceOnly), None, Some(JWKS), Tls(System), n, c, r, tasks))
+    let client = oidc_client.client(rt)
+    let claims =
+        "{\"iss\":\"https://issuer.test\",\"aud\":\"client +~\",\"sid\":\"sid\",\"jti\":\"logout-1\",\"iat\":900,\"exp\":1100,\"events\":{\"http://schemas.openid.net/event/backchannel-logout\":{}}"
+    let mut valid = string.from(claims)
+    string.push(mut valid, "}")
+    let verified = result.unwrap(
+        oidc_client.verify_backchannel_logout(client, law_sign(r, valid, None), EDGE_DEADLINE))
+    assert(verified.jti == "logout-1" && verified.sid == Some("sid") && verified.expires_at_ms ==
+        1100000)
+    let mut forbidden = string.from(claims)
+    string.push(mut forbidden, ",\"nonce\":null}")
+    for token in [law_sign(r, forbidden, None), signed_id(r, "nonce")] {
+        let Error(Rejected) = oidc_client.verify_backchannel_logout(client, token,
+            EDGE_DEADLINE) else {
+            fail("nonce-bearing token accepted as a logout token")
+        }
+    }
+    oidc_client.stop(take rt)
+    let _ = take unused
+    let _ = take wall
+    Ok(())
+}

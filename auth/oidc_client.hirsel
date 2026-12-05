@@ -141,6 +141,11 @@ pub fn validate_provider(spec: ProviderSpec, transport: auth.Transport) -> Resul
     }
     match spec.verification {
         OAuth2UserInfo(endpoint, host, selector) => {
+            // This mode has no ID token to bind the ceremony nonce, so asking
+            // for one would emit a nonce that nothing ever checks.
+            if spec.include_nonce {
+                return Error(Rejected)
+            }
             let _ = resource_use(endpoint, host)?
             let field = match selector {
                 TextField(name) | TextOrUnsignedField(name) => name,

@@ -177,6 +177,13 @@ fn law_edge_route(req: std.http.Request, _scratch: Region, mut _out: std.http.Re
             }
             Ok(None)
         })),
+        b"/auth/logout-empty" => result.unwrap(edge.handle_logout(req, state.cfg, None, Json, "",
+            scoped fn(value: Option[String]) -> Result[Option[String], auth.Error] waits {
+            let Revoked = law_store(state, Revoke(clone(value)))? else {
+                fail("revocation returned the wrong outcome")
+            }
+            Ok(None)
+        })),
         _ => std.http.response(404, b"", true)?,
     }
     Ok(Reply(take reply))
@@ -192,6 +199,8 @@ fn serve_law_edge(take args: (Listener, Clock, Tasks, LawEdge, Receiver[u64])) w
         std.router.add(mut routes, "GET", "/auth/session", std.router.raw(law_edge_route)))
     result.unwrap(
         std.router.add(mut routes, "POST", "/auth/logout", std.router.raw(law_edge_route)))
+    result.unwrap(
+        std.router.add(mut routes, "POST", "/auth/logout-empty", std.router.raw(law_edge_route)))
     let mut sockets: List[Listener] = list.with_capacity(1)
     list.push(mut sockets, take listener)
     let (errors, _) = provide.stderr(bytes 0, None)
@@ -391,6 +400,21 @@ fn law_edge_full_lifecycle_headers_csrf_and_error_cookie_clear(n: Net, real: Clo
     assert(cookie_reply_count(logout, b"Set-Cookie", string.as_bytes(CLEARED_SESSION)) == 1)
     let ended = edge_http(n, real, addr, "GET", "/auth/session", Some(take session), None)
     assert(std.http_client.status(ended) == 401)
+    let relogin = edge_http(n, real, addr, "GET", "/auth/login?next=/app", None, None)
+    let relay = delivered_cookie(relogin, "preauth=")
+    publish_login_token(r, issuer, authorize_pair(relogin, b"nonce"), remote)
+    let reentered = edge_http(n, real, addr, "GET", callback_path(relogin), relay, None)
+    assert(std.http_client.status(reentered) == 302)
+    let Some(take fresh) = delivered_cookie(reentered, "session=") else {
+        fail("second login omitted its session cookie")
+    }
+    json_seen(seen, b"/token")
+    let quiet = edge_http(n, real, addr, "POST", "/auth/logout-empty", Some(clone(fresh)),
+        Some("same-origin"))
+    assert(std.http_client.status(quiet) == 200)
+    assert(cookie_reply_count(quiet, b"Set-Cookie", string.as_bytes(CLEARED_SESSION)) == 1)
+    let closed = edge_http(n, real, addr, "GET", "/auth/session", Some(take fresh), None)
+    assert(std.http_client.status(closed) == 401)
     json_peer_stop(real, stop_edge, take server)
     result.unwrap(task.join(take db))
     oidc_client.stop(take runtime)

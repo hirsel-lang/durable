@@ -199,12 +199,21 @@ pub fn handle_logout(req: std.http.Request, cfg: EdgeConfig, client: Option[oidc
         Redirect(path, _) => Some(auth.validate_return_to(path, cfg.return_to)?),
         Json => None,
     }
-    let target = auth.validate_return_to(post_logout_return_to, cfg.return_to)?
+    // An absent logout target only drops the provider redirect; the session is
+    // still revoked and the browser cookie still cleared below.
+    let target: Option[String] = if post_logout_return_to == "" {
+        None
+    } else {
+        Some(auth.validate_return_to(post_logout_return_to, cfg.return_to)?)
+    }
     let _ = cookie.format_clear_cookie(cfg.session_cookie)?
     let current = cookie.cookie_value(req, cfg.session_cookie)
     let sid = revoke_tx(current)?
     let provider_url = match view client {
-        Some(c) => oidc_client.logout_url(c, sid, target),
+        Some(c) => match take target {
+            Some(take return_to) => oidc_client.logout_url(c, sid, take return_to),
+            None => None,
+        },
         None => None,
     }
     let mut response = match format {

@@ -264,6 +264,13 @@ fn law_user_info_subject_is_explicit_and_bearer_is_protected(r: Random, tasks: T
     let (c, take wall) = provide.clock(0, 1000000)
     let sub: oidc_client.UserInfoSubject = TextField("sub")
     let id: oidc_client.UserInfoSubject = TextOrUnsignedField("id")
+    let mut no_token = test_oidc(PublicPkceOnly)
+    no_token.verification = OAuth2UserInfo("https://issuer.test/user", "issuer.test",
+        TextField("sub"))
+    no_token.include_nonce = true
+    let Error(Rejected) = oidc_client.validate_provider(no_token, Tls(System)) else {
+        fail("user-info mode accepted a nonce it never verifies")
+    }
     user_info_case(r, tasks, c, sub, "{\"sub\":\"subject\",\"id\":12}", Some("subject"))?
     user_info_case(r, tasks, c, id, "{\"sub\":\"ignored\",\"id\":18446744073709551615}",
         Some("18446744073709551615"))?
@@ -391,6 +398,44 @@ fn law_logout_modes_validate_decoded_names_and_encode_once(r: Random, tasks: Tas
         oidc_client.stop(take rt)
     }
     let _ = take unused
+    let _ = take wall
+    Ok(())
+}
+
+@test
+fn law_client_id_token_leeway_bounds_wall_clock_skew(r: Random, tasks: Tasks) -> Result[(),
+    ()] waits {
+    let (c, take wall) = provide.clock(0, 1000000)
+    let mut spec = test_oidc(PublicPkceOnly)
+    spec.leeway_secs = 1
+    let aud = "\"client +~\""
+    for (registered, accepted) in [(",\"iat\":1001,\"exp\":1000", true), (
+        ",\"iat\":1002,\"exp\":999", false)] {
+        let entry = IdTokenCase(subject: "42", issuer: ISS, audience: clone(aud),
+            registered: string.from(registered), nonce: true, authorized_party: "",
+            accepted: accepted)
+        let token = corpus_token(entry, "leeway", r)
+        let (n, take peer) = tls_edge_peer(tasks, test_grant("id_token", token, ""), 2, false)
+        let runtime = result.unwrap(
+            oidc_client.start(clone(spec), None, Some(JWKS), Tls(System), n, c, r, tasks))
+        let client = oidc_client.client(runtime)
+        let ceremony = edge_claim(spec, "leeway")
+        let tokens = result.unwrap(
+            oidc_client.exchange_tokens(client, ceremony, "code", EDGE_VERIFIER, EDGE_DEADLINE))
+        let verified = oidc_client.verify(client, ceremony, tokens, EDGE_DEADLINE)
+        if accepted {
+            let identity = result.unwrap(take verified)
+            assert(identity.subject == "42" && identity.issuer == ISS)
+        } else {
+            let Error(Rejected) = verified else {
+                fail("client admitted an ID token beyond its configured leeway")
+            }
+        }
+        let Some(_) = result.unwrap(task.join(take peer)) else {
+            fail("the token request was not observed")
+        }
+        oidc_client.stop(take runtime)
+    }
     let _ = take wall
     Ok(())
 }
