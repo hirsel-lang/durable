@@ -1,78 +1,53 @@
 name: Durable laws
 on:
   pull_request:
-    branches: [main]
   push:
     branches: [main]
+  schedule:
+    - cron: '20 1 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-env:
-  HIRSEL_JOBS: "2"
+  group: laws-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  released-toolchain:
-    uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@main
+  laws:
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@c80739d56db14466115377517ea348059ed8fb93
     with:
-      package-paths: |-
+      paths: |-
+        effect
+        inbox
+        auth
+        coordination
+        tenants
+      add-paths: |-
         coordination
         effect
         inbox
         auth
         tenants
-      package-allow: '{"coordination":"Dir,Net,Clock,Random,Tasks,Secret","effect":"Dir,Net,Clock,Secret","auth":"Dir,Net,Clock,Random,Tasks,Secret","tenants":"Clock,Tasks,Secret,Places"}'
-
-  laws:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    defaults:
-      run:
-        shell: bash
-        working-directory: library
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          path: library
-          persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@c0d19bc1976d1e777f43f163c7fe201866ac9b8c # v0.4.4-pre
-      - name: Fetch locked dependencies
-        run: hirsel fetch . --locked
-      - name: Check formatting
-        run: |
-          hirsel fmt --check effect inbox auth coordination tenants
-          hirsel fmt --check hirsel.hcfg ./*/hirsel.hcfg
-          hirsel fmt --check --data auth/tests/escape/hirsel.hcfg.in
-          hirsel fmt --check --data auth/tests/reopen/hirsel.hcfg.in
-          hirsel fmt --check --data auth/tests/reopen/hirsel-old.hcfg.in
-          hirsel fmt --check --data auth/tests/interop/hirsel.hcfg.in
-      - name: Check, audit, pack, and test the workspace packages
-        run: |
-          for member in effect inbox auth coordination tenants; do
-            hirsel check "$member" --frozen
-            hirsel audit "$member" --frozen
-            hirsel pack "$member" --frozen -o "$RUNNER_TEMP/$member.hpkg" |
-              tee "$RUNNER_TEMP/$member.pack"
-            for backend in cranelift llvm; do
-              hirsel test "$member" --locked --backend "$backend" --rerun --test-timeout 300 |
-                tee "$RUNNER_TEMP/laws.log"
-              grep -Eq '^test result: [1-9][0-9]* passed, 0 failed, 0 timed out, 0 cached, 0 not run' "$RUNNER_TEMP/laws.log"
-            done
-          done
-      - name: Check refusal of a stored authentication proof
-        run: |
-          bash ci/check-escape.sh "$RUNNER_TEMP/auth.hpkg" "$RUNNER_TEMP/auth.pack"
-      - name: Reopen Auth@1 data with the packed Auth@3
-        run: |
-          git fetch --depth 1 origin d787618eebab7181e95290a66272016c86f82b4a
-          previous="$RUNNER_TEMP/durable@d787618"
-          mkdir -p "$previous"
-          git archive d787618 | tar -x -C "$previous"
-          (cd "$previous" && hirsel pack auth --frozen -o "$RUNNER_TEMP/auth@1.hpkg") |
-            tee "$RUNNER_TEMP/auth@1.pack"
-          bash ci/check-reopen.sh "$RUNNER_TEMP/auth@1.hpkg" "$RUNNER_TEMP/auth@1.pack" \
-            "$RUNNER_TEMP/auth.hpkg" "$RUNNER_TEMP/auth.pack"
+      allow: '{"coordination":"Dir,Net,Clock,Random,Tasks,Secret","effect":"Dir,Net,Clock,Secret","auth":"Dir,Net,Clock,Random,Tasks,Secret","tenants":"Clock,Tasks,Secret,Places"}'
+      checks: |
+        hirsel fmt --check hirsel.hcfg ./*/hirsel.hcfg
+        hirsel fmt --check --data auth/tests/escape/hirsel.hcfg.in
+        hirsel fmt --check --data auth/tests/reopen/hirsel.hcfg.in
+        hirsel fmt --check --data auth/tests/reopen/hirsel-old.hcfg.in
+        hirsel fmt --check --data auth/tests/interop/hirsel.hcfg.in
+        for member in effect inbox auth coordination tenants; do
+          hirsel pack "$member" --frozen -o "$RUNNER_TEMP/$member.hpkg" | tee "$RUNNER_TEMP/$member.pack"
+        done
+        # A stored authentication proof is refused.
+        bash ci/check-escape.sh "$RUNNER_TEMP/auth.hpkg" "$RUNNER_TEMP/auth.pack"
+        # The packed Auth@3 reopens Auth@1 data.
+        git fetch --depth 1 origin d787618eebab7181e95290a66272016c86f82b4a
+        previous="$RUNNER_TEMP/durable@d787618"
+        mkdir -p "$previous"
+        git archive d787618 | tar -x -C "$previous"
+        (cd "$previous" && hirsel pack auth --frozen -o "$RUNNER_TEMP/auth@1.hpkg") |
+          tee "$RUNNER_TEMP/auth@1.pack"
+        bash ci/check-reopen.sh "$RUNNER_TEMP/auth@1.hpkg" "$RUNNER_TEMP/auth@1.pack" \
+          "$RUNNER_TEMP/auth.hpkg" "$RUNNER_TEMP/auth.pack"
