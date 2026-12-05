@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Reopens a Store written by hirsel.ai/auth@1 and reads it with the packed
-# auth@2 archive. The six table names and their codecs must not change.
+# auth@3 archive. The six table names and their codecs must not change.
 set -euo pipefail
 
 old_archive=$1
@@ -9,8 +9,8 @@ new_archive=$3
 new_pack=$4
 read -r _ _ old_root < "$old_pack"
 read -r new_id new_version new_root < "$new_pack"
-test "$new_id" = hirsel.ai/auth@2
-test "$new_version" = 2.0.0
+test "$new_id" = hirsel.ai/auth@3
+test "$new_version" = 3.0.0
 [[ $old_root =~ ^sha256:[0-9a-f]{64}$ ]]
 [[ $new_root =~ ^sha256:[0-9a-f]{64}$ ]]
 

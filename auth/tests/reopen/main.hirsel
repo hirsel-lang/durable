@@ -14,7 +14,7 @@ fn seed_store(mut db: store.Db, tables: auth.Tables, r: Random, out: Stdout) wai
         let p = auth.Provider(issuer: ISSUER, client_id: "fixture",
             token_endpoint: "https://issuer.test/token", redirect_uri: "https://app.test/cb")
         auth.cache_provider(mut tx, data.0, p, data.3, 1100000)?
-        auth.create(mut tx, data.0, data.1, b"existing-principal", 60000, 60000)?
+        let _ = auth.create(mut tx, data.0, data.1, b"existing-principal", 60000, 60000)?
         let req = auth.begin_oidc_flow(mut tx, data.0, ISSUER, "fixture", "https://app.test/cb",
             "/app", b"existing-metadata", data.2, 60000)?
         Ok(clone(req.challenge.state))
@@ -52,7 +52,7 @@ fn verify_store(mut db: store.Db, tables: auth.Tables, argv: Args) waits {
         Ok(())
     }))
     let Committed(_) = outcome else {
-        fail("could not use Auth 1 data in Auth 2")
+        fail("could not use Auth 1 data in Auth 3")
     }
 }
 

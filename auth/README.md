@@ -3,8 +3,11 @@
 ## Browser sessions and renewal
 
 `auth.create(tx, t, registration, principal, ttl_ms, lifetime_ms)` stores a session that
-expires `ttl_ms` after creation. `lifetime_ms` is its maximum lifetime, fixed at creation and
-at least `ttl_ms`: no renewal moves the expiry past creation plus `lifetime_ms`.
+expires `ttl_ms` after creation and returns it as an `auth.Session`. `lifetime_ms` is its
+maximum lifetime, fixed at creation and at least `ttl_ms`: no renewal moves the expiry past
+creation plus `lifetime_ms`. The returned `id` is the one `verify`, `verify_and_renew` and
+`revoke` use for the registration's cookie, and renewal never changes it, so per-session data
+such as a provider logout `sid` can be keyed on it.
 
 `auth.renew(mut tx, t, proof, ttl_ms)` slides a verified session's expiry to
 `min(now + ttl_ms, created + lifetime_ms)`. The expiry never moves earlier, and the
@@ -99,7 +102,7 @@ option. The client sends `Authorization: Bearer <token>` on the `hirsel.11` upgr
 The binder receives the complete Authorization value. See the
 [SDK client example](https://github.com/hirsel-lang/hirsel/blob/main/docs/spec/sdk.md#scoped-bearer-credentials).
 
-Bind `hirsel.ai/auth@2` under the `auth` alias in the Place manifest. In its
+Bind `hirsel.ai/auth@3` under the `auth` alias in the Place manifest. In its
 bind mint, configure the verifier with the key, algorithm
 and accepted scope. The key and clock reach `bind_app` through the per-bind grant.
 

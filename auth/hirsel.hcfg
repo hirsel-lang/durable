@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/auth",
-    version: "2.0.0",
+    version: "3.0.0",
     min_hirsel: "0.4.4",
     description: Some("Authentication, sessions, and scoped credentials for Hirsel Places."),
     charge: ChargeV1,
@@ -24,8 +24,8 @@ pkg_v1.Package(
         root_limit: Some(134217728), grants: [Clock, Random, Telemetry, Tasks, Dir("."), Net(
         Listen(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535)), Net(
         Connect(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535))], runs: [
-        ("hirsel.ai/auth@2/laws/scoped_credential_binding", TestRun(root_limit: Some(1342177280))),
-        ("hirsel.ai/auth@2/laws/law_edge_full_lifecycle_headers_csrf_and_error_cookie_clear",
+        ("hirsel.ai/auth@3/laws/scoped_credential_binding", TestRun(root_limit: Some(1342177280))),
+        ("hirsel.ai/auth@3/laws/law_edge_full_lifecycle_headers_csrf_and_error_cookie_clear",
             TestRun(root_limit: Some(201326592))),
     ])),
 )

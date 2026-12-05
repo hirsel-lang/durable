@@ -65,9 +65,9 @@ jobs:
       - name: Check refusal of a stored authentication proof
         run: |
           bash ci/check-escape.sh "$RUNNER_TEMP/auth.hpkg" "$RUNNER_TEMP/auth.pack"
-      - name: Reopen Auth@1 data with the packed Auth@2
+      - name: Reopen Auth@1 data with the packed Auth@3
         run: |
-          git fetch --depth 1 origin d787618
+          git fetch --depth 1 origin d787618eebab7181e95290a66272016c86f82b4a
           previous="$RUNNER_TEMP/durable@d787618"
           mkdir -p "$previous"
           git archive d787618 | tar -x -C "$previous"

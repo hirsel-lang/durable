@@ -4,7 +4,7 @@ pkg_v1.Package(
     min_hirsel: "0.4.4",
     charge: ChargeV1,
     sources: [("main.hirsel", "main")],
-    dependencies: [("auth", Published(package: "hirsel.ai/auth", major: 2, root: "@AUTH_ROOT@",
+    dependencies: [("auth", Published(package: "hirsel.ai/auth", major: 3, root: "@AUTH_ROOT@",
         locator: Archive("auth.hpkg"), authority: [Dir, Net, Clock, Random, Telemetry, Stderr,
         Process, Tasks, Args, Secret, Cred]))],
 )

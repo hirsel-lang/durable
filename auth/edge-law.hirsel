@@ -35,7 +35,7 @@ fn law_tx(mut tx: store.Tx, args: (auth.Tables, String, LawAction)) -> Result[La
             if target == "/deny" {
                 return Ok(Completed(Denied("not invited")))
             }
-            auth.create(mut tx, tables, reg, b"viewer", EDGE_TTL, EDGE_LIFETIME)?
+            let _ = auth.create(mut tx, tables, reg, b"viewer", EDGE_TTL, EDGE_LIFETIME)?
             Ok(Completed(Committed(None)))
         },
         Inspect(cookie) => {
@@ -177,12 +177,13 @@ fn law_edge_route(req: std.http.Request, _scratch: Region, mut _out: std.http.Re
             }
             Ok(None)
         })),
-        b"/auth/logout-empty" => result.unwrap(edge.handle_logout(req, state.cfg, None, Json, "",
-            scoped fn(value: Option[String]) -> Result[Option[String], auth.Error] waits {
+        b"/auth/logout-empty" => result.unwrap(edge.handle_logout(req, state.cfg,
+            Some(oidc_client.share_client(state.oidc)), Json, "", scoped fn(value: Option[
+            String]) -> Result[Option[String], auth.Error] waits {
             let Revoked = law_store(state, Revoke(clone(value)))? else {
                 fail("revocation returned the wrong outcome")
             }
-            Ok(None)
+            Ok(Some("sid"))
         })),
         _ => std.http.response(404, b"", true)?,
     }
@@ -213,8 +214,8 @@ fn serve_law_edge(take args: (Listener, Clock, Tasks, LawEdge, Receiver[u64])) w
         result.unwrap(std.router.build(take routes)), 4096, make, Some(take stop)))
 }
 
-fn edge_http(n: Net, c: Clock, addr: Addr, method: String, path: String, value: Option[String],
-    fetch_site: Option[String]) -> std.http_client.ResponseHead waits {
+fn edge_dial(n: Net, c: Clock, addr: Addr, method: String, path: String, value: Option[String],
+    fetch_site: Option[String]) -> std.http_client.Connection waits {
     let mut headers: List[std.http_client.Header] = list.new()
     if let Some(text) = value {
         list.push(mut headers,
@@ -229,7 +230,21 @@ fn edge_http(n: Net, c: Clock, addr: Addr, method: String, path: String, value: 
     let mut client = result.unwrap(std.http_client.dial(n, addr, "localhost", c, request,
         std.clock.deadline_after_ms(host.mono_ns(c), 4000)))
     result.unwrap(std.http_client.finish_request(mut client, 4096))
-    std.http_client.close_response(take client)
+    take client
+}
+
+fn edge_http(n: Net, c: Clock, addr: Addr, method: String, path: String, value: Option[String],
+    fetch_site: Option[String]) -> std.http_client.ResponseHead waits {
+    std.http_client.close_response(edge_dial(n, c, addr, method, path, value, fetch_site))
+}
+
+/// The response head and its whole body text.
+fn edge_http_text(n: Net, c: Clock, addr: Addr, method: String, path: String, value: Option[String],
+    fetch_site: Option[String]) -> (std.http_client.ResponseHead, String) waits {
+    let mut client = edge_dial(n, c, addr, method, path, value, fetch_site)
+    let mut body: Bytes = list.with_capacity(4096)
+    while result.unwrap(std.http_client.read(mut client, mut body)) != 0 {}
+    (std.http_client.close_response(take client), result.unwrap(string.from_utf8(take body)))
 }
 
 fn delivered_cookie(head: std.http_client.ResponseHead, prefix: String) -> Option[String] {
@@ -317,6 +332,7 @@ fn law_edge_full_lifecycle_headers_csrf_and_error_cookie_clear(n: Net, real: Clo
     spec.authorization_endpoint = test_url(issuer, "/authorize")
     spec.token_endpoint = test_url(issuer, "/token")
     spec.jwks_uri = None
+    spec.logout = FrontChannel(test_url(issuer, "/logout"), "sid", "next")
     spec.redirect_uri = test_url(app, "/auth/callback")
     let redirect: String = clone(spec.redirect_uri)
     let runtime = result.unwrap(
@@ -409,9 +425,11 @@ fn law_edge_full_lifecycle_headers_csrf_and_error_cookie_clear(n: Net, real: Clo
         fail("second login omitted its session cookie")
     }
     json_seen(seen, b"/token")
-    let quiet = edge_http(n, real, addr, "POST", "/auth/logout-empty", Some(clone(fresh)),
-        Some("same-origin"))
+    // A FrontChannel client with a provider sid but no logout target still ends locally.
+    let (quiet, quiet_body) = edge_http_text(n, real, addr, "POST", "/auth/logout-empty",
+        Some(clone(fresh)), Some("same-origin"))
     assert(std.http_client.status(quiet) == 200)
+    assert(quiet_body == "{\"ok\":true,\"logout_url\":null}")
     assert(cookie_reply_count(quiet, b"Set-Cookie", string.as_bytes(CLEARED_SESSION)) == 1)
     let closed = edge_http(n, real, addr, "GET", "/auth/session", Some(take fresh), None)
     assert(std.http_client.status(closed) == 401)

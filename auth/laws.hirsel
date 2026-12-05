@@ -40,9 +40,10 @@ fn session_lifecycle(r: Random) -> Result[(), store.Error] waits {
         if let Ok(_) = auth.create(mut tx, input.0, input.1, b"actor", 604800001, 604800000) {
             fail("ttl beyond lifetime")
         }
-        auth.create(mut tx, input.0, input.1, b"actor", 604800000, 2592000000)?
-        auth.create(mut tx, input.0, input.2, b"actor", 604800000, 864000000)?
-        auth.create(mut tx, input.0, input.3, b"actor", 604800000, 2592000000)
+        let _ = auth.create(mut tx, input.0, input.1, b"actor", 604800000, 2592000000)?
+        let _ = auth.create(mut tx, input.0, input.2, b"actor", 604800000, 864000000)?
+        let _ = auth.create(mut tx, input.0, input.3, b"actor", 604800000, 2592000000)?
+        Ok(())
     })?
     let Committed(_) = saved else {
         fail("session creation")
@@ -98,6 +99,57 @@ fn session_lifecycle(r: Random) -> Result[(), store.Error] waits {
     Ok(())
 }
 
+/// bug: `create` returns an id other than the one its cookie resolves to, so an app keys
+/// per-session data (a provider sid) under an id that `verify` and `revoke` never see, or the
+/// id drifts once `verify_and_renew` renews the row.
+/// oracle: `fresh` writes the cookie as `<id>.<secret>`, so the id is the cookie's text before
+/// the dot. Created at 0 with a 1 min TTL; at 30 s the 10 s renewal interval has passed, so
+/// `verify_and_renew` renews (true). Revoking the returned id refuses the cookie.
+@test
+fn create_returns_the_cookie_session_id(r: Random) -> Result[(), store.Error] waits {
+    let (time, take h) = provide.clock(0u64, 0u64)
+    let mut hand = take h
+    let mut db = result.unwrap(
+        store.memory(time, r, store.writer_opening(Memory, 268435456, store.default_settings())))
+    let tables = store.bind_declaration(mut db, Migrate, auth.declare)?
+    let (take cookie, take reg) = auth.fresh(r)
+    let Some((prefix, _)) = std.string.split_once(cookie, ".") else {
+        fail("fresh cookie has no id part")
+    }
+    let wanted: String = clone(prefix)
+    let issuance: (auth.Tables, auth.Registration) = (clone(tables), take reg)
+    let made = store.run(mut db, None, issuance, fn(mut tx, env) -> Result[auth.Session,
+        auth.Error] {
+        auth.create(mut tx, env.0, env.1, b"actor", 60000, 60000)
+    })?
+    let Committed(done) = made else {
+        fail("session creation")
+    }
+    let id: String = clone(done.value.id)
+    assert(id == wanted)
+    clock.set_wall(mut hand, 30000u64)
+    let checks: (auth.Tables, String, String) = (clone(tables), clone(cookie), clone(id))
+    let checked = store.run(mut db, None, checks, fn(mut tx, env) -> Result[(), auth.Error] {
+        if auth.verify(mut tx, env.0, env.1)?.id != env.2 {
+            fail("verify resolved another id")
+        }
+        let (renewed, slid) = auth.verify_and_renew(mut tx, env.0, env.1, 60000, 10000)?
+        if !slid || renewed.id != env.2 || auth.verify(mut tx, env.0, env.1)?.id != env.2 {
+            fail("renewal moved the session id")
+        }
+        auth.revoke(mut tx, env.0, clone(env.2))?
+        if let Ok(_) = auth.verify(mut tx, env.0, env.1) {
+            fail("revoking the created id left the cookie live")
+        }
+        Ok(())
+    })?
+    let Committed(_) = checked else {
+        fail("id checks")
+    }
+    let _ = take hand
+    Ok(())
+}
+
 fn scratch(d: Dir) -> Dir waits {
     let mut name = string.with_capacity(64)
     string.push(mut name, "session-")
@@ -115,7 +167,8 @@ fn restored_cookie(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), stor
     let (take cookie, take reg) = auth.fresh(r)
     let issuance: (auth.Tables, auth.Registration) = (clone(t), take reg)
     let write = store.run(mut db, None, issuance, fn(mut tx, env) -> Result[(), auth.Error] {
-        auth.create(mut tx, env.0, env.1, b"actor", 60000, 60000)
+        let _ = auth.create(mut tx, env.0, env.1, b"actor", 60000, 60000)?
+        Ok(())
     })?
     let Committed(done) = write else {
         fail("create")

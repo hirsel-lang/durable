@@ -402,6 +402,10 @@ fn law_logout_modes_validate_decoded_names_and_encode_once(r: Random, tasks: Tas
     Ok(())
 }
 
+/// bug: The client drops its `iat` check, applies the leeway to `iat` twice, or breaks its `exp`
+/// check, so it admits an ID token outside the configured skew.
+/// oracle: Hand-derived from `leeway_secs: 1` at wall 1000 s: `iat` may be at most 1000 + 1 =
+/// 1001 and `exp` must exceed 1000 - 1 = 999. Each rejected row breaks exactly one bound.
 @test
 fn law_client_id_token_leeway_bounds_wall_clock_skew(r: Random, tasks: Tasks) -> Result[(),
     ()] waits {
@@ -410,7 +414,7 @@ fn law_client_id_token_leeway_bounds_wall_clock_skew(r: Random, tasks: Tasks) ->
     spec.leeway_secs = 1
     let aud = "\"client +~\""
     for (registered, accepted) in [(",\"iat\":1001,\"exp\":1000", true), (
-        ",\"iat\":1002,\"exp\":999", false)] {
+        ",\"iat\":1002,\"exp\":1000", false), (",\"iat\":1001,\"exp\":999", false)] {
         let entry = IdTokenCase(subject: "42", issuer: ISS, audience: clone(aud),
             registered: string.from(registered), nonce: true, authorized_party: "",
             accepted: accepted)

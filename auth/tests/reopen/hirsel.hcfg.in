@@ -5,7 +5,7 @@ pkg_v1.Package(
     charge: ChargeV1,
     sources: [("main.hirsel", "main")],
     dependencies: [
-        ("auth", Published(package: "hirsel.ai/auth", major: 2, root: "@AUTH_ROOT@",
+        ("auth", Published(package: "hirsel.ai/auth", major: 3, root: "@AUTH_ROOT@",
             locator: Archive("auth.hpkg"), authority: [Dir, Net, Clock, Random, Tasks, Secret])),
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("store", Toolchain(package: "store", major: 1, authority: [])),
