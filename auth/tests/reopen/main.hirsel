@@ -32,7 +32,7 @@ fn seed_store(mut db: store.Db, tables: auth.Tables, r: Random, out: Stdout) wai
 }
 
 fn verify_store(mut db: store.Db, tables: auth.Tables, argv: Args) waits {
-    let reader = result.unwrap(store.reader(db, store.READER_PIN_MIN))
+    let reader = result.unwrap(store.reader(db))
     let keys = result.unwrap(auth.load_provider_jwks(reader, store.snapshot(db), tables, ISSUER))
     assert(std.jwt.public_len(auth.provider_public_keys(keys)) == 1)
     let verifier = option.unwrap(args.get(argv, 2))

@@ -174,11 +174,11 @@ fn restored_cookie(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), stor
         fail("create")
     }
     store.durable(mut db, done.ticket)?
-    let old_reader = store.reader(db, store.READER_PIN_MIN)?
+    let old_reader = store.reader(db)?
     let branch = store.main_branch(db)
     let head = store.follow(mut db, branch)?
     let (to, take worker) = result.unwrap(
-        auth.monitor(tasks, c, store.reader(db, store.READER_PIN_MIN)?, head, t, 8, 1048576))
+        auth.monitor(tasks, c, store.reader(db)?, head, t, 8, 1048576))
     let before = auth.bind_session(old_reader, store.snapshot(db), t, cookie, 2, c, to)
     if let Error(_) = before {
         fail("parent cookie")
@@ -197,8 +197,8 @@ fn restored_cookie(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), stor
     let child_branch = store.main_branch(restored)
     let child_head = store.follow(mut restored, child_branch)?
     let (child_to, take child_worker) = result.unwrap(auth.monitor(tasks, c,
-        store.reader(restored, store.READER_PIN_MIN)?, child_head, new_tables, 8, 1048576))
-    let reader = store.reader(restored, store.READER_PIN_MIN)?
+        store.reader(restored)?, child_head, new_tables, 8, 1048576))
+    let reader = store.reader(restored)?
     if let Error(Rejected) = auth.bind_session(reader, store.snapshot(restored), new_tables, cookie,
         2, c, child_to) {} else {
         fail("child accepted parent cookie")

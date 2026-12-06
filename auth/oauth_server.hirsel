@@ -1,0 +1,1625 @@
+// Module oauth_server: an OAuth 2.1 authorization server for public clients
+// (draft-ietf-oauth-v2-1), with PKCE S256 (RFC 7636), metadata (RFC 8414), dynamic
+// registration (RFC 7591), resource indicators (RFC 8707) and the `iss` response parameter
+// (RFC 9207). The library owns every protocol check. The app supplies who is signed in, the
+// consent page, the redeem step in its Store transaction, and the transport to its Store.
+const CODE_TTL_MAX_MS: u64 = 600000
+
+const CONSENT_TTL_MAX_MS: u64 = 3600000
+
+const ACCESS_MAX_S: u64 = 86400
+
+const ID_LEN: u64 = 22
+
+const SECRET_LEN: u64 = 43
+
+const URI_MAX: u64 = 2048
+
+const PATH_MAX: u64 = 256
+
+const REDIRECTS_MAX: u64 = 8
+
+const NAME_MAX: u64 = 256
+
+const SCOPE_MAX: u64 = 1024
+
+const STATE_MAX: u64 = 1024
+
+/// Largest form or registration body the POST routes admit.
+pub const BODY_MAX: u64 = 16384
+
+const METADATA_PREFIX: String = "/.well-known/oauth-authorization-server"
+
+/// A public client: a static entry in Config, or one RFC 7591 registered.
+/// `issued_at_s` is 0 for a static client.
+pub type Client: codec + shareable + send {
+    client_id: String,
+    client_name: Option[String],
+    redirect_uris: List[String],
+    issued_at_s: u64
+}
+
+/// `issuer` is the https URL (http only on 127.0.0.1, [::1] or localhost) that metadata,
+/// the `iss` response parameter and every minted token's `iss` carry; give the mcp bearer
+/// grant the same value. The three paths are where `mount` serves the endpoints on the
+/// issuer's origin. `resources` lists the canonical RFC 8707 resources a token may name;
+/// a minted token's `aud` is the one the client asked for. `sign_in` is a relative URL that
+/// receives the authorization request's target in `return_to_param`. `origin` is the
+/// browser policy the consent POST is checked against.
+pub type Config: shareable + send {
+    issuer: String,
+    authorize_path: String,
+    token_path: String,
+    register_path: String,
+    resources: List[String],
+    scopes: List[String],
+    clients: List[Client],
+    sign_in: String,
+    return_to_param: String,
+    origin: auth.OriginPolicy,
+    code_ttl_ms: u64,
+    consent_ttl_ms: u64,
+    refresh_ttl_ms: u64,
+    access_max_s: u64
+}
+
+pub type ConfigError: send =
+    BadIssuer
+    | BadPath
+    | BadResource
+    | BadScope
+    | BadClient
+    | BadLifetime
+    | BadSignIn
+
+/// A checked Config with its metadata document.
+pub opaque type Server: shareable + send {
+    cfg: Config,
+    origin: String,
+    metadata_path: String,
+    metadata: String
+}
+
+/// What `redeem` is asked to allow: a first exchange of a code or a refresh.
+pub type Grant: codec + send {
+    client_id: String,
+    audience: String,
+    scope: Option[String],
+    refreshed: bool
+}
+
+/// What `redeem` allows: the access token's `sub` and its lifetime, at most
+/// Config.access_max_s. The library signs the token with `iss` the issuer and `aud` the
+/// granted audience.
+pub type Minted: codec + send {
+    subject: String,
+    ttl_s: u64
+}
+
+/// The consent page's inputs. Render `intent` into the form as the `intent` field, with a
+/// `decision` field of `approve` or `deny`, posted to the authorize path. The client name
+/// is the registrant's text: escape it.
+pub type ConsentAsk: send {
+    intent: String,
+    client: Client,
+    principal: String,
+    audience: String,
+    scope: Option[String]
+}
+
+/// The consent hook's answer: a page to show, or a decision made without one.
+pub type Consent: send = Render(std.http.Response) | Approve | Deny
+
+/// The RFC 6749 §5.2 and RFC 8707 token endpoint errors.
+pub type TokenError: codec + key + send =
+    InvalidRequest
+    | InvalidClient
+    | InvalidGrant
+    | UnsupportedGrantType
+    | InvalidScope
+    | InvalidTarget
+
+type AuthzRequest: codec + send {
+    client_id: String,
+    redirect_uri: String,
+    challenge: String,
+    audience: String,
+    scope: Option[String],
+    state: Option[String]
+}
+
+type PendingRow: codec + send {
+    digest: Bytes,
+    principal: String,
+    request: AuthzRequest,
+    expires_at_ms: u64
+}
+
+type CodeRow: codec + send {
+    digest: Bytes,
+    principal: String,
+    request: AuthzRequest,
+    expires_at_ms: u64,
+    used: bool
+}
+
+type RefreshRow: codec + send {
+    digest: Bytes,
+    family: String,
+    principal: String,
+    client_id: String,
+    audience: String,
+    scope: Option[String],
+    expires_at_ms: u64,
+    rotated: bool
+}
+
+/// The Store tables. A family row is keyed by the code that began it and is true once
+/// revoked.
+pub opaque type Tables: shareable + send {
+    clients: store.Table[String, Client],
+    consents: store.Table[String, PendingRow],
+    codes: store.Table[String, CodeRow],
+    refresh: store.Table[String, RefreshRow],
+    families: store.Table[String, bool]
+}
+
+type Opening: codec + send {
+    id: String,
+    digest: Bytes,
+    principal: String,
+    request: AuthzRequest,
+    ttl_ms: u64
+}
+
+type Decision: codec + send {
+    id: String,
+    digest: Bytes,
+    principal: String,
+    approve: bool,
+    code_id: String,
+    code_digest: Bytes,
+    code_ttl_ms: u64
+}
+
+type CodeExchange: codec + send {
+    id: String,
+    digest: Bytes,
+    client_id: String,
+    redirect_uri: String,
+    challenge: String,
+    audience: Option[String],
+    refresh_id: String,
+    refresh_digest: Bytes,
+    refresh_ttl_ms: u64,
+    access_max_s: u64
+}
+
+type RefreshRotation: codec + send {
+    id: String,
+    digest: Bytes,
+    client_id: String,
+    audience: Option[String],
+    scope: Option[String],
+    next_id: String,
+    next_digest: Bytes,
+    refresh_ttl_ms: u64,
+    access_max_s: u64
+}
+
+/// One unit of Store work. The app runs it with `apply` in a Store transaction and returns
+/// the Reply. It holds digests, never a credential.
+pub opaque type Step: codec + send =
+    FindClient(String)
+    | EnrollClient(Client)
+    | OpenConsent(Opening)
+    | DecideConsent(Decision)
+    | ExchangeCode(CodeExchange)
+    | RotateRefresh(RefreshRotation)
+
+type Delivery: codec + send {
+    redirect_uri: String,
+    state: Option[String],
+    approved: bool
+}
+
+type Staged: codec + send {
+    subject: String,
+    client_id: String,
+    audience: String,
+    scope: Option[String],
+    iat_s: u64,
+    ttl_s: u64
+}
+
+/// A Step's answer. Commit the transaction whenever `apply` returns Ok: a refusal that
+/// spends a code or revokes a family is an Ok reply.
+pub opaque type Reply: codec + send =
+    ClientFound(Option[Client])
+    | ClientEnrolled(u64)
+    | ConsentOpened
+    | ConsentDecided(Option[Delivery])
+    | TokenIssued(Staged)
+    | TokenRefused(TokenError)
+
+pub fn declare(mut d: store.Declare) -> Result[Tables, store.Error] {
+    Ok(Tables(
+        clients: table(mut d, "oauth.clients")?,
+        consents: table(mut d, "oauth.consents")?,
+        codes: table(mut d, "oauth.codes")?,
+        refresh: table(mut d, "oauth.refresh")?,
+        families: table(mut d, "oauth.families")?,
+    ))
+}
+
+fn table[V: codec](
+    mut d: store.Declare,
+    name: String,
+) -> Result[store.Table[String, V], store.Error] {
+    let value: std.codec.Codec[V] = std.codec.of()
+    let def = store.declare_table(mut d, name, std.codec.key_string(), value)?
+    store.finish(mut d, take def)
+}
+
+// Credentials and digests.
+
+fn random_text(r: Random, count: u64) -> String {
+    let mut raw: Bytes = list.with_capacity(count)
+    host.random(r, mut raw)
+    let mut text = string.new()
+    std.base64.encode_url(mut text, raw, false)
+    text
+}
+
+fn digest_of(value: String) -> Bytes {
+    let digest = std.sha256.hash(string.as_bytes(value))
+    let mut raw: Bytes = list.with_capacity(32)
+    for i in 0u64 .. 32u64 {
+        list.push(mut raw, digest[i])
+    }
+    take raw
+}
+
+/// A credential `id.secret`, its id and the digest of its secret.
+fn fresh(r: Random) -> (String, String, Bytes) {
+    let id = random_text(r, 16)
+    let secret_part = random_text(r, 32)
+    let mut token = clone(id)
+    string.push(mut token, ".")
+    string.push(mut token, secret_part)
+    (take token, take id, digest_of(secret_part))
+}
+
+fn split_credential(token: String) -> Option[(String, Bytes)] {
+    if string.byte_len(token) != ID_LEN + 1 + SECRET_LEN {
+        return None
+    }
+    let Some((id, secret_part)) = std.string.split_once(token, ".") else {
+        return None
+    }
+    if string.byte_len(id) != ID_LEN || string.byte_len(secret_part) != SECRET_LEN {
+        return None
+    }
+    Some((clone(id), digest_of(secret_part)))
+}
+
+fn s256(verifier: String) -> String {
+    let digest = std.sha256.hash(string.as_bytes(verifier))
+    let mut raw: Bytes = list.with_capacity(32)
+    for i in 0u64 .. 32u64 {
+        list.push(mut raw, digest[i])
+    }
+    let mut text = string.new()
+    std.base64.encode_url(mut text, raw, false)
+    text
+}
+
+fn unreserved(b: u8) -> bool {
+    b >= 0x41u8 && b <= 0x5au8
+        || b >= 0x61u8 && b <= 0x7au8
+        || b >= 0x30u8 && b <= 0x39u8
+        || b == 0x2du8
+        || b == 0x2eu8
+        || b == 0x5fu8
+        || b == 0x7eu8
+}
+
+/// RFC 7636 §4.1: 43 to 128 unreserved characters. A challenge has the same alphabet.
+fn pkce_text(value: String) -> bool {
+    let n = string.byte_len(value)
+    if n < 43 || n > 128 {
+        return false
+    }
+    for b in string.as_bytes(value) {
+        if !unreserved(b) {
+            return false
+        }
+    }
+    true
+}
+
+fn same_text(a: String, b: String) -> bool {
+    std.hmac.equal(string.as_bytes(a), string.as_bytes(b))
+}
+
+// URLs.
+
+fn host_text(text: String, u: std.uri.Uri) -> Option[String] {
+    match u.host {
+        Some(Name(s)) => Some(clone(string.slice(text, s.start, s.end))),
+        Some(Ip6(s)) => Some(clone(string.slice(text, s.start, s.end))),
+        None => None,
+    }
+}
+
+fn scheme_text(text: String, u: std.uri.Uri) -> Option[String] {
+    let Some(s) = u.scheme else {
+        return None
+    }
+    let mut out = string.new()
+    std.string.push_lower(mut out, string.slice(text, s.start, s.end))
+    Some(take out)
+}
+
+fn loopback_ip(host: String) -> bool {
+    host == "127.0.0.1" || host == "::1" || host == "[::1]"
+}
+
+/// An absolute URL without userinfo or fragment, https or (on a loopback host) http.
+fn web_url(text: String) -> Option[std.uri.Uri] {
+    if string.byte_len(text) == 0 || string.byte_len(text) > URI_MAX {
+        return None
+    }
+    let Ok(u) = std.uri.parse(text) else {
+        return None
+    }
+    if let Some(_) = u.userinfo {
+        return None
+    }
+    if let Some(_) = u.fragment {
+        return None
+    }
+    let Some(host) = host_text(text, u) else {
+        return None
+    }
+    if host == "" {
+        return None
+    }
+    let Some(scheme) = scheme_text(text, u) else {
+        return None
+    }
+    if scheme == "https" {
+        return Some(u)
+    }
+    let mut lower = string.new()
+    std.string.push_lower(mut lower, host)
+    if scheme == "http" && (loopback_ip(lower) || lower == "localhost") {
+        return Some(u)
+    }
+    None
+}
+
+/// The text without its port: two loopback-IP redirects that differ only in port match
+/// (RFC 8252 §7.3).
+fn without_port(text: String, u: std.uri.Uri) -> String {
+    let Some(s) = u.port else {
+        return clone(text)
+    }
+    let mut out = clone(string.slice(text, 0, s.start - 1))
+    string.push(mut out, string.slice(text, s.end, string.byte_len(text)))
+    take out
+}
+
+/// Exact match, except the port of an http redirect to 127.0.0.1 or [::1].
+fn redirect_matches(registered: String, presented: String) -> bool {
+    if registered == presented {
+        return true
+    }
+    let Some(r) = web_url(registered) else {
+        return false
+    }
+    let Some(p) = web_url(presented) else {
+        return false
+    }
+    if scheme_text(registered, r) != Some("http") || scheme_text(presented, p) != Some("http") {
+        return false
+    }
+    let (Some(rh), Some(ph)) = (host_text(registered, r), host_text(presented, p)) else {
+        return false
+    }
+    loopback_ip(rh) && loopback_ip(ph) && without_port(registered, r) == without_port(presented, p)
+}
+
+/// The RFC 8707 resource with its scheme and host lowercased, or None.
+fn canonical_resource(text: String) -> Option[String] {
+    let Some(u) = web_url(text) else {
+        return None
+    }
+    let mut out = string.new()
+    std.string.push_lower(mut out, string.slice(text, 0, u.path.start))
+    string.push(mut out, string.slice(text, u.path.start, string.byte_len(text)))
+    Some(take out)
+}
+
+/// RFC 6749 §3.3 scope-token characters.
+fn scope_word(word: String) -> bool {
+    if string.byte_len(word) == 0 {
+        return false
+    }
+    for b in string.as_bytes(word) {
+        if b < 0x21u8 || b == 0x22u8 || b == 0x5cu8 || b > 0x7eu8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Every space-separated word of scope is configured.
+fn scope_allowed(scope: String, allowed: List[String]) -> bool {
+    if string.byte_len(scope) == 0 || string.byte_len(scope) > SCOPE_MAX {
+        return false
+    }
+    let mut at = 0u64
+    while let Some((word, next)) = std.string.next_split(scope, at, " ") {
+        let mut known = false
+        for a in allowed {
+            if a == word {
+                known = true
+            }
+        }
+        if !known {
+            return false
+        }
+        at = next
+    }
+    true
+}
+
+fn endpoint_path(path: String) -> bool {
+    let n = string.byte_len(path)
+    if n < 2
+        || n > PATH_MAX
+        || !std.string.starts_with(path, "/")
+        || std.string.starts_with(path, "//") {
+        return false
+    }
+    for b in string.as_bytes(path) {
+        if b <= 0x20u8 || b == 0x3fu8 || b == 0x23u8 || b > 0x7eu8 {
+            return false
+        }
+    }
+    true
+}
+
+fn client_ok(c: Client) -> bool {
+    let n = string.byte_len(c.client_id)
+    if n == 0
+        || n > NAME_MAX
+        || n == ID_LEN
+        || list.len(c.redirect_uris) == 0
+        || list.len(c.redirect_uris) > REDIRECTS_MAX {
+        return false
+    }
+    for b in string.as_bytes(c.client_id) {
+        if b < 0x20u8 || b > 0x7eu8 {
+            return false
+        }
+    }
+    for uri in c.redirect_uris {
+        if web_url(uri) == None {
+            return false
+        }
+    }
+    true
+}
+
+fn push_strings(mut out: String, items: List[String]) {
+    string.push(mut out, "[")
+    let mut first = true
+    for item in items {
+        if !first {
+            string.push(mut out, ",")
+        }
+        first = false
+        std.json.push_quoted(mut out, item)
+    }
+    string.push(mut out, "]")
+}
+
+fn push_member(mut out: String, name: String, value: String) {
+    string.push(mut out, ",")
+    std.json.push_quoted(mut out, name)
+    string.push(mut out, ":")
+    std.json.push_quoted(mut out, value)
+}
+
+fn push_endpoint(mut out: String, origin: String, name: String, path: String) {
+    let mut url = clone(origin)
+    string.push(mut url, path)
+    push_member(mut out, name, url)
+}
+
+/// Checks cfg and builds its RFC 8414 metadata.
+pub fn server(take cfg: Config) -> Result[Server, ConfigError] {
+    let Some(u) = web_url(cfg.issuer) else {
+        return Error(BadIssuer)
+    }
+    if let Some(_) = u.query {
+        return Error(BadIssuer)
+    }
+    let origin = clone(string.slice(cfg.issuer, 0, u.path.start))
+    let issuer_path = clone(string.slice(cfg.issuer, u.path.start, string.byte_len(cfg.issuer)))
+    if std.string.ends_with(issuer_path, "/") {
+        return Error(BadIssuer)
+    }
+    let mut well_known = string.from(METADATA_PREFIX)
+    string.push(mut well_known, issuer_path)
+    if !endpoint_path(cfg.authorize_path)
+        || !endpoint_path(cfg.token_path)
+        || !endpoint_path(cfg.register_path)
+        || cfg.authorize_path == well_known
+        || cfg.token_path == well_known
+        || cfg.register_path == well_known {
+        return Error(BadPath)
+    }
+    if cfg.authorize_path == cfg.token_path
+        || cfg.authorize_path == cfg.register_path
+        || cfg.token_path == cfg.register_path {
+        return Error(BadPath)
+    }
+    if list.len(cfg.resources) == 0 {
+        return Error(BadResource)
+    }
+    for r in cfg.resources {
+        if canonical_resource(r) != Some(clone(r)) {
+            return Error(BadResource)
+        }
+    }
+    for s in cfg.scopes {
+        if !scope_word(s) {
+            return Error(BadScope)
+        }
+    }
+    for i in 0u64 .. list.len(cfg.clients) {
+        if !client_ok(cfg.clients[i]) {
+            return Error(BadClient)
+        }
+        for j in 0u64 .. i {
+            if cfg.clients[j].client_id == cfg.clients[i].client_id {
+                return Error(BadClient)
+            }
+        }
+    }
+    if !std.string.starts_with(cfg.sign_in, "/")
+        || std.string.starts_with(cfg.sign_in, "//")
+        || string.byte_len(cfg.sign_in) > PATH_MAX
+        || cfg.return_to_param == "" {
+        return Error(BadSignIn)
+    }
+    if cfg.code_ttl_ms == 0
+        || cfg.code_ttl_ms > CODE_TTL_MAX_MS
+        || cfg.consent_ttl_ms == 0
+        || cfg.consent_ttl_ms > CONSENT_TTL_MAX_MS
+        || cfg.refresh_ttl_ms == 0
+        || cfg.access_max_s == 0
+        || cfg.access_max_s > ACCESS_MAX_S {
+        return Error(BadLifetime)
+    }
+    let mut doc = string.from("{\"issuer\":")
+    std.json.push_quoted(mut doc, cfg.issuer)
+    push_endpoint(mut doc, origin, "authorization_endpoint", cfg.authorize_path)
+    push_endpoint(mut doc, origin, "token_endpoint", cfg.token_path)
+    push_endpoint(mut doc, origin, "registration_endpoint", cfg.register_path)
+    string.push(mut doc, ",\"response_types_supported\":[\"code\"]")
+    string.push(mut doc, ",\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"]")
+    string.push(mut doc, ",\"token_endpoint_auth_methods_supported\":[\"none\"]")
+    string.push(mut doc, ",\"code_challenge_methods_supported\":[\"S256\"]")
+    if list.len(cfg.scopes) != 0 {
+        string.push(mut doc, ",\"scopes_supported\":")
+        push_strings(mut doc, cfg.scopes)
+    }
+    string.push(mut doc, ",\"authorization_response_iss_parameter_supported\":true}")
+    Ok(Server(
+        cfg: take cfg,
+        origin: take origin,
+        metadata_path: take well_known,
+        metadata: take doc,
+    ))
+}
+
+/// The path `mount` serves the metadata at: RFC 8414 §3.1's well-known prefix before the
+/// issuer's path.
+pub fn metadata_path(s: Server) -> View[String] in s {
+    view s.metadata_path
+}
+
+pub fn issuer(s: Server) -> View[String] in s {
+    view s.cfg.issuer
+}
+
+fn bounded[S: send](
+    handler: fn(
+        std.http.Request,
+        Region,
+        mut std.http.Responder,
+        S,
+    ) -> Result[std.http.Outcome, std.http.HandlerError] waits,
+) -> std.router.Route[S] {
+    let mut route = std.router.raw(handler)
+    route.body_max = Some(BODY_MAX)
+    take route
+}
+
+/// Registers the metadata, authorize, token and register routes. `handler` is the app's
+/// route function; it calls `serve` with the hooks.
+pub fn mount[S: send](
+    mut routes: std.router.Builder[S],
+    s: Server,
+    handler: fn(
+        std.http.Request,
+        Region,
+        mut std.http.Responder,
+        S,
+    ) -> Result[std.http.Outcome, std.http.HandlerError] waits,
+) -> Result[(), std.router.AddError] {
+    std.router.add(mut routes, "GET", s.metadata_path, std.router.raw(handler))?
+    std.router.add(mut routes, "OPTIONS", s.metadata_path, std.router.raw(handler))?
+    std.router.add(mut routes, "GET", s.cfg.authorize_path, std.router.raw(handler))?
+    std.router.add(mut routes, "POST", s.cfg.authorize_path, bounded(handler))?
+    std.router.add(mut routes, "POST", s.cfg.token_path, bounded(handler))?
+    std.router.add(mut routes, "OPTIONS", s.cfg.token_path, std.router.raw(handler))?
+    std.router.add(mut routes, "POST", s.cfg.register_path, bounded(handler))?
+    std.router.add(mut routes, "OPTIONS", s.cfg.register_path, std.router.raw(handler))?
+    Ok(())
+}
+
+// Responses.
+
+fn json_reply(status: u16, take body: String) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut r = std.http.response(status, string.into_bytes(take body), false)?
+    std.http.content_type(mut r, ApplicationJson)?
+    std.http.header(mut r, b"Cache-Control", b"no-store")?
+    std.http.header(mut r, b"Pragma", b"no-cache")?
+    std.http.header(mut r, b"Access-Control-Allow-Origin", b"*")?
+    Ok(Reply(take r))
+}
+
+fn preflight() -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut r = std.http.response(204, b"", false)?
+    std.http.header(mut r, b"Access-Control-Allow-Origin", b"*")?
+    std.http.header(mut r, b"Access-Control-Allow-Methods", b"GET, POST, OPTIONS")?
+    std.http.header(
+        mut r,
+        b"Access-Control-Allow-Headers",
+        b"Authorization, Content-Type, MCP-Protocol-Version",
+    )?
+    std.http.header(mut r, b"Access-Control-Max-Age", b"600")?
+    Ok(Reply(take r))
+}
+
+fn error_page(status: u16, message: String) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut r = std.http.response(status, clone(string.as_bytes(message)), false)?
+    std.http.content_type(mut r, TextPlain)?
+    std.http.header(mut r, b"Cache-Control", b"no-store")?
+    std.http.header(mut r, b"X-Content-Type-Options", b"nosniff")?
+    Ok(Reply(take r))
+}
+
+fn token_error_name(e: TokenError) -> String {
+    match e {
+        InvalidRequest => "invalid_request",
+        InvalidClient => "invalid_client",
+        InvalidGrant => "invalid_grant",
+        UnsupportedGrantType => "unsupported_grant_type",
+        InvalidScope => "invalid_scope",
+        InvalidTarget => "invalid_target",
+    }
+}
+
+fn token_error(e: TokenError) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut body = string.from("{\"error\":")
+    std.json.push_quoted(mut body, token_error_name(e))
+    string.push(mut body, "}")
+    json_reply(
+        if e == InvalidClient {
+            401
+        } else {
+            400
+        },
+        take body,
+    )
+}
+
+fn unavailable() -> Result[std.http.Outcome, std.http.HandlerError] {
+    json_reply(503, "{\"error\":\"temporarily_unavailable\"}")
+}
+
+/// A 302 to the client's redirect with the pairs, `state` and RFC 9207's `iss`.
+fn deliver(
+    s: Server,
+    redirect: String,
+    pairs: List[(String, String)],
+    state: Option[String],
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut query: Bytes = list.new()
+    let mut w = std.uri.form_writer()
+    for (k, v) in pairs {
+        std.uri.write_form_pair(mut w, mut query, string.as_bytes(k), string.as_bytes(v))
+    }
+    if let Some(text) = view state {
+        std.uri.write_form_pair(mut w, mut query, b"state", string.as_bytes(text))
+    }
+    std.uri.write_form_pair(mut w, mut query, b"iss", string.as_bytes(s.cfg.issuer))
+    let Ok(u) = std.uri.parse(redirect) else {
+        return error_page(400, "invalid redirect_uri")
+    }
+    let mut url = clone(redirect)
+    match u.query {
+        Some(span) => if span.end > span.start {
+            string.push(mut url, "&")
+        },
+        None => string.push(mut url, "?"),
+    }
+    let Ok(text) = string.from_utf8(take query) else {
+        return error_page(400, "invalid redirect_uri")
+    }
+    string.push(mut url, text)
+    let Ok(r) = cookie.redirect_no_store(302, take url) else {
+        return error_page(400, "invalid redirect_uri")
+    }
+    Ok(Reply(take r))
+}
+
+fn deliver_error(
+    s: Server,
+    redirect: String,
+    code: String,
+    state: Option[String],
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    deliver(s, redirect, [("error", clone(code))], state)
+}
+
+// Request fields. A repeated field is refused; an empty one is absent.
+
+fn query_field(req: std.http.Request, name: String) -> Result[Option[String], ()] {
+    let mut value = string.new()
+    let Ok(present) = std.http.query_param(req, mut value, name) else {
+        return Error(())
+    }
+    if !present || value == "" {
+        return Ok(None)
+    }
+    Ok(Some(take value))
+}
+
+type Fields = List[(String, String)]
+
+fn read_form(mut body: std.http.Responder) -> Result[Fields, u16] waits {
+    let mut data: Bytes = list.new()
+    if let Error(e) = std.http.read_body(mut body, mut data) {
+        return Error(e.status)
+    }
+    let mut out: Fields = list.new()
+    let mut at = 0u64
+    let mut key: Bytes = list.new()
+    let mut value: Bytes = list.new()
+    while let Some(next) = std.uri.read_form_pair(data, at, mut key, mut value) ?=> |_| 400u16 {
+        let k = string.from_utf8(clone(key)) ?=> |_| 400u16
+        let v = string.from_utf8(clone(value)) ?=> |_| 400u16
+        list.push(mut out, (take k, take v))
+        at = next
+    }
+    Ok(take out)
+}
+
+fn field(fields: Fields, name: String) -> Result[Option[String], ()] {
+    let mut found: Option[String] = None
+    for (k, v) in fields {
+        if k == name {
+            if let Some(_) = found {
+                return Error(())
+            }
+            if v != "" {
+                found = Some(clone(v))
+            }
+        }
+    }
+    Ok(take found)
+}
+
+fn static_client(s: Server, id: String) -> Option[Client] {
+    for c in s.cfg.clients {
+        if c.client_id == id {
+            return Some(clone(c))
+        }
+    }
+    None
+}
+
+/// Serves the route `mount` registered for this request. `session` names the signed-in
+/// principal, or None to send the browser to sign-in. `consent` renders the consent page
+/// or decides. `run` applies a Step with `apply` in one Store transaction, committing every
+/// Ok reply. Access tokens are signed with `signer` after that transaction commits.
+pub fn serve(
+    req: std.http.Request,
+    scratch: Region,
+    mut body: std.http.Responder,
+    s: Server,
+    random: Random,
+    signer: std.jwt.Signer,
+    session: scoped fn(std.http.Request) -> Result[Option[String], auth.Error] waits,
+    consent: scoped fn(std.http.Request, ConsentAsk) -> Result[Consent, auth.Error] waits,
+    run: scoped fn(take Step) -> Result[Reply, auth.Error] waits,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let method = std.http.method(req)
+    let path = std.http.path(req)
+    if path == string.as_bytes(s.metadata_path) {
+        if method == b"OPTIONS" {
+            return preflight()
+        }
+        return json_reply(200, clone(s.metadata))
+    }
+    if path == string.as_bytes(s.cfg.authorize_path) {
+        if method == b"GET" {
+            return authorize(req, s, random, session, consent, run)
+        }
+        return decide_post(req, mut body, s, random, session, run)
+    }
+    if path == string.as_bytes(s.cfg.token_path) {
+        if method == b"OPTIONS" {
+            return preflight()
+        }
+        return token_endpoint(mut body, s, random, signer, run)
+    }
+    if path == string.as_bytes(s.cfg.register_path) {
+        if method == b"OPTIONS" {
+            return preflight()
+        }
+        return register(scratch, mut body, s, random, run)
+    }
+    std.http.empty_reply(404, false)
+}
+
+// Authorization endpoint.
+
+fn authorize(
+    req: std.http.Request,
+    s: Server,
+    random: Random,
+    session: scoped fn(std.http.Request) -> Result[Option[String], auth.Error] waits,
+    consent: scoped fn(std.http.Request, ConsentAsk) -> Result[Consent, auth.Error] waits,
+    run: scoped fn(take Step) -> Result[Reply, auth.Error] waits,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    // OAuth 2.1 §4.1.2.1: without a known client and a registered redirect, never redirect.
+    let Ok(Some(client_id)) = query_field(req, "client_id") else {
+        return error_page(400, "missing or repeated client_id")
+    }
+    let client = match static_client(s, client_id) {
+        Some(c) => c,
+        None => match run(FindClient(clone(client_id))) {
+            Ok(ClientFound(Some(c))) => c,
+            Ok(_) => return error_page(400, "unknown client"),
+            Error(_) => return unavailable(),
+        },
+    }
+    let Ok(Some(redirect)) = query_field(req, "redirect_uri") else {
+        return error_page(400, "missing or repeated redirect_uri")
+    }
+    let mut registered = false
+    for uri in client.redirect_uris {
+        if redirect_matches(uri, redirect) {
+            registered = true
+        }
+    }
+    if !registered {
+        return error_page(400, "redirect_uri is not registered for this client")
+    }
+    let state = match query_field(req, "state") {
+        Ok(Some(text)) => if string.byte_len(text) > STATE_MAX {
+            return deliver_error(s, redirect, "invalid_request", None)
+        } else {
+            Some(text)
+        },
+        Ok(None) => None,
+        Error(_) => return deliver_error(s, redirect, "invalid_request", None),
+    }
+    match query_field(req, "response_type") {
+        Ok(Some(t)) => if t != "code" {
+            return deliver_error(s, redirect, "unsupported_response_type", state)
+        },
+        _ => return deliver_error(s, redirect, "invalid_request", state),
+    }
+    let Ok(Some(method)) = query_field(req, "code_challenge_method") else {
+        return deliver_error(s, redirect, "invalid_request", state)
+    }
+    let Ok(Some(challenge)) = query_field(req, "code_challenge") else {
+        return deliver_error(s, redirect, "invalid_request", state)
+    }
+    if method != "S256" || string.byte_len(challenge) != 43 || !pkce_text(challenge) {
+        return deliver_error(s, redirect, "invalid_request", state)
+    }
+    let Ok(Some(asked)) = query_field(req, "resource") else {
+        return deliver_error(s, redirect, "invalid_target", state)
+    }
+    let Some(audience) = configured_resource(s, asked) else {
+        return deliver_error(s, redirect, "invalid_target", state)
+    }
+    let scope = match query_field(req, "scope") {
+        Ok(Some(text)) => if scope_allowed(text, s.cfg.scopes) {
+            Some(text)
+        } else {
+            return deliver_error(s, redirect, "invalid_scope", state)
+        },
+        Ok(None) => None,
+        Error(_) => return deliver_error(s, redirect, "invalid_request", state),
+    }
+    let principal = match session(req) {
+        Ok(Some(p)) => p,
+        Ok(None) => return sign_in(req, s),
+        Error(_) => return unavailable(),
+    }
+    if string.byte_len(principal) == 0 || string.byte_len(principal) > runner.SUBJECT_MAX {
+        return error_page(403, "principal refused")
+    }
+    let (intent, id, digest) = fresh(random)
+    let request = AuthzRequest(
+        client_id: clone(client_id),
+        redirect_uri: clone(redirect),
+        challenge: clone(challenge),
+        audience: clone(audience),
+        scope: clone(scope),
+        state: clone(state),
+    )
+    match run(OpenConsent(Opening(
+        id: clone(id),
+        digest: clone(digest),
+        principal: clone(principal),
+        request: take request,
+        ttl_ms: s.cfg.consent_ttl_ms,
+    ))) {
+        Ok(ConsentOpened) => {},
+        _ => return unavailable(),
+    }
+    let ask = ConsentAsk(
+        intent: clone(intent),
+        client: clone(client),
+        principal: clone(principal),
+        audience: clone(audience),
+        scope: clone(scope),
+    )
+    match consent(req, take ask) {
+        Ok(Render(take page)) => {
+            let mut r = take page
+            std.http.header(mut r, b"Cache-Control", b"no-store")?
+            std.http.header(mut r, b"X-Frame-Options", b"DENY")?
+            std.http.header(mut r, b"Content-Security-Policy", b"frame-ancestors 'none'")?
+            std.http.header(mut r, b"Referrer-Policy", b"no-referrer")?
+            Ok(Reply(take r))
+        },
+        Ok(Approve) => decide(s, random, run, id, digest, principal, true),
+        Ok(Deny) => decide(s, random, run, id, digest, principal, false),
+        Error(_) => unavailable(),
+    }
+}
+
+fn configured_resource(s: Server, asked: String) -> Option[String] {
+    let Some(canonical) = canonical_resource(asked) else {
+        return None
+    }
+    for r in s.cfg.resources {
+        if r == canonical {
+            return Some(clone(r))
+        }
+    }
+    None
+}
+
+fn sign_in(req: std.http.Request, s: Server) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut url = clone(s.cfg.sign_in)
+    let joiner = if std.string.contains(s.cfg.sign_in, "?") {
+        "&"
+    } else {
+        "?"
+    }
+    string.push(mut url, joiner)
+    let mut pair: Bytes = list.new()
+    let mut w = std.uri.form_writer()
+    std.uri.write_form_pair(
+        mut w,
+        mut pair,
+        string.as_bytes(s.cfg.return_to_param),
+        std.http.target(req),
+    )
+    let Ok(text) = string.from_utf8(take pair) else {
+        return error_page(400, "invalid request target")
+    }
+    string.push(mut url, text)
+    let Ok(r) = cookie.redirect_no_store(302, take url) else {
+        return error_page(400, "invalid request target")
+    }
+    Ok(Reply(take r))
+}
+
+/// The consent form's POST: same-origin, the signed-in principal, and the intent token the
+/// GET issued to that principal.
+fn decide_post(
+    req: std.http.Request,
+    mut body: std.http.Responder,
+    s: Server,
+    random: Random,
+    session: scoped fn(std.http.Request) -> Result[Option[String], auth.Error] waits,
+    run: scoped fn(take Step) -> Result[Reply, auth.Error] waits,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    if let Error(_) = auth.check_login_csrf(req, s.cfg.origin) {
+        return error_page(403, "cross-site consent refused")
+    }
+    let fields = match read_form(mut body) {
+        Ok(f) => f,
+        Error(status) => return error_page(status, "unreadable consent form"),
+    }
+    let (
+        Ok(Some(intent)),
+        Ok(Some(choice)),
+    ) = (field(fields, "intent"), field(fields, "decision")) else {
+        return error_page(400, "missing consent fields")
+    }
+    let approve = if choice == "approve" {
+        true
+    } else if choice == "deny" {
+        false
+    } else {
+        return error_page(400, "unknown consent decision")
+    }
+    let principal = match session(req) {
+        Ok(Some(p)) => p,
+        Ok(None) => return error_page(403, "not signed in"),
+        Error(_) => return unavailable(),
+    }
+    let Some((id, digest)) = split_credential(intent) else {
+        return error_page(400, "invalid consent")
+    }
+    decide(s, random, run, id, digest, principal, approve)
+}
+
+fn decide(
+    s: Server,
+    random: Random,
+    run: scoped fn(take Step) -> Result[Reply, auth.Error] waits,
+    id: String,
+    digest: Bytes,
+    principal: String,
+    approve: bool,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let (code, code_id, code_digest) = fresh(random)
+    let decided = run(DecideConsent(Decision(
+        id: clone(id),
+        digest: clone(digest),
+        principal: clone(principal),
+        approve: approve,
+        code_id: take code_id,
+        code_digest: take code_digest,
+        code_ttl_ms: s.cfg.code_ttl_ms,
+    )))
+    match decided {
+        Ok(ConsentDecided(Some(d))) => if d.approved {
+            deliver(s, d.redirect_uri, [("code", clone(code))], clone(d.state))
+        } else {
+            deliver_error(s, d.redirect_uri, "access_denied", clone(d.state))
+        },
+        Ok(_) => error_page(400, "consent expired or invalid"),
+        Error(_) => unavailable(),
+    }
+}
+
+// Token endpoint.
+
+fn token_endpoint(
+    mut body: std.http.Responder,
+    s: Server,
+    random: Random,
+    signer: std.jwt.Signer,
+    run: scoped fn(take Step) -> Result[Reply, auth.Error] waits,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let fields = match read_form(mut body) {
+        Ok(f) => f,
+        Error(_) => return token_error(InvalidRequest),
+    }
+    let (
+        Ok(grant_type),
+        Ok(client),
+        Ok(asked_resource),
+        Ok(scope),
+    ) = (
+        field(fields, "grant_type"),
+        field(fields, "client_id"),
+        field(fields, "resource"),
+        field(fields, "scope"),
+    ) else {
+        return token_error(InvalidRequest)
+    }
+    let Some(client_id) = client else {
+        return token_error(InvalidRequest)
+    }
+    let audience = match asked_resource {
+        Some(asked) => match configured_resource(s, asked) {
+            Some(r) => Some(r),
+            None => return token_error(InvalidTarget),
+        },
+        None => None,
+    }
+    let (refresh, refresh_id, refresh_digest) = fresh(random)
+    let step = match grant_type {
+        Some(g) => if g == "authorization_code" {
+            let (
+                Ok(Some(code)),
+                Ok(Some(redirect)),
+                Ok(Some(verifier)),
+            ) = (
+                field(fields, "code"),
+                field(fields, "redirect_uri"),
+                field(fields, "code_verifier"),
+            ) else {
+                return token_error(InvalidRequest)
+            }
+            if !pkce_text(verifier) {
+                return token_error(InvalidRequest)
+            }
+            let Some((id, digest)) = split_credential(code) else {
+                return token_error(InvalidGrant)
+            }
+            ExchangeCode(CodeExchange(
+                id: take id,
+                digest: take digest,
+                client_id: clone(client_id),
+                redirect_uri: clone(redirect),
+                challenge: s256(verifier),
+                audience: clone(audience),
+                refresh_id: clone(refresh_id),
+                refresh_digest: clone(refresh_digest),
+                refresh_ttl_ms: s.cfg.refresh_ttl_ms,
+                access_max_s: s.cfg.access_max_s,
+            ))
+        } else if g == "refresh_token" {
+            let Ok(Some(presented)) = field(fields, "refresh_token") else {
+                return token_error(InvalidRequest)
+            }
+            let Some((id, digest)) = split_credential(presented) else {
+                return token_error(InvalidGrant)
+            }
+            RotateRefresh(RefreshRotation(
+                id: take id,
+                digest: take digest,
+                client_id: clone(client_id),
+                audience: clone(audience),
+                scope: clone(scope),
+                next_id: clone(refresh_id),
+                next_digest: clone(refresh_digest),
+                refresh_ttl_ms: s.cfg.refresh_ttl_ms,
+                access_max_s: s.cfg.access_max_s,
+            ))
+        } else {
+            return token_error(UnsupportedGrantType)
+        },
+        None => return token_error(InvalidRequest),
+    }
+    match run(take step) {
+        Ok(TokenIssued(staged)) => issue(s, random, signer, staged, refresh),
+        Ok(TokenRefused(e)) => token_error(e),
+        Ok(_) => unavailable(),
+        Error(Rejected) => token_error(InvalidGrant),
+        Error(Unavailable) => unavailable(),
+    }
+}
+
+fn issue(
+    s: Server,
+    random: Random,
+    signer: std.jwt.Signer,
+    staged: Staged,
+    refresh: String,
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut claims = string.from("{\"iss\":")
+    std.json.push_quoted(mut claims, s.cfg.issuer)
+    push_member(mut claims, "sub", staged.subject)
+    push_member(mut claims, "aud", staged.audience)
+    push_member(mut claims, "client_id", staged.client_id)
+    push_member(mut claims, "jti", random_text(random, 16))
+    if let Some(text) = view staged.scope {
+        push_member(mut claims, "scope", text)
+    }
+    string.push(mut claims, ",\"iat\":")
+    std.string.push_uint(mut claims, staged.iat_s, 10, 0, '0')
+    string.push(mut claims, ",\"exp\":")
+    std.string.push_uint(mut claims, staged.iat_s + staged.ttl_s, 10, 0, '0')
+    string.push(mut claims, "}")
+    let mut access = string.new()
+    if let Error(_) = std.jwt.sign_jwt(signer, mut access, claims) {
+        return unavailable()
+    }
+    let mut doc = string.from("{\"access_token\":")
+    std.json.push_quoted(mut doc, access)
+    string.push(mut doc, ",\"token_type\":\"Bearer\",\"expires_in\":")
+    std.string.push_uint(mut doc, staged.ttl_s, 10, 0, '0')
+    push_member(mut doc, "refresh_token", refresh)
+    if let Some(text) = view staged.scope {
+        push_member(mut doc, "scope", text)
+    }
+    string.push(mut doc, "}")
+    json_reply(200, take doc)
+}
+
+// Registration endpoint (RFC 7591), for public clients only.
+
+fn registration_error(code: String) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut body = string.from("{\"error\":")
+    std.json.push_quoted(mut body, code)
+    string.push(mut body, "}")
+    json_reply(400, take body)
+}
+
+/// Every element of the optional string array is in allowed.
+fn listed[in a](x: std.json.ObjectIndex[in a], name: String, allowed: List[String]) -> bool {
+    let Some(value) = std.json.get(x, name) else {
+        return true
+    }
+    let Arr(items) = value else {
+        return false
+    }
+    for item in items {
+        let Some(text) = std.json.as_text(item) else {
+            return false
+        }
+        let mut known = false
+        for entry in allowed {
+            if entry == text {
+                known = true
+            }
+        }
+        if !known {
+            return false
+        }
+    }
+    true
+}
+
+fn register(
+    scratch: Region,
+    mut body: std.http.Responder,
+    s: Server,
+    random: Random,
+    run: scoped fn(take Step) -> Result[Reply, auth.Error] waits,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let mut data: Bytes = list.new()
+    if let Error(e) = std.http.read_body(mut body, mut data) {
+        return registration_error("invalid_client_metadata")
+    }
+    let Ok(text) = string.from_utf8(take data) else {
+        return registration_error("invalid_client_metadata")
+    }
+    let Ok(doc) = std.json.parse(scratch, text) else {
+        return registration_error("invalid_client_metadata")
+    }
+    let Obj(members) = doc else {
+        return registration_error("invalid_client_metadata")
+    }
+    let x = std.json.index(members)
+    if std.json.has_duplicates(x) {
+        return registration_error("invalid_client_metadata")
+    }
+    if !listed(x, "grant_types", ["authorization_code", "refresh_token"])
+        || !listed(x, "response_types", ["code"]) {
+        return registration_error("invalid_client_metadata")
+    }
+    if let Some(method) = std.json.get(x, "token_endpoint_auth_method") {
+        if std.json.as_text(method) != Some("none") {
+            return registration_error("invalid_client_metadata")
+        }
+    }
+    let name = match std.json.get(x, "client_name") {
+        Some(value) => match std.json.as_text(value) {
+            Some(t) => if string.byte_len(t) <= NAME_MAX {
+                Some(clone(t))
+            } else {
+                return registration_error("invalid_client_metadata")
+            },
+            None => return registration_error("invalid_client_metadata"),
+        },
+        None => None,
+    }
+    let Some(uris) = std.json.get(x, "redirect_uris") else {
+        return registration_error("invalid_redirect_uri")
+    }
+    let Arr(items) = uris else {
+        return registration_error("invalid_redirect_uri")
+    }
+    let mut redirects: List[String] = list.new()
+    for item in items {
+        let Some(uri) = std.json.as_text(item) else {
+            return registration_error("invalid_redirect_uri")
+        }
+        if web_url(uri) == None {
+            return registration_error("invalid_redirect_uri")
+        }
+        list.push(mut redirects, clone(uri))
+    }
+    if list.len(redirects) == 0 || list.len(redirects) > REDIRECTS_MAX {
+        return registration_error("invalid_redirect_uri")
+    }
+    let client = Client(
+        client_id: random_text(random, 16),
+        client_name: take name,
+        redirect_uris: take redirects,
+        issued_at_s: 0,
+    )
+    let issued = match run(EnrollClient(clone(client))) {
+        Ok(ClientEnrolled(at)) => at,
+        _ => return unavailable(),
+    }
+    let mut out = string.from("{\"client_id\":")
+    std.json.push_quoted(mut out, client.client_id)
+    string.push(mut out, ",\"client_id_issued_at\":")
+    std.string.push_uint(mut out, issued, 10, 0, '0')
+    if let Some(label) = view client.client_name {
+        push_member(mut out, "client_name", label)
+    }
+    string.push(mut out, ",\"redirect_uris\":")
+    push_strings(mut out, client.redirect_uris)
+    string.push(mut out, ",\"token_endpoint_auth_method\":\"none\"")
+    string.push(mut out, ",\"grant_types\":[\"authorization_code\",\"refresh_token\"]")
+    string.push(mut out, ",\"response_types\":[\"code\"]}")
+    json_reply(201, take out)
+}
+
+// The Store side.
+
+/// Applies one Step in the app's Store transaction. `redeem` runs in the same transaction
+/// before a token is issued, once per code exchange and once per refresh; its Error aborts
+/// the transaction and the client sees invalid_grant (Rejected) or 503 (Unavailable).
+pub fn apply(
+    mut tx: store.Tx,
+    t: Tables,
+    step: Step,
+    redeem: scoped fn(mut store.Tx, String, Grant) -> Result[Minted, auth.Error],
+) -> Result[Reply, auth.Error] {
+    let now = store.info(mut tx).at
+    match step {
+        FindClient(id) => Ok(ClientFound(store.fetch(tx, t.clients, id) ?=> |_| Unavailable)),
+        EnrollClient(c) => {
+            if let Some(_) = store.fetch(tx, t.clients, c.client_id) ?=> |_| Unavailable {
+                return Error(Rejected)
+            }
+            let mut row = clone(c)
+            row.issued_at_s = now / 1000
+            store.put(mut tx, t.clients, c.client_id, row) ?=> |_| Unavailable
+            Ok(ClientEnrolled(now / 1000))
+        },
+        OpenConsent(o) => {
+            if let Some(_) = store.fetch(tx, t.consents, o.id) ?=> |_| Unavailable {
+                return Error(Rejected)
+            }
+            let Some(end) = int.checked_add(now, o.ttl_ms) else {
+                return Error(Rejected)
+            }
+            store.put(
+                mut tx,
+                t.consents,
+                o.id,
+                PendingRow(
+                    digest: clone(o.digest),
+                    principal: clone(o.principal),
+                    request: clone(o.request),
+                    expires_at_ms: end,
+                ),
+            )
+                ?=> |_| Unavailable
+            Ok(ConsentOpened)
+        },
+        DecideConsent(d) => decide_tx(mut tx, t, d, now),
+        ExchangeCode(e) => exchange_tx(mut tx, t, e, now, redeem),
+        RotateRefresh(r) => rotate_tx(mut tx, t, r, now, redeem),
+    }
+}
+
+fn decide_tx(mut tx: store.Tx, t: Tables, d: Decision, now: u64) -> Result[Reply, auth.Error] {
+    let Some(row) = store.fetch(tx, t.consents, d.id) ?=> |_| Unavailable else {
+        return Ok(ConsentDecided(None))
+    }
+    if !std.hmac.equal(row.digest, d.digest) || row.principal != d.principal {
+        return Ok(ConsentDecided(None))
+    }
+    let _ = store.delete(mut tx, t.consents, d.id) ?=> |_| Unavailable
+    if now >= row.expires_at_ms {
+        return Ok(ConsentDecided(None))
+    }
+    if d.approve {
+        if let Some(_) = store.fetch(tx, t.codes, d.code_id) ?=> |_| Unavailable {
+            return Error(Rejected)
+        }
+        let Some(end) = int.checked_add(now, d.code_ttl_ms) else {
+            return Error(Rejected)
+        }
+        store.put(
+            mut tx,
+            t.codes,
+            d.code_id,
+            CodeRow(
+                digest: clone(d.code_digest),
+                principal: clone(row.principal),
+                request: clone(row.request),
+                expires_at_ms: end,
+                used: false,
+            ),
+        )
+            ?=> |_| Unavailable
+    }
+    Ok(ConsentDecided(Some(Delivery(
+        redirect_uri: clone(row.request.redirect_uri),
+        state: clone(row.request.state),
+        approved: d.approve,
+    ))))
+}
+
+fn checked_minted(m: Minted, access_max_s: u64) -> Result[(), auth.Error] {
+    let n = string.byte_len(m.subject)
+    if n == 0 || n > runner.SUBJECT_MAX || m.ttl_s == 0 || m.ttl_s > access_max_s {
+        return Error(Rejected)
+    }
+    Ok(())
+}
+
+fn exchange_tx(
+    mut tx: store.Tx,
+    t: Tables,
+    e: CodeExchange,
+    now: u64,
+    redeem: scoped fn(mut store.Tx, String, Grant) -> Result[Minted, auth.Error],
+) -> Result[Reply, auth.Error] {
+    let Some(row) = store.fetch(tx, t.codes, e.id) ?=> |_| Unavailable else {
+        return Ok(TokenRefused(InvalidGrant))
+    }
+    if !std.hmac.equal(row.digest, e.digest) {
+        return Ok(TokenRefused(InvalidGrant))
+    }
+    if row.used {
+        // A replayed code revokes the refresh tokens its first exchange issued.
+        store.put(mut tx, t.families, e.id, true) ?=> |_| Unavailable
+        return Ok(TokenRefused(InvalidGrant))
+    }
+    // Any presentation by the code's holder spends it.
+    let mut spent = clone(row)
+    spent.used = true
+    store.put(mut tx, t.codes, e.id, spent) ?=> |_| Unavailable
+    if now >= row.expires_at_ms
+        || row.request.client_id != e.client_id
+        || row.request.redirect_uri != e.redirect_uri
+        || !same_text(row.request.challenge, e.challenge) {
+        return Ok(TokenRefused(InvalidGrant))
+    }
+    if let Some(asked) = view e.audience {
+        if asked != row.request.audience {
+            return Ok(TokenRefused(InvalidTarget))
+        }
+    }
+    let minted = redeem(
+        mut tx,
+        row.principal,
+        Grant(
+            client_id: clone(e.client_id),
+            audience: clone(row.request.audience),
+            scope: clone(row.request.scope),
+            refreshed: false,
+        ),
+    )?
+    checked_minted(minted, e.access_max_s)?
+    let Some(end) = int.checked_add(now, e.refresh_ttl_ms) else {
+        return Error(Rejected)
+    }
+    if let Some(_) = store.fetch(tx, t.refresh, e.refresh_id) ?=> |_| Unavailable {
+        return Error(Rejected)
+    }
+    store.put(mut tx, t.families, e.id, false) ?=> |_| Unavailable
+    store.put(
+        mut tx,
+        t.refresh,
+        e.refresh_id,
+        RefreshRow(
+            digest: clone(e.refresh_digest),
+            family: clone(e.id),
+            principal: clone(row.principal),
+            client_id: clone(e.client_id),
+            audience: clone(row.request.audience),
+            scope: clone(row.request.scope),
+            expires_at_ms: end,
+            rotated: false,
+        ),
+    )
+        ?=> |_| Unavailable
+    Ok(TokenIssued(Staged(
+        subject: clone(minted.subject),
+        client_id: clone(e.client_id),
+        audience: clone(row.request.audience),
+        scope: clone(row.request.scope),
+        iat_s: now / 1000,
+        ttl_s: minted.ttl_s,
+    )))
+}
+
+fn rotate_tx(
+    mut tx: store.Tx,
+    t: Tables,
+    r: RefreshRotation,
+    now: u64,
+    redeem: scoped fn(mut store.Tx, String, Grant) -> Result[Minted, auth.Error],
+) -> Result[Reply, auth.Error] {
+    let Some(row) = store.fetch(tx, t.refresh, r.id) ?=> |_| Unavailable else {
+        return Ok(TokenRefused(InvalidGrant))
+    }
+    if !std.hmac.equal(row.digest, r.digest) {
+        return Ok(TokenRefused(InvalidGrant))
+    }
+    if store.fetch(tx, t.families, row.family) ?=> |_| Unavailable != Some(false) {
+        return Ok(TokenRefused(InvalidGrant))
+    }
+    if row.rotated {
+        // A rotated token presented again revokes its whole family.
+        store.put(mut tx, t.families, row.family, true) ?=> |_| Unavailable
+        return Ok(TokenRefused(InvalidGrant))
+    }
+    if now >= row.expires_at_ms || row.client_id != r.client_id {
+        return Ok(TokenRefused(InvalidGrant))
+    }
+    if let Some(asked) = view r.audience {
+        if asked != row.audience {
+            return Ok(TokenRefused(InvalidTarget))
+        }
+    }
+    if let Some(asked) = view r.scope {
+        if Some(clone(asked)) != row.scope {
+            return Ok(TokenRefused(InvalidScope))
+        }
+    }
+    let minted = redeem(
+        mut tx,
+        row.principal,
+        Grant(
+            client_id: clone(row.client_id),
+            audience: clone(row.audience),
+            scope: clone(row.scope),
+            refreshed: true,
+        ),
+    )?
+    checked_minted(minted, r.access_max_s)?
+    let Some(end) = int.checked_add(now, r.refresh_ttl_ms) else {
+        return Error(Rejected)
+    }
+    if let Some(_) = store.fetch(tx, t.refresh, r.next_id) ?=> |_| Unavailable {
+        return Error(Rejected)
+    }
+    let mut old = clone(row)
+    old.rotated = true
+    store.put(mut tx, t.refresh, r.id, old) ?=> |_| Unavailable
+    store.put(
+        mut tx,
+        t.refresh,
+        r.next_id,
+        RefreshRow(
+            digest: clone(r.next_digest),
+            family: clone(row.family),
+            principal: clone(row.principal),
+            client_id: clone(row.client_id),
+            audience: clone(row.audience),
+            scope: clone(row.scope),
+            expires_at_ms: end,
+            rotated: false,
+        ),
+    )
+        ?=> |_| Unavailable
+    Ok(TokenIssued(Staged(
+        subject: clone(minted.subject),
+        client_id: clone(row.client_id),
+        audience: clone(row.audience),
+        scope: clone(row.scope),
+        iat_s: now / 1000,
+        ttl_s: minted.ttl_s,
+    )))
+}

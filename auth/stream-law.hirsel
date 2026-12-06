@@ -67,8 +67,8 @@ fn revoke_open_response(c: Clock, r: Random, tasks: Tasks, n: Net) -> Result[(),
     let branch = store.main_branch(db)
     let head = store.follow(mut db, branch)?
     let (service, take worker) = result.unwrap(
-        auth.monitor(tasks, c, store.reader(db, store.READER_PIN_MIN)?, head, t, 8, 1048576))
-    let identity = result.unwrap(auth.bind_session(store.reader(db, store.READER_PIN_MIN)?,
+        auth.monitor(tasks, c, store.reader(db)?, head, t, 8, 1048576))
+    let identity = result.unwrap(auth.bind_session(store.reader(db)?,
         store.snapshot(db), t, cookie, 7, c, service))
     let id = result.unwrap(string.from_utf8(clone(identity.binding.caller.subject)))
     let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))

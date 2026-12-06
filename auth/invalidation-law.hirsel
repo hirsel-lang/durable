@@ -57,7 +57,7 @@ fn scoped_invalidation(c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Er
     let branch = store.main_branch(target)
     let head = store.follow(mut target, branch)?
     let (service, take worker) = result.unwrap(
-        auth.monitor(tasks, c, store.reader(target, store.READER_PIN_MIN)?, head, dest, 8, 1048576))
+        auth.monitor(tasks, c, store.reader(target)?, head, dest, 8, 1048576))
     let admitted = result.unwrap(auth.bind_scoped(scoped_access, 7, service, c))
     if list.len(admitted.binding.caller.subject) == 22 {
         fail("scoped token yielded a full session id")
@@ -73,7 +73,7 @@ fn scoped_invalidation(c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Er
     let Committed(take sent) = take emitted else {
         fail("atomic revoke and effect")
     }
-    if let Pending = effect.status(store.reader(source, store.READER_PIN_MIN)?,
+    if let Pending = effect.status(store.reader(source)?,
         store.snapshot(source), h.triggers, sent.value)? {} else {
         fail("push absent after commit")
     }

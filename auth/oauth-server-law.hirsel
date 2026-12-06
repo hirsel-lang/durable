@@ -1,0 +1,868 @@
+// The authorization server over HTTP: a Store task applies each Step, and access tokens are
+// checked by a jwtbind grant for the issuer and resource, as mcp's mount_bearer checks them.
+// RFC 7636 Appendix B gives the verifier and its S256 challenge.
+const OA_VERIFIER: String = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+
+const OA_CHALLENGE: String = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+
+const OA_MCP: String = "https://mcp.example/mcp"
+
+const OA_OTHER: String = "https://other.example/mcp"
+
+const OA_CLI: String = "figments-cli"
+
+const OA_CLI_REDIRECT: String = "http://127.0.0.1:43123/callback"
+
+const OA_START_MS: u64 = 1000000
+
+const OA_CODE_TTL: u64 = 60000
+
+type OaCall = (oauth_server.Step, Sender[Result[oauth_server.Reply, auth.Error]])
+
+fn oa_tx(
+    mut tx: store.Tx,
+    args: (oauth_server.Tables, oauth_server.Step),
+) -> Result[oauth_server.Reply, auth.Error] {
+    let (tables, step) = view args
+    oauth_server.apply(
+        mut tx,
+        tables,
+        step,
+        scoped fn(
+            mut _inner: store.Tx,
+            principal: String,
+            _grant: oauth_server.Grant,
+        ) -> Result[oauth_server.Minted, auth.Error] {
+            Ok(oauth_server.Minted(subject: clone(principal), ttl_s: 600))
+        },
+    )
+}
+
+fn oa_store(take env: (Receiver[OaCall], Clock, Random)) waits {
+    let (take calls, clock, random) = take env
+    let mut db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 268435456, store.default_settings()),
+    ))
+    let tables = result.unwrap(store.bind_declaration(mut db, Migrate, oauth_server.declare))
+    while let Ok((take step, take reply)) = channel.receive(calls) {
+        let args: (oauth_server.Tables, oauth_server.Step) = (clone(tables), take step)
+        let output = result.unwrap(store.run(mut db, None, args, oa_tx))
+        let answer: Result[oauth_server.Reply, auth.Error] = match take output {
+            Committed(take outcome) => {
+                let store.Done(value: take value, ..) = take outcome
+                Ok(take value)
+            },
+            Aborted(take outcome) => {
+                let store.Undone(value: take cause, ..) = take outcome
+                Error(take cause)
+            },
+            _ => fail("oauth store step did not complete"),
+        }
+        let _ = channel.try_send(reply, take answer)
+    }
+}
+
+type OaState: send {
+    server: oauth_server.Server,
+    calls: Sender[OaCall],
+    random: Random,
+    key: Secret
+}
+
+fn oa_principal(req: std.http.Request) -> Option[String] {
+    let Some(raw) = std.http.field(req, b"x-law-principal") else {
+        return None
+    }
+    Some(result.unwrap(string.from_utf8(clone(raw))))
+}
+
+fn oa_route(
+    req: std.http.Request,
+    arena: Region,
+    mut body: std.http.Responder,
+    state: OaState,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let signer = std.jwt.signer(EdDsa, state.random, secret.share(state.key))
+    oauth_server.serve(
+        req,
+        arena,
+        mut body,
+        state.server,
+        state.random,
+        signer,
+        scoped fn(r: std.http.Request) -> Result[Option[String], auth.Error] {
+            Ok(oa_principal(r))
+        },
+        scoped fn(
+            _r: std.http.Request,
+            ask: oauth_server.ConsentAsk,
+        ) -> Result[oauth_server.Consent, auth.Error] {
+            let mut page = string.from("intent=")
+            string.push(mut page, ask.intent)
+            Ok(Render(
+                std.http.response(200, string.into_bytes(take page), false) ?=> |_| Unavailable,
+            ))
+        },
+        scoped fn(take step: oauth_server.Step) -> Result[oauth_server.Reply, auth.Error] waits {
+            let (
+                answer,
+                replies,
+            ): (
+                Sender[Result[oauth_server.Reply, auth.Error]],
+                Receiver[Result[oauth_server.Reply, auth.Error]],
+            ) = channel.new(1)
+            channel.try_send(state.calls, (take step, take answer)) ?=> |_| Unavailable
+            channel.receive(replies) ?=> |_| Unavailable
+        },
+    )
+}
+
+fn oa_serve(take args: (Listener, Clock, Tasks, OaState, Receiver[u64])) waits {
+    let (take listener, c, tasks, take state, take stop) = take args
+    let mut routes: std.router.Builder[OaState] = std.router.builder()
+    result.unwrap(oauth_server.mount(mut routes, state.server, oa_route))
+    let mut sockets: List[Listener] = list.with_capacity(1)
+    list.push(mut sockets, take listener)
+    let (errors, _) = provide.stderr(bytes 0, None)
+    let make: scoped[view] fn() -> OaState = fn() -> OaState {
+        OaState(
+            server: clone(state.server),
+            calls: channel.sender(state.calls),
+            random: state.random,
+            key: secret.share(state.key),
+        )
+    }
+    result
+        .unwrap(std.http.serve_with_factory(
+        take sockets,
+        c,
+        tasks,
+        errors,
+        std.http.defaults(),
+        result.unwrap(std.router.build(take routes)),
+        4096,
+        make,
+        Some(take stop),
+    ))
+}
+
+type OaRig {
+    net: Net,
+    real: Clock,
+    addr: Addr,
+    issuer: String,
+    stop: Sender[u64],
+    server: Task[()],
+    db: Task[()],
+    mcp: jwtbind.PublicVerifier,
+    other: jwtbind.PublicVerifier
+}
+
+fn oa_verifier(issuer: String, audience: String, c: Clock) -> jwtbind.PublicVerifier {
+    let i = jwtbind.issuer_defaults(clone(issuer), clone(audience), 9u8, std.jwt.allow(EdDsa))
+    match jwtbind.static_verifier(take i, JWKS, c) {
+        Ok(take v) => take v,
+        Error(_) => fail("the law issuer was refused"),
+    }
+}
+
+fn oa_start(n: Net, real: Clock, c: Clock, tasks: Tasks, r: Random) -> OaRig waits {
+    let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 16))
+    let mut issuer = string.from("http://127.0.0.1:")
+    std.string.push_uint(mut issuer, int.widen(addr.port), 10, 0, '0')
+    let cfg = oauth_server.Config(
+        issuer: clone(issuer),
+        authorize_path: "/oauth/authorize",
+        token_path: "/oauth/token",
+        register_path: "/oauth/register",
+        resources: [OA_MCP, OA_OTHER],
+        scopes: ["mcp"],
+        clients: [
+            oauth_server.Client(
+                client_id: OA_CLI,
+                client_name: Some("Figments CLI"),
+                redirect_uris: ["http://127.0.0.1/callback"],
+                issued_at_s: 0,
+            ),
+        ],
+        sign_in: "/sign-in",
+        return_to_param: "next",
+        origin: auth.origin_policy(result.unwrap(auth.browser_origin_loopback(issuer))),
+        code_ttl_ms: OA_CODE_TTL,
+        consent_ttl_ms: 300000,
+        refresh_ttl_ms: 3600000,
+        access_max_s: 600,
+    )
+    let server = match oauth_server.server(take cfg) {
+        Ok(take s) => take s,
+        Error(_) => fail("the law configuration was refused"),
+    }
+    let mut der: Bytes = list.new()
+    assert(std.hex.decode(
+        mut der,
+        b"302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+    ))
+    let key = result.unwrap(secret.seal(take der, "sign(ed25519)"))
+    let (calls, take incoming): (Sender[OaCall], Receiver[OaCall]) = channel.new(8)
+    let db = task.spawn(tasks, bytes 33554432, (take incoming, c, r), oa_store)
+    let state = OaState(server: take server, calls: take calls, random: r, key: take key)
+    let (stop, ending): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let serving = task.spawn(
+        tasks,
+        bytes 33554432,
+        (take listener, real, tasks, take state, take ending),
+        oa_serve,
+    )
+    OaRig(
+        net: n,
+        real: real,
+        addr: addr,
+        issuer: clone(issuer),
+        stop: take stop,
+        server: take serving,
+        db: take db,
+        mcp: oa_verifier(issuer, OA_MCP, c),
+        other: oa_verifier(issuer, OA_OTHER, c),
+    )
+}
+
+fn oa_end(take rig: OaRig) waits {
+    let OaRig(stop: take stop, server: take server, db: take db, real: real, ..) = take rig
+    json_peer_stop(real, stop, take server)
+    result.unwrap(task.join(take db))
+}
+
+fn oa_form(pairs: List[(String, String)]) -> String {
+    let mut out: Bytes = list.new()
+    let mut w = std.uri.form_writer()
+    for (k, v) in pairs {
+        std.uri.write_form_pair(mut w, mut out, string.as_bytes(k), string.as_bytes(v))
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+/// The response head and body of one request. A body is sent as a form unless a
+/// Content-Type is given.
+fn oa_http(
+    rig: OaRig,
+    method: String,
+    target: String,
+    headers: List[(String, String)],
+    body: String,
+) -> (std.http_client.ResponseHead, String) waits {
+    let mut fields: List[std.http_client.Header] = list.new()
+    let mut typed = false
+    for (k, v) in headers {
+        if std.string.eq_ignore_case(k, "content-type") {
+            typed = true
+        }
+        list.push(
+            mut fields,
+            std.http_client.Header(name: clone(k), value: Public(clone(string.as_bytes(v)))),
+        )
+    }
+    let size = string.byte_len(body)
+    if size != 0 && !typed {
+        list.push(
+            mut fields,
+            std.http_client.Header(
+                name: "Content-Type",
+                value: Public(clone(b"application/x-www-form-urlencoded")),
+            ),
+        )
+    }
+    let request = std.http_client.Request(
+        method: clone(method),
+        target: clone(target),
+        headers: take fields,
+        body: Fixed(size),
+    )
+    let mut client = result
+        .unwrap(std.http_client.dial(
+        rig.net,
+        rig.addr,
+        "localhost",
+        rig.real,
+        request,
+        std.clock.deadline_after_ms(host.mono_ns(rig.real), 4000),
+    ))
+    if size != 0 {
+        result.unwrap(std.http_client.write(mut client, clone(string.as_bytes(body))))
+    }
+    result.unwrap(std.http_client.finish_request(mut client, 4096))
+    let mut reply: Bytes = list.with_capacity(4096)
+    while result.unwrap(std.http_client.read(mut client, mut reply)) != 0 {}
+    (std.http_client.close_response(take client), result.unwrap(string.from_utf8(take reply)))
+}
+
+fn oa_header(head: std.http_client.ResponseHead, name: Bytes) -> Option[String] {
+    for i in 0u64 .. std.http_client.field_count(head) {
+        let (key, raw) = option.unwrap(std.http_client.field_at(head, i))
+        if std.http1.equal_ascii(key, name) {
+            return Some(result.unwrap(string.from_utf8(clone(raw))))
+        }
+    }
+    None
+}
+
+/// A query field of the Location header.
+fn oa_returned(head: std.http_client.ResponseHead, name: Bytes) -> Option[String] {
+    let Some(text) = oa_header(head, b"Location") else {
+        return None
+    }
+    let uri = result.unwrap(std.uri.parse(text))
+    let Some(span) = uri.query else {
+        return None
+    }
+    let fields = list.slice(string.as_bytes(text), span.start, span.end)
+    let mut at = 0u64
+    let mut field: Bytes = list.new()
+    let mut value: Bytes = list.new()
+    while let Some(next) = result.unwrap(std.uri.read_form_pair(fields, at, mut field, mut value)) {
+        if field == name {
+            return Some(result.unwrap(string.from_utf8(take value)))
+        }
+        at = next
+    }
+    None
+}
+
+fn oa_json(body: String, pointer: String) -> Option[String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return None
+        }
+        let Some(node) = std.json.pointer(doc, pointer) else {
+            return None
+        }
+        match std.json.as_text(node) {
+            Some(text) => Some(clone(text)),
+            None => None,
+        }
+    }
+}
+
+fn oa_subject(v: jwtbind.PublicVerifier, token: String) -> Option[String] {
+    match jwtbind.verify_public(jwtbind.public_grant(v), string.as_bytes(token)) {
+        Ok(bound) => Some(result.unwrap(string.from_utf8(clone(bound.caller.subject)))),
+        Error(_) => None,
+    }
+}
+
+fn oa_authorize_target(
+    client_id: String,
+    redirect: String,
+    method: String,
+    audience: String,
+) -> String {
+    let mut target = string.from("/oauth/authorize?")
+    string.push(
+        mut target,
+        oa_form([
+            ("response_type", "code"),
+            ("client_id", clone(client_id)),
+            ("redirect_uri", clone(redirect)),
+            ("code_challenge", OA_CHALLENGE),
+            ("code_challenge_method", clone(method)),
+            ("state", "st-1"),
+            ("resource", clone(audience)),
+            ("scope", "mcp"),
+        ]),
+    )
+    take target
+}
+
+fn oa_as(principal: String) -> List[(String, String)] {
+    [("X-Law-Principal", clone(principal))]
+}
+
+fn oa_posting(principal: String) -> List[(String, String)] {
+    [("X-Law-Principal", clone(principal)), ("Sec-Fetch-Site", "same-origin")]
+}
+
+/// The consent page's intent for an authorization request.
+fn oa_intent(
+    rig: OaRig,
+    principal: String,
+    client_id: String,
+    redirect: String,
+    audience: String,
+) -> String waits {
+    let (
+        head,
+        page,
+    ) = oa_http(
+        rig,
+        "GET",
+        oa_authorize_target(client_id, redirect, "S256", audience),
+        oa_as(principal),
+        "",
+    )
+    assert(std.http_client.status(head) == 200)
+    assert(oa_header(head, b"X-Frame-Options") == Some("DENY"))
+    assert(oa_header(head, b"Cache-Control") == Some("no-store"))
+    let Some(intent) = std.string.strip_prefix(page, "intent=") else {
+        fail("the consent page has no intent")
+    }
+    clone(intent)
+}
+
+fn oa_approve(rig: OaRig, principal: String, intent: String) -> std.http_client.ResponseHead waits {
+    let (
+        head,
+        _,
+    ) = oa_http(
+        rig,
+        "POST",
+        "/oauth/authorize",
+        oa_posting(principal),
+        oa_form([("intent", clone(intent)), ("decision", "approve")]),
+    )
+    head
+}
+
+/// A code issued to client for principal, after checking the redirect carries state and iss.
+fn oa_code(
+    rig: OaRig,
+    principal: String,
+    client_id: String,
+    redirect: String,
+    audience: String,
+) -> String waits {
+    let intent = oa_intent(rig, principal, client_id, redirect, audience)
+    let head = oa_approve(rig, principal, intent)
+    assert(std.http_client.status(head) == 302)
+    assert(std.string.starts_with(option.unwrap(oa_header(head, b"Location")), redirect))
+    assert(oa_returned(head, b"state") == Some("st-1"))
+    assert(oa_returned(head, b"iss") == Some(clone(rig.issuer)))
+    option.unwrap(oa_returned(head, b"code"))
+}
+
+fn oa_exchange(
+    rig: OaRig,
+    code: String,
+    client_id: String,
+    redirect: String,
+    verifier: String,
+    audience: Option[String],
+) -> (std.http_client.ResponseHead, String) waits {
+    let mut pairs: List[
+        (String, String),
+    ] = [
+        ("grant_type", "authorization_code"),
+        ("code", clone(code)),
+        ("client_id", clone(client_id)),
+        ("redirect_uri", clone(redirect)),
+        ("code_verifier", clone(verifier)),
+    ]
+    if let Some(r) = view audience {
+        list.push(mut pairs, ("resource", clone(r)))
+    }
+    oa_http(rig, "POST", "/oauth/token", [], oa_form(pairs))
+}
+
+fn oa_refresh(
+    rig: OaRig,
+    token: String,
+    client_id: String,
+) -> (std.http_client.ResponseHead, String) waits {
+    oa_http(
+        rig,
+        "POST",
+        "/oauth/token",
+        [],
+        oa_form([
+            ("grant_type", "refresh_token"),
+            ("refresh_token", clone(token)),
+            ("client_id", clone(client_id)),
+        ]),
+    )
+}
+
+fn oa_refused(reply: (std.http_client.ResponseHead, String), error: String) -> bool {
+    let (head, body) = view reply
+    std.http_client.status(head) == 400
+        && oa_json(body, "/error") == Some(clone(error))
+        && oa_header(head, b"Cache-Control") == Some("no-store")
+}
+
+fn oa_clock() -> (Clock, ClockHand) {
+    provide.clock(0, OA_START_MS)
+}
+
+@test
+fn law_oauth_round_trip_registers_consents_exchanges_and_refreshes(
+    n: Net,
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), ()] waits {
+    let (c, _hand) = oa_clock()
+    let rig = oa_start(n, real, c, tasks, r)
+    let (meta, doc) = oa_http(rig, "GET", "/.well-known/oauth-authorization-server", [], "")
+    assert(std.http_client.status(meta) == 200)
+    assert(oa_header(meta, b"Access-Control-Allow-Origin") == Some("*"))
+    assert(oa_json(doc, "/issuer") == Some(clone(rig.issuer)))
+    let mut token_url = clone(rig.issuer)
+    string.push(mut token_url, "/oauth/token")
+    assert(oa_json(doc, "/token_endpoint") == Some(take token_url))
+    assert(oa_json(doc, "/code_challenge_methods_supported/0") == Some("S256"))
+    assert(oa_json(doc, "/code_challenge_methods_supported/1") == None)
+    assert(std.string.contains(doc, "\"authorization_response_iss_parameter_supported\":true"))
+    let (preflight, _) = oa_http(rig, "OPTIONS", "/oauth/token", [], "")
+    assert(std.http_client.status(preflight) == 204)
+    assert(oa_header(preflight, b"Access-Control-Allow-Origin") == Some("*"))
+    let (
+        made,
+        registered,
+    ) = oa_http(
+        rig,
+        "POST",
+        "/oauth/register",
+        [("Content-Type", "application/json")],
+        "{\"redirect_uris\":[\"https://app.example/cb\"],\"client_name\":\"App\",\"token_endpoint_auth_method\":\"none\"}",
+    )
+    assert(std.http_client.status(made) == 201)
+    assert(oa_header(made, b"Cache-Control") == Some("no-store"))
+    assert(oa_header(made, b"Pragma") == Some("no-cache"))
+    assert(oa_json(registered, "/redirect_uris/0") == Some("https://app.example/cb"))
+    assert(oa_json(registered, "/token_endpoint_auth_method") == Some("none"))
+    let Some(client) = oa_json(registered, "/client_id") else {
+        fail("registration returned no client_id")
+    }
+    let code = oa_code(rig, "alice", client, "https://app.example/cb", OA_MCP)
+    let (
+        issued,
+        grant,
+    ) = oa_exchange(rig, code, client, "https://app.example/cb", OA_VERIFIER, Some(OA_MCP))
+    assert(std.http_client.status(issued) == 200)
+    assert(oa_header(issued, b"Cache-Control") == Some("no-store"))
+    assert(oa_header(issued, b"Pragma") == Some("no-cache"))
+    assert(oa_json(grant, "/token_type") == Some("Bearer"))
+    let access = option.unwrap(oa_json(grant, "/access_token"))
+    assert(oa_subject(rig.mcp, access) == Some("alice"))
+    assert(oa_subject(rig.other, access) == None)
+    let first = option.unwrap(oa_json(grant, "/refresh_token"))
+    let (rotated, next) = oa_refresh(rig, first, client)
+    assert(std.http_client.status(rotated) == 200)
+    let again = option.unwrap(oa_json(next, "/access_token"))
+    assert(oa_subject(rig.mcp, again) == Some("alice"))
+    assert(oa_json(next, "/refresh_token") != Some(clone(first)))
+    oa_end(take rig)
+    Ok(())
+}
+
+@test
+fn law_oauth_pkce_refuses_a_wrong_verifier_and_plain(
+    n: Net,
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), ()] waits {
+    let (c, _hand) = oa_clock()
+    let rig = oa_start(n, real, c, tasks, r)
+    let (
+        plain,
+        _,
+    ) = oa_http(
+        rig,
+        "GET",
+        oa_authorize_target(OA_CLI, OA_CLI_REDIRECT, "plain", OA_MCP),
+        oa_as("alice"),
+        "",
+    )
+    assert(std.http_client.status(plain) == 302)
+    assert(oa_returned(plain, b"error") == Some("invalid_request"))
+    assert(oa_returned(plain, b"code") == None)
+    let code = oa_code(rig, "alice", OA_CLI, OA_CLI_REDIRECT, OA_MCP)
+    let wrong = oa_exchange(
+        rig,
+        code,
+        OA_CLI,
+        OA_CLI_REDIRECT,
+        "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXK",
+        None,
+    )
+    assert(oa_refused(wrong, "invalid_grant"))
+    oa_end(take rig)
+    Ok(())
+}
+
+@test
+fn law_oauth_redirect_must_match_except_a_loopback_port(
+    n: Net,
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), ()] waits {
+    let (c, _hand) = oa_clock()
+    let rig = oa_start(n, real, c, tasks, r)
+    let (
+        _,
+        registered,
+    ) = oa_http(
+        rig,
+        "POST",
+        "/oauth/register",
+        [("Content-Type", "application/json")],
+        "{\"redirect_uris\":[\"https://app.example/cb\"]}",
+    )
+    let client = option.unwrap(oa_json(registered, "/client_id"))
+    for wrong in [
+        "https://app.example:8443/cb",
+        "https://app.example/cb/",
+        "https://evil.example/cb",
+    ] {
+        let (
+            head,
+            _,
+        ) = oa_http(
+            rig,
+            "GET",
+            oa_authorize_target(client, wrong, "S256", OA_MCP),
+            oa_as("alice"),
+            "",
+        )
+        assert(std.http_client.status(head) == 400)
+        assert(oa_header(head, b"Location") == None)
+    }
+    let (
+        cli,
+        _,
+    ) = oa_http(
+        rig,
+        "GET",
+        oa_authorize_target(OA_CLI, "http://localhost:43123/callback", "S256", OA_MCP),
+        oa_as("alice"),
+        "",
+    )
+    assert(std.http_client.status(cli) == 400 && oa_header(cli, b"Location") == None)
+    // Only a loopback IP literal frees the port (RFC 8252 §7.3); localhost does not.
+    let (
+        _,
+        local,
+    ) = oa_http(
+        rig,
+        "POST",
+        "/oauth/register",
+        [("Content-Type", "application/json")],
+        "{\"redirect_uris\":[\"http://localhost:8080/cb\"]}",
+    )
+    let named = option.unwrap(oa_json(local, "/client_id"))
+    let (
+        other_port,
+        _,
+    ) = oa_http(
+        rig,
+        "GET",
+        oa_authorize_target(named, "http://localhost:9090/cb", "S256", OA_MCP),
+        oa_as("alice"),
+        "",
+    )
+    assert(std.http_client.status(other_port) == 400 && oa_header(other_port, b"Location") == None)
+    // An https loopback redirect keeps its port; an IPv6 loopback http redirect frees it.
+    let (
+        _,
+        loops,
+    ) = oa_http(
+        rig,
+        "POST",
+        "/oauth/register",
+        [("Content-Type", "application/json")],
+        "{\"redirect_uris\":[\"https://127.0.0.1/cb\",\"http://[::1]/cb\"]}",
+    )
+    let looped = option.unwrap(oa_json(loops, "/client_id"))
+    let (
+        tls_port,
+        _,
+    ) = oa_http(
+        rig,
+        "GET",
+        oa_authorize_target(looped, "https://127.0.0.1:8443/cb", "S256", OA_MCP),
+        oa_as("alice"),
+        "",
+    )
+    assert(std.http_client.status(tls_port) == 400 && oa_header(tls_port, b"Location") == None)
+    let six = oa_code(rig, "alice", looped, "http://[::1]:50002/cb", OA_MCP)
+    let (six_issued, _) = oa_exchange(rig, six, looped, "http://[::1]:50002/cb", OA_VERIFIER, None)
+    assert(std.http_client.status(six_issued) == 200)
+    let code = oa_code(rig, "alice", OA_CLI, "http://127.0.0.1:50001/callback", OA_MCP)
+    let moved = oa_exchange(rig, code, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, None)
+    assert(oa_refused(moved, "invalid_grant"))
+    oa_end(take rig)
+    Ok(())
+}
+
+@test
+fn law_oauth_replayed_code_is_refused_and_revokes_its_refresh(
+    n: Net,
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), ()] waits {
+    let (c, _hand) = oa_clock()
+    let rig = oa_start(n, real, c, tasks, r)
+    let code = oa_code(rig, "alice", OA_CLI, OA_CLI_REDIRECT, OA_MCP)
+    let (first, grant) = oa_exchange(rig, code, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, None)
+    assert(std.http_client.status(first) == 200)
+    let refresh = option.unwrap(oa_json(grant, "/refresh_token"))
+    let replay = oa_exchange(rig, code, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, None)
+    assert(oa_refused(replay, "invalid_grant"))
+    assert(oa_refused(oa_refresh(rig, refresh, OA_CLI), "invalid_grant"))
+    oa_end(take rig)
+    Ok(())
+}
+
+@test
+fn law_oauth_code_expires_after_its_lifetime(
+    n: Net,
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), ()] waits {
+    let (c, take wall) = oa_clock()
+    let mut hand = take wall
+    let rig = oa_start(n, real, c, tasks, r)
+    let timely = oa_code(rig, "alice", OA_CLI, OA_CLI_REDIRECT, OA_MCP)
+    let late = oa_code(rig, "alice", OA_CLI, OA_CLI_REDIRECT, OA_MCP)
+    clock.set_wall(mut hand, OA_START_MS + OA_CODE_TTL - 1)
+    let (ok, _) = oa_exchange(rig, timely, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, None)
+    assert(std.http_client.status(ok) == 200)
+    clock.set_wall(mut hand, OA_START_MS + OA_CODE_TTL)
+    assert(oa_refused(
+        oa_exchange(rig, late, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, None),
+        "invalid_grant",
+    ))
+    oa_end(take rig)
+    Ok(())
+}
+
+@test
+fn law_oauth_missing_session_redirects_to_sign_in(
+    n: Net,
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), ()] waits {
+    let (c, _hand) = oa_clock()
+    let rig = oa_start(n, real, c, tasks, r)
+    let target = oa_authorize_target(OA_CLI, OA_CLI_REDIRECT, "S256", OA_MCP)
+    let (head, _) = oa_http(rig, "GET", target, [], "")
+    assert(std.http_client.status(head) == 302)
+    let location = option.unwrap(oa_header(head, b"Location"))
+    assert(std.string.starts_with(location, "/sign-in?next="))
+    assert(oa_returned(head, b"next") == Some(clone(target)))
+    assert(oa_returned(head, b"code") == None)
+    oa_end(take rig)
+    Ok(())
+}
+
+@test
+fn law_oauth_resource_must_be_configured_and_match_the_code(
+    n: Net,
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), ()] waits {
+    let (c, _hand) = oa_clock()
+    let rig = oa_start(n, real, c, tasks, r)
+    let (
+        unknown,
+        _,
+    ) = oa_http(
+        rig,
+        "GET",
+        oa_authorize_target(OA_CLI, OA_CLI_REDIRECT, "S256", "https://mcp.example/other"),
+        oa_as("alice"),
+        "",
+    )
+    assert(std.http_client.status(unknown) == 302)
+    assert(oa_returned(unknown, b"error") == Some("invalid_target"))
+    let code = oa_code(rig, "alice", OA_CLI, OA_CLI_REDIRECT, OA_MCP)
+    let crossed = oa_exchange(rig, code, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, Some(OA_OTHER))
+    assert(oa_refused(crossed, "invalid_target"))
+    // Scheme and host are compared case-insensitively; the token names the canonical resource.
+    let upper = oa_code(rig, "alice", OA_CLI, OA_CLI_REDIRECT, "HTTPS://MCP.Example/mcp")
+    let (issued, grant) = oa_exchange(rig, upper, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, None)
+    assert(std.http_client.status(issued) == 200)
+    assert(oa_subject(rig.mcp, option.unwrap(oa_json(grant, "/access_token"))) == Some("alice"))
+    oa_end(take rig)
+    Ok(())
+}
+
+@test
+fn law_oauth_reused_refresh_token_revokes_its_family(
+    n: Net,
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), ()] waits {
+    let (c, _hand) = oa_clock()
+    let rig = oa_start(n, real, c, tasks, r)
+    let code = oa_code(rig, "alice", OA_CLI, OA_CLI_REDIRECT, OA_MCP)
+    let (_, grant) = oa_exchange(rig, code, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, None)
+    let first = option.unwrap(oa_json(grant, "/refresh_token"))
+    let (rotated, next) = oa_refresh(rig, first, OA_CLI)
+    assert(std.http_client.status(rotated) == 200)
+    let second = option.unwrap(oa_json(next, "/refresh_token"))
+    assert(oa_refused(oa_refresh(rig, first, OA_CLI), "invalid_grant"))
+    assert(oa_refused(oa_refresh(rig, second, OA_CLI), "invalid_grant"))
+    oa_end(take rig)
+    Ok(())
+}
+
+@test
+fn law_oauth_consent_post_needs_same_origin_and_its_own_intent(
+    n: Net,
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), ()] waits {
+    let (c, _hand) = oa_clock()
+    let rig = oa_start(n, real, c, tasks, r)
+    let intent = oa_intent(rig, "alice", OA_CLI, OA_CLI_REDIRECT, OA_MCP)
+    let approve = oa_form([("intent", clone(intent)), ("decision", "approve")])
+    let (
+        cross,
+        _,
+    ) = oa_http(
+        rig,
+        "POST",
+        "/oauth/authorize",
+        [("X-Law-Principal", "alice"), ("Sec-Fetch-Site", "cross-site")],
+        approve,
+    )
+    assert(std.http_client.status(cross) == 403)
+    let mut forged = clone(intent)
+    string.truncate(mut forged, string.byte_len(forged) - 1)
+    string.push(
+        mut forged,
+        if std.string.ends_with(intent, "A") {
+            "B"
+        } else {
+            "A"
+        },
+    )
+    let (
+        tampered,
+        _,
+    ) = oa_http(
+        rig,
+        "POST",
+        "/oauth/authorize",
+        oa_posting("alice"),
+        oa_form([("intent", take forged), ("decision", "approve")]),
+    )
+    assert(std.http_client.status(tampered) == 400 && oa_header(tampered, b"Location") == None)
+    let (stranger, _) = oa_http(rig, "POST", "/oauth/authorize", oa_posting("mallory"), approve)
+    assert(std.http_client.status(stranger) == 400 && oa_header(stranger, b"Location") == None)
+    let granted = oa_approve(rig, "alice", intent)
+    assert(std.http_client.status(granted) == 302 && oa_returned(granted, b"code") != None)
+    let again = oa_approve(rig, "alice", intent)
+    assert(std.http_client.status(again) == 400 && oa_header(again, b"Location") == None)
+    oa_end(take rig)
+    Ok(())
+}

@@ -181,7 +181,7 @@ fn oidc_exchange_and_consume(r: Random, tasks: Tasks) -> Result[(), store.Error]
     let remote = task.spawn(tasks, bytes 1048576, ExchangePeer(net: take port, reply: take reply,
         expect: take expect, secrets: 3, requests: 1, profile: None), token_peer)
     let ex = result.unwrap(auth.exchanger(n, tasks, c, System))
-    let reader = store.reader(db, store.READER_PIN_MIN)?
+    let reader = store.reader(db)?
     let snap = store.snapshot(db)
     let jwks = result.unwrap(auth.load_provider_jwks(reader, snap, t, ISS))
     let token = result.unwrap(auth.exchange_oidc(ex, reader, snap, t, prompt.challenge.state,

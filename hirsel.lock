@@ -1,12 +1,16 @@
 // hirsel.lock: written by hirsel; do not edit.
 pkg_v1.Lock(
     packages: [
+        ("claim_rule@1", LockRow(
+            kind: Toolchain,
+            edges: ["std@1"],
+        )),
         ("hirsel.ai/auth@3", LockRow(
             kind: Member(
-                version: "3.0.0",
+                version: "3.1.0",
                 dir: "auth",
             ),
-            edges: ["hirsel.ai/effect@1", "runner@1", "std@1", "store@1"],
+            edges: ["hirsel.ai/effect@1", "jwtbind@1", "runner@1", "std@1", "store@1"],
         )),
         ("hirsel.ai/aws_sigv4@1", LockRow(
             kind: Published(
@@ -49,7 +53,7 @@ pkg_v1.Lock(
         ("hirsel.ai/h3@1", LockRow(
             kind: Published(
                 version: "1.0.0",
-                root: "sha256:4cf022d6bc44bbaec429ef76714ad97cec177fe67131ede5eb8fa081a98c98e1",
+                root: "sha256:95e8ba985d9fbc5ad321ee1bb29b2703920838bae80c711115d3e066c8cf1fdf",
                 source: Via("runner@1"),
             ),
             edges: ["hirsel.ai/bitpack@1", "hirsel.ai/quic@1", "std@1"],
@@ -63,16 +67,16 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/quic@1", LockRow(
             kind: Published(
-                version: "1.0.0",
-                root: "sha256:867cecb88a269fa23518eccd210e664dd8b4a27ac8ec6731a55644300b85d0b4",
+                version: "1.2.0",
+                root: "sha256:9c4314ae19c01eda2cd38ce9e286c25a6ac82b56b6de2deef897103455d3dcc6",
                 source: Via("hirsel.ai/h3@1"),
             ),
             edges: ["hirsel.ai/bitpack@1", "std@1"],
         )),
         ("hirsel.ai/s3@1", LockRow(
             kind: Published(
-                version: "1.0.3",
-                root: "sha256:54f3929a4170d1c1dcb5749d110c2343ceb7b1189b69d2d53e17ab8a746114bb",
+                version: "1.0.9",
+                root: "sha256:ac9e3eef07e22084e8dbc27534013526b9974e80c706e8f5bfbb9003564e542a",
                 source: Via("runner@1"),
             ),
             edges: ["hirsel.ai/aws_sigv4@1", "std@1"],
@@ -102,7 +106,7 @@ pkg_v1.Lock(
         )),
         ("store@1", LockRow(
             kind: Toolchain,
-            edges: ["hirsel.ai/s3@1", "std@1"],
+            edges: ["claim_rule@1", "hirsel.ai/s3@1", "std@1"],
         )),
     ],
 )

@@ -191,3 +191,103 @@ or 200 response, where
 `UnsupportedGrantType`, `InvalidScope` or `Unrecognized`, or `Local(Error)`: `Rejected` for a
 refused state, a malformed or incomplete response or another status, `Unavailable` for a
 transport failure or a 5xx.
+
+## OAuth 2.1 authorization server
+
+`auth.oauth_server` is an authorization server for public clients, such as MCP clients and CLIs,
+that call a `mcp.server.mount_bearer` resource. It follows OAuth 2.1 with RFC 8414 metadata,
+RFC 7591 dynamic registration, RFC 7636 PKCE (S256 only), RFC 8707 resource indicators and
+RFC 9207 `iss` on the authorization response.
+
+`oauth_server.server(cfg) -> Result[Server, ConfigError]` checks a `Config`:
+
+- `issuer`: `https`, or `http` on a loopback host, with no query, fragment or trailing slash.
+  The metadata document is served at `/.well-known/oauth-authorization-server` followed by the
+  issuer's path (RFC 8414 §3).
+- `authorize_path`, `token_path` and `register_path`: the endpoints, below the issuer's origin.
+- `resources`: the canonical resource identifiers tokens may name. A token's `aud` is the one
+  its authorization asked for.
+- `scopes`: the scope words clients may ask for; empty for none.
+- `clients`: static public clients, such as a CLI, with their exact redirect URIs.
+- `sign_in` and `return_to_param`: where a request without a session is sent, with the
+  authorization request's target as the return parameter.
+- `origin`: the `auth.OriginPolicy` that the consent form's POST must pass.
+- `code_ttl_ms` (at most 10 minutes), `consent_ttl_ms`, `refresh_ttl_ms` and `access_max_s`.
+
+`oauth_server.mount(mut routes, server, handler)` adds the metadata, authorize (GET and POST),
+token and register routes. Only metadata, token and register answer CORS preflights. Route
+functions cannot capture, so `handler` is the application's route function and calls
+`oauth_server.serve` with three hooks:
+
+- `session(req) -> Result[Option[String], auth.Error]`: the signed-in principal, or `None` to
+  redirect to `sign_in`.
+- `consent(req, ask) -> Result[Consent, auth.Error]`: `Render(response)` for a consent page,
+  or `Approve` or `Deny` to decide now. The page must POST `intent` (from `ask.intent`) and
+  `decision` (`approve` or `deny`) to the authorize path. The library checks the origin policy,
+  the intent token and that the same principal decides. An intent is used once.
+- `run(step) -> Result[Reply, auth.Error]`: runs
+  `oauth_server.apply(mut tx, tables, step, redeem)` in one Store transaction and returns its
+  value whether it commits or aborts. `oauth_server.declare` declares the tables.
+
+`redeem(mut tx, principal, grant) -> Result[Minted, auth.Error]` runs inside that transaction
+for every code exchange and refresh. It returns the token's `subject` and lifetime, or an error
+that refuses the grant (`invalid_grant`). The library signs the access token after commit with
+the `std.jwt.Signer` given to `serve`. Its claims are `iss` (the issuer), `sub`, `aud` (the
+canonical resource), `client_id`, `jti`, `iat`, `exp` and `scope`.
+
+The library enforces the rest:
+
+- A redirect URI must equal a registered one. The port may differ only on `http://127.0.0.1`
+  and `http://[::1]` (RFC 8252 §7.3). An unregistered redirect gets an error page and is never
+  followed.
+- A code is single-use, expires, and is bound to its client, redirect URI, challenge, resource
+  and principal. Presenting it spends it. A replayed code is refused and revokes the refresh
+  tokens its first exchange issued.
+- Refresh tokens rotate on use. A rotated token presented again revokes its whole family.
+- Codes, intents and refresh tokens are stored only as digests and compared in constant time.
+- Token and registration responses carry `Cache-Control: no-store` and `Pragma: no-cache`, and
+  errors use RFC 6749 §5.2 bodies.
+
+Expired rows are not swept.
+
+To protect an MCP endpoint, use one issuer string for the authorization server and the
+resource's jwtbind grant, and list the resource's `aud` in `resources`:
+
+```hirsel
+type App: send {
+    oauth: oauth_server.Server,
+    signer_key: Secret,
+    random: Random,
+    store: Sender[Call],
+    mcp: mcp.server.Bearer[Tools, Ctx],
+}
+
+fn oauth_route(req: std.http.Request, arena: Region, mut body: std.http.Responder,
+    app: App) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let signer = std.jwt.signer(EdDsa, app.random, secret.share(app.signer_key))
+    oauth_server.serve(req, arena, mut body, app.oauth, app.random, signer, scoped fn(
+        r: std.http.Request) -> Result[Option[String], auth.Error] waits {
+        signed_in(r, app)
+    }, scoped fn(_r: std.http.Request, ask: oauth_server.ConsentAsk) -> Result[
+        oauth_server.Consent, auth.Error] {
+        Ok(Render(consent_page(ask)))
+    }, scoped fn(take step: oauth_server.Step) -> Result[oauth_server.Reply, auth.Error] waits {
+        // The Store task runs oauth_server.apply(mut tx, tables, step, redeem).
+        call_store(app.store, take step)
+    })
+}
+
+fn routes(app: App, take mcp_state: mcp.server.Server, grant: jwtbind.PublicGrant) ->
+    std.router.Builder[App] {
+    let mut routes: std.router.Builder[App] = std.router.builder()
+    result.unwrap(oauth_server.mount(mut routes, app.oauth, oauth_route))
+    result.unwrap(mcp.server.mount_bearer(mut routes, mut mcp_state, grant, 1048576, 65536,
+        mcp_route, mcp_metadata_route))
+    take routes
+}
+```
+
+Here `jwtbind.issuer_defaults(issuer, "https://mcp.example/mcp", ...)` builds the grant and
+the authorization server is configured with the same `issuer` and
+`resources: ["https://mcp.example/mcp"]`. `mount_bearer` lists that issuer as the resource's
+authorization server, and its jwtbind grant accepts the tokens this server mints.
