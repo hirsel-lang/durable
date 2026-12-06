@@ -224,7 +224,10 @@ functions cannot capture, so `handler` is the application's route function and c
 - `consent(req, ask) -> Result[Consent, auth.Error]`: `Render(response)` for a consent page,
   or `Approve` or `Deny` to decide now. The page must POST `intent` (from `ask.intent`) and
   `decision` (`approve` or `deny`) to the authorize path. The library checks the origin policy,
-  the intent token and that the same principal decides. An intent is used once.
+  the intent token and that the same principal decides. An intent is used once. A rendered
+  page is served with `Referrer-Policy: same-origin`, so the browser sends the page's real
+  `Origin` on its own POST (under `no-referrer` it sends `Origin: null`, which is refused) and
+  no `Referer` to other sites.
 - `run(step) -> Result[Reply, auth.Error]`: runs
   `oauth_server.apply(mut tx, tables, step, redeem)` in one Store transaction and returns its
   value whether it commits or aborts. `oauth_server.declare` declares the tables.

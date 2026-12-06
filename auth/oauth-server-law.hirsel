@@ -408,18 +408,36 @@ fn oa_as(principal: String) -> List[(String, String)] {
     [("X-Law-Principal", clone(principal))]
 }
 
-fn oa_posting(principal: String) -> List[(String, String)] {
-    [("X-Law-Principal", clone(principal)), ("Sec-Fetch-Site", "same-origin")]
+/// The Origin a browser sends on a page's own same-origin form POST under the page's served
+/// Referrer-Policy (Fetch "serializing a request origin"): `no-referrer` gives `null`; these
+/// three give the page's origin. Any other value fails, so the oracle never passes by default.
+fn oa_browser_origin(rig: OaRig, page: std.http_client.ResponseHead) -> String {
+    match oa_header(page, b"Referrer-Policy") {
+        Some("no-referrer") => "null",
+        Some("same-origin") => clone(rig.issuer),
+        Some("strict-origin") => clone(rig.issuer),
+        Some("strict-origin-when-cross-origin") => clone(rig.issuer),
+        _ => fail("the consent page serves no Referrer-Policy the law models"),
+    }
 }
 
-/// The consent page's intent for an authorization request.
+fn oa_posting(principal: String, origin: String) -> List[(String, String)] {
+    [
+        ("X-Law-Principal", clone(principal)),
+        ("Sec-Fetch-Site", "same-origin"),
+        ("Origin", clone(origin)),
+    ]
+}
+
+/// The consent page's intent for an authorization request, and the Origin a browser sends on
+/// that page's form POST.
 fn oa_intent(
     rig: OaRig,
     principal: String,
     client_id: String,
     redirect: String,
     audience: String,
-) -> String waits {
+) -> (String, String) waits {
     let (
         head,
         page,
@@ -436,10 +454,15 @@ fn oa_intent(
     let Some(intent) = std.string.strip_prefix(page, "intent=") else {
         fail("the consent page has no intent")
     }
-    clone(intent)
+    (clone(intent), oa_browser_origin(rig, head))
 }
 
-fn oa_approve(rig: OaRig, principal: String, intent: String) -> std.http_client.ResponseHead waits {
+fn oa_approve(
+    rig: OaRig,
+    principal: String,
+    intent: String,
+    origin: String,
+) -> std.http_client.ResponseHead waits {
     let (
         head,
         _,
@@ -447,7 +470,7 @@ fn oa_approve(rig: OaRig, principal: String, intent: String) -> std.http_client.
         rig,
         "POST",
         "/oauth/authorize",
-        oa_posting(principal),
+        oa_posting(principal, origin),
         oa_form([("intent", clone(intent)), ("decision", "approve")]),
     )
     head
@@ -461,8 +484,8 @@ fn oa_code(
     redirect: String,
     audience: String,
 ) -> String waits {
-    let intent = oa_intent(rig, principal, client_id, redirect, audience)
-    let head = oa_approve(rig, principal, intent)
+    let (intent, origin) = oa_intent(rig, principal, client_id, redirect, audience)
+    let head = oa_approve(rig, principal, intent, origin)
     assert(std.http_client.status(head) == 302)
     assert(std.string.starts_with(option.unwrap(oa_header(head, b"Location")), redirect))
     assert(oa_returned(head, b"state") == Some("st-1"))
@@ -857,6 +880,12 @@ fn law_oauth_reused_refresh_token_revokes_its_family(
     Ok(())
 }
 
+/// bug: The consent page was served with `Referrer-Policy: no-referrer`, under which a browser
+/// sends `Origin: null` on the page's own form POST, and the origin check refused every real
+/// approval with 403 (Figments, Chromium).
+/// oracle: The Fetch standard's request-origin rule maps the page's served policy to the Origin
+/// the browser sends (`oa_browser_origin`). An explicit `Origin: null` is still refused, since
+/// sandboxed frames and opaque origins send it too.
 @test
 fn law_oauth_consent_post_needs_same_origin_and_its_own_intent(
     n: Net,
@@ -866,8 +895,10 @@ fn law_oauth_consent_post_needs_same_origin_and_its_own_intent(
 ) -> Result[(), ()] waits {
     let (c, _hand) = oa_clock()
     let rig = oa_start(n, real, c, tasks, r)
-    let intent = oa_intent(rig, "alice", OA_CLI, OA_CLI_REDIRECT, OA_MCP)
+    let (intent, origin) = oa_intent(rig, "alice", OA_CLI, OA_CLI_REDIRECT, OA_MCP)
     let approve = oa_form([("intent", clone(intent)), ("decision", "approve")])
+    let (nulled, _) = oa_http(rig, "POST", "/oauth/authorize", oa_posting("alice", "null"), approve)
+    assert(std.http_client.status(nulled) == 403)
     let (
         cross,
         _,
@@ -896,15 +927,18 @@ fn law_oauth_consent_post_needs_same_origin_and_its_own_intent(
         rig,
         "POST",
         "/oauth/authorize",
-        oa_posting("alice"),
+        oa_posting("alice", origin),
         oa_form([("intent", take forged), ("decision", "approve")]),
     )
     assert(std.http_client.status(tampered) == 400 && oa_header(tampered, b"Location") == None)
-    let (stranger, _) = oa_http(rig, "POST", "/oauth/authorize", oa_posting("mallory"), approve)
+    let (
+        stranger,
+        _,
+    ) = oa_http(rig, "POST", "/oauth/authorize", oa_posting("mallory", origin), approve)
     assert(std.http_client.status(stranger) == 400 && oa_header(stranger, b"Location") == None)
-    let granted = oa_approve(rig, "alice", intent)
+    let granted = oa_approve(rig, "alice", intent, origin)
     assert(std.http_client.status(granted) == 302 && oa_returned(granted, b"code") != None)
-    let again = oa_approve(rig, "alice", intent)
+    let again = oa_approve(rig, "alice", intent, origin)
     assert(std.http_client.status(again) == 400 && oa_header(again, b"Location") == None)
     oa_end(take rig)
     Ok(())

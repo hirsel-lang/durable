@@ -1025,7 +1025,7 @@ fn authorize(
             std.http.header(mut r, b"Cache-Control", b"no-store")?
             std.http.header(mut r, b"X-Frame-Options", b"DENY")?
             std.http.header(mut r, b"Content-Security-Policy", b"frame-ancestors 'none'")?
-            std.http.header(mut r, b"Referrer-Policy", b"no-referrer")?
+            std.http.header(mut r, b"Referrer-Policy", b"same-origin")?
             Ok(Reply(take r))
         },
         Ok(Approve) => decide(s, random, run, id, digest, principal, true),
