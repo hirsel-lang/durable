@@ -226,12 +226,19 @@ functions cannot capture, so `handler` is the application's route function and c
 
 - `session(req) -> Result[Option[String], auth.Error]`: the signed-in principal, or `None` to
   redirect to `sign_in`.
-- `consent(req, ask) -> Result[Consent, auth.Error]`: `Render(response)` for a consent page,
-  or `Approve(app)` or `Deny` to decide now. `app` is opaque data the application chooses,
-  such as which connection the user granted, at most `oauth_server.APP_MAX` (256) bytes; a
-  longer value gets a 500 page and no code. The library stores it with the code and passes it
-  to `redeem` as `grant.app` on the code exchange and on every refresh of that token family.
-  A rendered page's POSTed approval carries empty `app`. The page must POST `intent` (from `ask.intent`) and
+- `consent(req, ask) -> Result[Consent, auth.Error]`: `Render(response, app)` for a consent
+  page, or `Approve(app)` or `Deny` to decide now. `app` is opaque data the application
+  chooses, such as which connection the user is asked to grant, at most
+  `oauth_server.APP_MAX` (256) bytes; a longer value gets a 500 page and no code. The library
+  never reads it. `Render`'s `app` is bound server-side to that consent: when the user
+  approves through the page's POST, the library stores exactly those bytes with the code. The
+  browser never sends or sees them, and a POST for one consent cannot carry another's. The
+  library passes the stored bytes to `redeem` as `grant.app` on the code exchange and on every
+  refresh of that token family.
+  `Approve(app)` skips the user: any site can send a signed-in user's browser to the authorize
+  URL, so a hook that approves at once hands that site a code. Return it only for clients the
+  application trusts, such as its own first-party CLI, never for a dynamically registered
+  client. The page must POST `intent` (from `ask.intent`) and
   `decision` (`approve` or `deny`) to the authorize path. The library checks the origin policy,
   the intent token and that the same principal decides. An intent is used once. A rendered
   page is served with `Referrer-Policy: same-origin`, so the browser sends the page's real
@@ -244,11 +251,15 @@ functions cannot capture, so `handler` is the application's route function and c
 `redeem(mut tx, principal, grant) -> Result[Minted, auth.Error]` runs inside that transaction
 for every code exchange and refresh. `grant` carries the client, audience, scope, whether it
 is a refresh, the refresh family's opaque `family` id (the same on the exchange and every
-refresh of its tokens, different for every code) and the approval's `app` bytes. An app that
-revokes a grant can record family to grant and refuse that family. It returns the token's `subject` and lifetime, or an error
-that refuses the grant (`invalid_grant`). `Unavailable` aborts the transaction. `Rejected`
-on a refresh ends the family in a committed transaction, with anything `redeem` wrote before
-refusing, so no later refresh from it succeeds. The library signs the access token after commit with
+refresh of its tokens, different for every code) and the approved consent's `app` bytes. An
+app that revokes a grant can record family to grant and refuse that family. It returns the
+token's `subject` and lifetime, or an error that refuses the grant (`invalid_grant`).
+`Unavailable` aborts the transaction and the client sees 503. `Rejected`, or a lifetime or
+subject out of bounds, aborts the transaction on a code exchange and on a refresh alike, so
+nothing `redeem` wrote commits. The library then ends the grant in a transaction of its own
+(the code is spent and its family revoked; a refresh token's family is revoked), and only
+after that commits does the client see `invalid_grant`, so no later exchange or refresh of
+that grant succeeds. The library signs the access token after commit with
 the `std.jwt.Signer` given to `serve`. Its claims are `iss` (the issuer), `sub`, `aud` (the
 canonical resource), `client_id`, `jti`, `iat`, `exp` and `scope`.
 
@@ -290,7 +301,8 @@ fn oauth_route(req: std.http.Request, arena: Region, mut body: std.http.Responde
         signed_in(r, app)
     }, scoped fn(_r: std.http.Request, ask: oauth_server.ConsentAsk) -> Result[
         oauth_server.Consent, auth.Error] {
-        Ok(Render(consent_page(ask)))
+        // The app data names what the page asks the user to grant.
+        Ok(Render(consent_page(ask), b"connection-7"))
     }, scoped fn(take step: oauth_server.Step) -> Result[oauth_server.Reply, auth.Error] waits {
         // The Store task runs oauth_server.apply(mut tx, tables, step, redeem).
         call_store(app.store, take step)

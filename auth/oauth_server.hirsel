@@ -31,7 +31,7 @@ const SWEEP_MAX: u64 = 16
 /// Largest form or registration body the POST routes admit.
 pub const BODY_MAX: u64 = 16384
 
-/// Largest app data an approval may carry.
+/// Largest app data a consent may carry.
 pub const APP_MAX: u64 = 256
 
 /// Seconds a registration refused for the unused-client cap is told to wait.
@@ -95,8 +95,8 @@ pub opaque type Server: shareable + send {
 
 /// What `redeem` is asked to allow: a first exchange of a code or a refresh. `family` names
 /// the refresh-token family the exchange begins: the same opaque text on the exchange and
-/// every refresh of its tokens, and different for every code. `app` is the data the approval
-/// carried, likewise the same throughout the family.
+/// every refresh of its tokens, and different for every code. `app` is the data the consent
+/// hook bound to the approved consent, likewise the same throughout the family.
 pub type Grant: codec + send {
     client_id: String,
     audience: String,
@@ -125,11 +125,19 @@ pub type ConsentAsk: send {
     scope: Option[String]
 }
 
-/// The consent hook's answer: a page to show, or a decision made without one. `Approve`
-/// carries app data, at most APP_MAX bytes, that the library stores with the code and hands
-/// to `redeem` in every Grant of it; it never reads them. A rendered page's POSTed approval
-/// carries none.
-pub type Consent: send = Render(std.http.Response) | Approve(Bytes) | Deny
+/// The consent hook's answer: a page to show, or a decision made without one.
+///
+/// `Render(page, app)` shows the page. `app`, at most APP_MAX bytes, is bound server-side to
+/// this consent; when the user approves it through the page's origin-checked POST, the library
+/// stores exactly those bytes with the code and hands them to `redeem` in every Grant of it.
+/// The browser never sends or sees them, and a POST for one consent cannot carry another's.
+///
+/// `Approve(app)` approves at once, with no page and no check of the user's intent: any site
+/// can send a signed-in user's browser to the authorize URL. Return it only for a client the
+/// app trusts, such as its own first-party CLI, and never for a dynamically registered one.
+///
+/// The library never reads `app`. Over APP_MAX bytes gets a 500 page and no code.
+pub type Consent: send = Render(std.http.Response, Bytes) | Approve(Bytes) | Deny
 
 /// The RFC 6749 §5.2 and RFC 8707 token endpoint errors.
 pub type TokenError: codec + key + send =
@@ -149,10 +157,12 @@ type AuthzRequest: codec + send {
     state: Option[String]
 }
 
+/// An open consent, with the app data the hook bound to it.
 type PendingRow: codec + send {
     digest: Bytes,
     principal: String,
     request: AuthzRequest,
+    app: Bytes,
     expires_at_ms: u64
 }
 
@@ -231,6 +241,7 @@ type Opening: codec + send {
     digest: Bytes,
     principal: String,
     request: AuthzRequest,
+    app: Bytes,
     ttl_ms: u64
 }
 
@@ -245,7 +256,6 @@ type Decision: codec + send {
     digest: Bytes,
     principal: String,
     approve: bool,
-    app: Bytes,
     code_id: String,
     code_digest: Bytes,
     code_ttl_ms: u64
@@ -263,6 +273,14 @@ type CodeExchange: codec + send {
     refresh_digest: Bytes,
     refresh_ttl_ms: u64,
     access_max_s: u64
+}
+
+/// The grant a refused token request named: a code (`refresh` false) or a refresh token,
+/// proven by its digest.
+type Ending: codec + send {
+    id: String,
+    digest: Bytes,
+    refresh: bool
 }
 
 type RefreshRotation: codec + send {
@@ -286,6 +304,7 @@ pub opaque type Step: codec + send =
     | DecideConsent(Decision)
     | ExchangeCode(CodeExchange)
     | RotateRefresh(RefreshRotation)
+    | EndGrant(Ending)
 
 type Delivery: codec + send {
     redirect_uri: String,
@@ -312,6 +331,7 @@ pub opaque type Reply: codec + send =
     | ConsentDecided(Option[Delivery])
     | TokenIssued(Staged)
     | TokenRefused(TokenError)
+    | GrantEnded
 
 pub fn declare(mut d: store.Declare) -> Result[Tables, store.Error] {
     Ok(Tables(
@@ -1050,6 +1070,27 @@ fn authorize(
         return error_page(403, "principal refused")
     }
     let (intent, id, digest) = fresh(random)
+    let ask = ConsentAsk(
+        intent: clone(intent),
+        client: clone(client),
+        principal: clone(principal),
+        audience: clone(audience),
+        scope: clone(scope),
+    )
+    // The consent row is opened after the hook answers, so it holds the app data from birth.
+    let (
+        page,
+        app,
+        decided,
+    ): (Option[std.http.Response], Bytes, Option[bool]) = match consent(req, take ask) {
+        Ok(Render(take page, app)) => (Some(take page), app, None),
+        Ok(Approve(app)) => (None, app, Some(true)),
+        Ok(Deny) => (None, b"", Some(false)),
+        Error(_) => return unavailable(),
+    }
+    if list.len(app) > APP_MAX {
+        return error_page(500, "consent app data is over oauth_server.APP_MAX bytes")
+    }
     let request = AuthzRequest(
         client_id: clone(client_id),
         redirect_uri: clone(redirect),
@@ -1063,34 +1104,22 @@ fn authorize(
         digest: clone(digest),
         principal: clone(principal),
         request: take request,
+        app: clone(app),
         ttl_ms: s.cfg.consent_ttl_ms,
     ))) {
         Ok(ConsentOpened) => {},
         _ => return unavailable(),
     }
-    let ask = ConsentAsk(
-        intent: clone(intent),
-        client: clone(client),
-        principal: clone(principal),
-        audience: clone(audience),
-        scope: clone(scope),
-    )
-    match consent(req, take ask) {
-        Ok(Render(take page)) => {
-            let mut r = take page
+    match decided {
+        Some(approve) => decide(s, random, run, id, digest, principal, approve),
+        None => {
+            let mut r = option.unwrap(take page)
             std.http.header(mut r, b"Cache-Control", b"no-store")?
             std.http.header(mut r, b"X-Frame-Options", b"DENY")?
             std.http.header(mut r, b"Content-Security-Policy", b"frame-ancestors 'none'")?
             std.http.header(mut r, b"Referrer-Policy", b"same-origin")?
             Ok(Reply(take r))
         },
-        Ok(Approve(app)) => if list.len(app) > APP_MAX {
-            error_page(500, "consent app data is over oauth_server.APP_MAX bytes")
-        } else {
-            decide(s, random, run, id, digest, principal, true, app)
-        },
-        Ok(Deny) => decide(s, random, run, id, digest, principal, false, b""),
-        Error(_) => unavailable(),
     }
 }
 
@@ -1133,7 +1162,8 @@ fn sign_in(req: std.http.Request, s: Server) -> Result[std.http.Outcome, std.htt
 }
 
 /// The consent form's POST: same-origin, the signed-in principal, and the intent token the
-/// GET issued to that principal.
+/// GET issued to that principal. An approval stores the app data the GET bound to that
+/// consent; the form supplies none.
 fn decide_post(
     req: std.http.Request,
     mut body: std.http.Responder,
@@ -1170,7 +1200,7 @@ fn decide_post(
     let Some((id, digest)) = split_credential(intent) else {
         return error_page(400, "invalid consent")
     }
-    decide(s, random, run, id, digest, principal, approve, b"")
+    decide(s, random, run, id, digest, principal, approve)
 }
 
 fn decide(
@@ -1181,7 +1211,6 @@ fn decide(
     digest: Bytes,
     principal: String,
     approve: bool,
-    app: Bytes,
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let (code, code_id, code_digest) = fresh(random)
     let decided = run(DecideConsent(Decision(
@@ -1189,7 +1218,6 @@ fn decide(
         digest: clone(digest),
         principal: clone(principal),
         approve: approve,
-        app: clone(app),
         code_id: take code_id,
         code_digest: take code_digest,
         code_ttl_ms: s.cfg.code_ttl_ms,
@@ -1242,6 +1270,7 @@ fn token_endpoint(
         None => None,
     }
     let (refresh, refresh_id, refresh_digest) = fresh(random)
+    let mut ending: Option[Ending] = None
     let step = match grant_type {
         Some(g) => if g == "authorization_code" {
             let (
@@ -1261,6 +1290,7 @@ fn token_endpoint(
             let Some((id, digest)) = split_credential(code) else {
                 return token_error(InvalidGrant)
             }
+            ending = Some(Ending(id: clone(id), digest: clone(digest), refresh: false))
             ExchangeCode(CodeExchange(
                 id: take id,
                 digest: take digest,
@@ -1281,6 +1311,7 @@ fn token_endpoint(
             let Some((id, digest)) = split_credential(presented) else {
                 return token_error(InvalidGrant)
             }
+            ending = Some(Ending(id: clone(id), digest: clone(digest), refresh: true))
             RotateRefresh(RefreshRotation(
                 id: take id,
                 digest: take digest,
@@ -1301,7 +1332,12 @@ fn token_endpoint(
         Ok(TokenIssued(staged)) => issue(s, random, signer, staged, refresh),
         Ok(TokenRefused(e)) => token_error(e),
         Ok(_) => unavailable(),
-        Error(Rejected) => token_error(InvalidGrant),
+        // The refused transaction aborted, so the grant is ended in one of its own before the
+        // client hears invalid_grant.
+        Error(Rejected) => match run(EndGrant(option.unwrap(take ending))) {
+            Ok(GrantEnded) => token_error(InvalidGrant),
+            _ => unavailable(),
+        },
         Error(Unavailable) => unavailable(),
     }
 }
@@ -1482,10 +1518,12 @@ fn register(
 
 /// Applies one Step in the app's Store transaction. `redeem` runs in the same transaction
 /// before a token is issued, once per code exchange and once per refresh. Its Unavailable
-/// aborts the transaction and the client sees 503. Its Rejected on an exchange aborts it and
-/// the client sees invalid_grant. Its Rejected on a refresh ends the family in a committed
-/// transaction, along with anything `redeem` wrote before refusing, so no later refresh from
-/// that family succeeds; the client sees invalid_grant. Each
+/// aborts the transaction and the client sees 503. Its Rejected, or a Minted outside the
+/// bounds, aborts the transaction on an exchange and on a refresh alike, so nothing `redeem`
+/// wrote commits; `serve` then ends the grant in a second transaction (the code is spent and
+/// its family, if any, revoked; a refresh token's family is revoked) and only after that
+/// commits does the client see invalid_grant, so no later exchange or refresh of it succeeds.
+/// Each
 /// Step first deletes the rows of up to SWEEP_MAX ended consents, codes, refresh tokens and
 /// families, so the tables need no timer of their own.
 pub fn apply(
@@ -1546,6 +1584,7 @@ pub fn apply(
                     digest: clone(o.digest),
                     principal: clone(o.principal),
                     request: clone(o.request),
+                    app: clone(o.app),
                     expires_at_ms: end,
                 ),
             )
@@ -1556,7 +1595,43 @@ pub fn apply(
         DecideConsent(d) => decide_tx(mut tx, t, d, now),
         ExchangeCode(e) => exchange_tx(mut tx, t, e, now, redeem),
         RotateRefresh(r) => rotate_tx(mut tx, t, r, now, redeem),
+        EndGrant(e) => end_tx(mut tx, t, e),
     }
+}
+
+/// Ends the grant a refused token request named, whatever happened to it since: a concurrent
+/// exchange or rotation is revoked with it. The credential's digest is checked again here.
+fn end_tx(mut tx: store.Tx, t: Tables, e: Ending) -> Result[Reply, auth.Error] {
+    let family = if e.refresh {
+        let Some(row) = store.fetch(tx, t.refresh, e.id) ?=> |_| Unavailable else {
+            return Ok(GrantEnded)
+        }
+        if !std.hmac.equal(row.digest, e.digest) {
+            return Ok(GrantEnded)
+        }
+        clone(row.family)
+    } else {
+        let Some(row) = store.fetch(tx, t.codes, e.id) ?=> |_| Unavailable else {
+            return Ok(GrantEnded)
+        }
+        if !std.hmac.equal(row.digest, e.digest) {
+            return Ok(GrantEnded)
+        }
+        if !row.used {
+            let mut spent = clone(row)
+            spent.used = true
+            store.put(mut tx, t.codes, e.id, spent) ?=> |_| Unavailable
+        }
+        clone(e.id)
+    }
+    if let Some(f) = store.fetch(tx, t.families, family) ?=> |_| Unavailable {
+        if !f.revoked {
+            let mut revoked = clone(f)
+            revoked.revoked = true
+            store.put(mut tx, t.families, family, revoked) ?=> |_| Unavailable
+        }
+    }
+    Ok(GrantEnded)
 }
 
 fn decide_tx(mut tx: store.Tx, t: Tables, d: Decision, now: u64) -> Result[Reply, auth.Error] {
@@ -1585,7 +1660,7 @@ fn decide_tx(mut tx: store.Tx, t: Tables, d: Decision, now: u64) -> Result[Reply
                 digest: clone(d.code_digest),
                 principal: clone(row.principal),
                 request: clone(row.request),
-                app: clone(d.app),
+                app: clone(row.app),
                 expires_at_ms: end,
                 used: false,
             ),
@@ -1752,7 +1827,7 @@ fn rotate_tx(
     let Some(code) = store.fetch(tx, t.codes, row.family) ?=> |_| Unavailable else {
         return Ok(TokenRefused(InvalidGrant))
     }
-    let minted = match redeem(
+    let minted = redeem(
         mut tx,
         row.principal,
         Grant(
@@ -1763,16 +1838,7 @@ fn rotate_tx(
             family: clone(row.family),
             app: clone(code.app),
         ),
-    ) {
-        Ok(m) => m,
-        Error(Rejected) => {
-            let mut ended = clone(family)
-            ended.revoked = true
-            store.put(mut tx, t.families, row.family, ended) ?=> |_| Unavailable
-            return Ok(TokenRefused(InvalidGrant))
-        },
-        Error(Unavailable) => return Error(Unavailable),
-    }
+    )?
     checked_minted(minted, r.access_max_s)?
     let Some(end) = int.checked_add(now, r.refresh_ttl_ms) else {
         return Error(Rejected)
