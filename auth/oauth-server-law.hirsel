@@ -17,6 +17,19 @@ const OA_START_MS: u64 = 1000000
 
 const OA_CODE_TTL: u64 = 60000
 
+const OA_CLIENT_TTL: u64 = 86400000
+
+/// Live unused registrations the rig admits.
+const OA_UNUSED_MAX: u64 = 4
+
+/// The law's redeem refuses a refresh of an approval carrying OA_REVOKED from 1 s after
+/// OA_START_MS until 2 s after it.
+const OA_REFUSE_FROM: u64 = 1001000
+
+const OA_REFUSE_UNTIL: u64 = 1002000
+
+const OA_REVOKED: String = "revoked"
+
 type OaCall: send =
     Apply(oauth_server.Step, Sender[Result[oauth_server.Reply, auth.Error]])
     | Rows(Sender[u64])
@@ -35,11 +48,30 @@ fn oa_tx(
         tables,
         step,
         scoped fn(
-            mut _inner: store.Tx,
+            mut inner: store.Tx,
             principal: String,
-            _grant: oauth_server.Grant,
+            grant: oauth_server.Grant,
         ) -> Result[oauth_server.Minted, auth.Error] {
-            Ok(oauth_server.Minted(subject: clone(principal), ttl_s: 600))
+            // The subject shows the app data redeem was handed after a `+`, and for app data
+            // starting `fam` the family after a `#`.
+            let app = string.from_utf8(clone(grant.app)) ?=> |_| Rejected
+            let at = store.info(mut inner).at
+            if grant.refreshed
+                && app == OA_REVOKED
+                && at >= OA_REFUSE_FROM
+                && at < OA_REFUSE_UNTIL {
+                return Error(Rejected)
+            }
+            let mut subject = clone(principal)
+            if app != "" {
+                string.push(mut subject, "+")
+                string.push(mut subject, app)
+            }
+            if std.string.starts_with(app, "fam") {
+                string.push(mut subject, "#")
+                string.push(mut subject, grant.family)
+            }
+            Ok(oauth_server.Minted(subject: take subject, ttl_s: 600))
         },
     )
 }
@@ -115,9 +147,13 @@ fn oa_route(
             Ok(oa_principal(r))
         },
         scoped fn(
-            _r: std.http.Request,
+            r: std.http.Request,
             ask: oauth_server.ConsentAsk,
         ) -> Result[oauth_server.Consent, auth.Error] {
+            // `X-Law-App: =<data>` approves now with <data>; otherwise the page is rendered.
+            if let Some(raw) = std.http.field(r, b"x-law-app") {
+                return Ok(Approve(clone(list.slice(raw, 1, list.len(raw)))))
+            }
             let mut page = string.from("intent=")
             string.push(mut page, ask.intent)
             Ok(Render(
@@ -214,6 +250,8 @@ fn oa_start(n: Net, real: Clock, c: Clock, tasks: Tasks, r: Random) -> OaRig wai
         consent_ttl_ms: 300000,
         refresh_ttl_ms: 3600000,
         access_max_s: 600,
+        client_ttl_ms: OA_CLIENT_TTL,
+        unused_clients_max: OA_UNUSED_MAX,
     )
     let server = match oauth_server.server(take cfg) {
         Ok(take s) => take s,
@@ -491,6 +529,38 @@ fn oa_code(
     assert(oa_returned(head, b"state") == Some("st-1"))
     assert(oa_returned(head, b"iss") == Some(clone(rig.issuer)))
     option.unwrap(oa_returned(head, b"code"))
+}
+
+/// The authorize GET's reply when the consent hook approves at once with `app`.
+fn oa_approve_now(
+    rig: OaRig,
+    principal: String,
+    app: String,
+) -> std.http_client.ResponseHead waits {
+    let mut value = string.from("=")
+    string.push(mut value, app)
+    let (
+        head,
+        _,
+    ) = oa_http(
+        rig,
+        "GET",
+        oa_authorize_target(OA_CLI, OA_CLI_REDIRECT, "S256", OA_MCP),
+        [("X-Law-Principal", clone(principal)), ("X-Law-App", take value)],
+        "",
+    )
+    head
+}
+
+/// A dynamic registration of a client redirecting to https://app.example/cb.
+fn oa_register(rig: OaRig) -> (std.http_client.ResponseHead, String) waits {
+    oa_http(
+        rig,
+        "POST",
+        "/oauth/register",
+        [("Content-Type", "application/json")],
+        "{\"redirect_uris\":[\"https://app.example/cb\"],\"token_endpoint_auth_method\":\"none\"}",
+    )
 }
 
 fn oa_exchange(
@@ -1073,6 +1143,169 @@ fn law_oauth_sweep_holds_a_rotating_family_steady(
             assert(oa_rows(rig) == steady)
         }
     }
+    oa_end(take rig)
+    Ok(())
+}
+
+/// bug: The approval's app data is dropped or replaced on the code exchange, on a refresh, or
+/// once the code's own lifetime has passed, so the app's choice does not survive rotation; or a
+/// value over the bound is stored.
+/// oracle: The bytes are the literal the consent hook approved with, read back through the
+/// access token's `sub`, which the law's redeem sets to the principal and those bytes. The bound
+/// is 256 bytes by the spec of APP_MAX.
+@test
+fn law_oauth_approval_app_data_reaches_redeem_on_exchange_and_every_refresh(
+    n: Net,
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), ()] waits {
+    let (c, take wall) = oa_clock()
+    let mut hand = take wall
+    let rig = oa_start(n, real, c, tasks, r)
+    let approved = oa_approve_now(rig, "alice", "cid.7")
+    assert(std.http_client.status(approved) == 302)
+    let code = option.unwrap(oa_returned(approved, b"code"))
+    let (issued, grant) = oa_exchange(rig, code, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, None)
+    assert(std.http_client.status(issued) == 200)
+    assert(
+        oa_subject(rig.mcp, option.unwrap(oa_json(grant, "/access_token"))) == Some("alice+cid.7"),
+    )
+    let mut token = option.unwrap(oa_json(grant, "/refresh_token"))
+    // Past the code's own end, so the refresh reads data the sweep must keep for the family.
+    clock.set_wall(mut hand, OA_START_MS + OA_CODE_TTL + 1000)
+    oa_sweep(rig)
+    for _ in 0u64 .. 2u64 {
+        let (rotated, next) = oa_refresh(rig, token, OA_CLI)
+        assert(std.http_client.status(rotated) == 200)
+        let access = option.unwrap(oa_json(next, "/access_token"))
+        assert(oa_subject(rig.mcp, access) == Some("alice+cid.7"))
+        token = option.unwrap(oa_json(next, "/refresh_token"))
+    }
+    let plain = oa_approve_now(rig, "bob", "")
+    let (
+        bare,
+        unmarked,
+    ) = oa_exchange(
+        rig,
+        option.unwrap(oa_returned(plain, b"code")),
+        OA_CLI,
+        OA_CLI_REDIRECT,
+        OA_VERIFIER,
+        None,
+    )
+    assert(std.http_client.status(bare) == 200)
+    assert(oa_subject(rig.mcp, option.unwrap(oa_json(unmarked, "/access_token"))) == Some("bob"))
+    let mut most = string.new()
+    for _ in 0u64 .. 256u64 {
+        string.push(mut most, "a")
+    }
+    let fits = oa_approve_now(rig, "alice", most)
+    assert(std.http_client.status(fits) == 302)
+    assert(oa_returned(fits, b"code") != None)
+    string.push(mut most, "a")
+    let over = oa_approve_now(rig, "alice", most)
+    assert(std.http_client.status(over) == 500)
+    assert(oa_header(over, b"Location") == None)
+    oa_end(take rig)
+    Ok(())
+}
+
+/// bug: `redeem` cannot tell refresh families apart, so a token from a family whose grant the
+/// app revoked refreshes into a later grant; or a refusal aborts and leaves the family live, so
+/// the same token refreshes again once `redeem` would admit it.
+/// oracle: The family is read back through the access token's `sub`; two consents are two
+/// families by the spec of Grant. The law's redeem refuses only inside a hand-set window, so a
+/// refresh after it succeeds unless the family was ended.
+@test
+fn law_oauth_refresh_family_reaches_redeem_and_a_refusal_ends_it(
+    n: Net,
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), ()] waits {
+    let (c, take wall) = oa_clock()
+    let mut hand = take wall
+    let rig = oa_start(n, real, c, tasks, r)
+    let first = option.unwrap(oa_returned(oa_approve_now(rig, "alice", "fam"), b"code"))
+    let (_, granted) = oa_exchange(rig, first, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, None)
+    let subject = option
+        .unwrap(oa_subject(rig.mcp, option.unwrap(oa_json(granted, "/access_token"))))
+    assert(std.string.starts_with(subject, "alice+fam#") && subject != "alice+fam#")
+    let mut token = option.unwrap(oa_json(granted, "/refresh_token"))
+    for _ in 0u64 .. 2u64 {
+        let (rotated, next) = oa_refresh(rig, token, OA_CLI)
+        assert(std.http_client.status(rotated) == 200)
+        assert(
+            oa_subject(rig.mcp, option.unwrap(oa_json(next, "/access_token")))
+                == Some(clone(subject)),
+        )
+        token = option.unwrap(oa_json(next, "/refresh_token"))
+    }
+    let second = option.unwrap(oa_returned(oa_approve_now(rig, "alice", "fam"), b"code"))
+    let (_, other) = oa_exchange(rig, second, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, None)
+    let again = option.unwrap(oa_subject(rig.mcp, option.unwrap(oa_json(other, "/access_token"))))
+    assert(std.string.starts_with(again, "alice+fam#") && again != subject)
+    let third = option.unwrap(oa_returned(oa_approve_now(rig, "alice", OA_REVOKED), b"code"))
+    let (issued, doomed) = oa_exchange(rig, third, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, None)
+    assert(std.http_client.status(issued) == 200)
+    let refused = option.unwrap(oa_json(doomed, "/refresh_token"))
+    clock.set_wall(mut hand, OA_REFUSE_FROM)
+    assert(oa_refused(oa_refresh(rig, refused, OA_CLI), "invalid_grant"))
+    clock.set_wall(mut hand, OA_REFUSE_UNTIL)
+    assert(oa_refused(oa_refresh(rig, refused, OA_CLI), "invalid_grant"))
+    assert(oa_refused(oa_refresh(rig, refused, OA_CLI), "invalid_grant"))
+    let (kept, _) = oa_refresh(rig, token, OA_CLI)
+    assert(std.http_client.status(kept) == 200)
+    oa_end(take rig)
+    Ok(())
+}
+
+/// bug: Every registration is a permanent row, so an unauthenticated loop grows the Store
+/// without bound; or a client that did complete an exchange is swept with the unused ones.
+/// oracle: The rig's cap is OA_UNUSED_MAX (4) and its client TTL 24 h; hand-derived row counts
+/// are 4 clients, their 4 queued ends and the one unused-count row.
+@test
+fn law_oauth_unused_registrations_expire_and_are_capped(
+    n: Net,
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), ()] waits {
+    let (c, take wall) = oa_clock()
+    let mut hand = take wall
+    let rig = oa_start(n, real, c, tasks, r)
+    let (one, made) = oa_register(rig)
+    assert(std.http_client.status(one) == 201)
+    let idle = option.unwrap(oa_json(made, "/client_id"))
+    for _ in 1u64 .. OA_UNUSED_MAX {
+        let (more, _) = oa_register(rig)
+        assert(std.http_client.status(more) == 201)
+    }
+    let (full, _) = oa_register(rig)
+    assert(std.http_client.status(full) == 429)
+    assert(oa_header(full, b"Retry-After") == Some("60"))
+    assert(oa_rows(rig) == 9)
+    clock.set_wall(mut hand, OA_START_MS + OA_CLIENT_TTL - 1)
+    let (still, _) = oa_register(rig)
+    assert(std.http_client.status(still) == 429)
+    clock.set_wall(mut hand, OA_START_MS + OA_CLIENT_TTL)
+    oa_sweep(rig)
+    assert(oa_rows(rig) == 0)
+    let gone = oa_authorize_target(idle, "https://app.example/cb", "S256", OA_MCP)
+    let (unknown, _) = oa_http(rig, "GET", gone, oa_as("alice"), "")
+    assert(std.http_client.status(unknown) == 400)
+    let (back, used) = oa_register(rig)
+    assert(std.http_client.status(back) == 201)
+    let client = option.unwrap(oa_json(used, "/client_id"))
+    let code = oa_code(rig, "alice", client, "https://app.example/cb", OA_MCP)
+    let (issued, _) = oa_exchange(rig, code, client, "https://app.example/cb", OA_VERIFIER, None)
+    assert(std.http_client.status(issued) == 200)
+    clock.set_wall(mut hand, OA_START_MS + 2 * OA_CLIENT_TTL)
+    oa_sweep(rig)
+    let kept = oa_authorize_target(client, "https://app.example/cb", "S256", OA_MCP)
+    let (page, _) = oa_http(rig, "GET", kept, oa_as("alice"), "")
+    assert(std.http_client.status(page) == 200)
     oa_end(take rig)
     Ok(())
 }

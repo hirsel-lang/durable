@@ -31,6 +31,12 @@ const SWEEP_MAX: u64 = 16
 /// Largest form or registration body the POST routes admit.
 pub const BODY_MAX: u64 = 16384
 
+/// Largest app data an approval may carry.
+pub const APP_MAX: u64 = 256
+
+/// Seconds a registration refused for the unused-client cap is told to wait.
+const FULL_RETRY_S: u64 = 60
+
 const METADATA_PREFIX: String = "/.well-known/oauth-authorization-server"
 
 /// A public client: a static entry in Config, or one RFC 7591 registered.
@@ -48,7 +54,9 @@ pub type Client: codec + shareable + send {
 /// issuer's origin. `resources` lists the canonical RFC 8707 resources a token may name;
 /// a minted token's `aud` is the one the client asked for. `sign_in` is a relative URL that
 /// receives the authorization request's target in `return_to_param`. `origin` is the
-/// browser policy the consent POST is checked against.
+/// browser policy the consent POST is checked against. A registered client that completes no
+/// code exchange within `client_ttl_ms` (24 h is a good default) ends and is swept; while
+/// `unused_clients_max` (say 1024) such clients are live, registration answers 429.
 pub type Config: shareable + send {
     issuer: String,
     authorize_path: String,
@@ -63,7 +71,9 @@ pub type Config: shareable + send {
     code_ttl_ms: u64,
     consent_ttl_ms: u64,
     refresh_ttl_ms: u64,
-    access_max_s: u64
+    access_max_s: u64,
+    client_ttl_ms: u64,
+    unused_clients_max: u64
 }
 
 pub type ConfigError: send =
@@ -83,12 +93,17 @@ pub opaque type Server: shareable + send {
     metadata: String
 }
 
-/// What `redeem` is asked to allow: a first exchange of a code or a refresh.
+/// What `redeem` is asked to allow: a first exchange of a code or a refresh. `family` names
+/// the refresh-token family the exchange begins: the same opaque text on the exchange and
+/// every refresh of its tokens, and different for every code. `app` is the data the approval
+/// carried, likewise the same throughout the family.
 pub type Grant: codec + send {
     client_id: String,
     audience: String,
     scope: Option[String],
-    refreshed: bool
+    refreshed: bool,
+    family: String,
+    app: Bytes
 }
 
 /// What `redeem` allows: the access token's `sub` and its lifetime, at most
@@ -110,8 +125,11 @@ pub type ConsentAsk: send {
     scope: Option[String]
 }
 
-/// The consent hook's answer: a page to show, or a decision made without one.
-pub type Consent: send = Render(std.http.Response) | Approve | Deny
+/// The consent hook's answer: a page to show, or a decision made without one. `Approve`
+/// carries app data, at most APP_MAX bytes, that the library stores with the code and hands
+/// to `redeem` in every Grant of it; it never reads them. A rendered page's POSTed approval
+/// carries none.
+pub type Consent: send = Render(std.http.Response) | Approve(Bytes) | Deny
 
 /// The RFC 6749 §5.2 and RFC 8707 token endpoint errors.
 pub type TokenError: codec + key + send =
@@ -138,10 +156,12 @@ type PendingRow: codec + send {
     expires_at_ms: u64
 }
 
+/// A code. It outlives its family, so `app` is read from here on every refresh.
 type CodeRow: codec + send {
     digest: Bytes,
     principal: String,
     request: AuthzRequest,
+    app: Bytes,
     expires_at_ms: u64,
     used: bool
 }
@@ -174,6 +194,19 @@ const DUE_REFRESH: u8 = 2
 
 const DUE_FAMILY: u8 = 3
 
+const DUE_CLIENT: u8 = 4
+
+/// A registered client. `unused_until_ms` is when it ends unless it completes a code exchange
+/// first; 0 once it has, and then it is kept.
+type ClientRow: codec + send {
+    client: Client,
+    unused_until_ms: u64
+}
+
+// The key of the one row in `oauth.unused`, the count of live registered clients that have
+// completed no code exchange.
+const UNUSED_KEY: String = "clients"
+
 /// A row's end in the sweep queue, ordered by time.
 type Due: codec + key + send {
     at_ms: u64,
@@ -181,9 +214,11 @@ type Due: codec + key + send {
     id: String
 }
 
-/// The Store tables. `due` holds an end for every consent, code, refresh-token and family row.
+/// The Store tables. `due` holds an end for every consent, code, refresh-token and family row
+/// and every registered client.
 pub opaque type Tables: shareable + send {
-    clients: store.Table[String, Client],
+    clients: store.Table[String, ClientRow],
+    unused: store.Table[String, u64],
     consents: store.Table[String, PendingRow],
     codes: store.Table[String, CodeRow],
     refresh: store.Table[String, RefreshRow],
@@ -199,11 +234,18 @@ type Opening: codec + send {
     ttl_ms: u64
 }
 
+type Enrollment: codec + send {
+    client: Client,
+    ttl_ms: u64,
+    unused_max: u64
+}
+
 type Decision: codec + send {
     id: String,
     digest: Bytes,
     principal: String,
     approve: bool,
+    app: Bytes,
     code_id: String,
     code_digest: Bytes,
     code_ttl_ms: u64
@@ -213,6 +255,7 @@ type CodeExchange: codec + send {
     id: String,
     digest: Bytes,
     client_id: String,
+    registered: bool,
     redirect_uri: String,
     challenge: String,
     audience: Option[String],
@@ -238,7 +281,7 @@ type RefreshRotation: codec + send {
 /// the Reply. It holds digests, never a credential.
 pub opaque type Step: codec + send =
     FindClient(String)
-    | EnrollClient(Client)
+    | EnrollClient(Enrollment)
     | OpenConsent(Opening)
     | DecideConsent(Decision)
     | ExchangeCode(CodeExchange)
@@ -264,6 +307,7 @@ type Staged: codec + send {
 pub opaque type Reply: codec + send =
     ClientFound(Option[Client])
     | ClientEnrolled(u64)
+    | RegistrationFull
     | ConsentOpened
     | ConsentDecided(Option[Delivery])
     | TokenIssued(Staged)
@@ -272,6 +316,7 @@ pub opaque type Reply: codec + send =
 pub fn declare(mut d: store.Declare) -> Result[Tables, store.Error] {
     Ok(Tables(
         clients: table(mut d, "oauth.clients")?,
+        unused: table(mut d, "oauth.unused")?,
         consents: table(mut d, "oauth.consents")?,
         codes: table(mut d, "oauth.codes")?,
         refresh: table(mut d, "oauth.refresh")?,
@@ -634,7 +679,9 @@ pub fn server(take cfg: Config) -> Result[Server, ConfigError] {
         || cfg.consent_ttl_ms > CONSENT_TTL_MAX_MS
         || cfg.refresh_ttl_ms == 0
         || cfg.access_max_s == 0
-        || cfg.access_max_s > ACCESS_MAX_S {
+        || cfg.access_max_s > ACCESS_MAX_S
+        || cfg.client_ttl_ms == 0
+        || cfg.unused_clients_max == 0 {
         return Error(BadLifetime)
     }
     let mut doc = string.from("{\"issuer\":")
@@ -859,6 +906,15 @@ fn field(fields: Fields, name: String) -> Result[Option[String], ()] {
     Ok(take found)
 }
 
+fn is_static(s: Server, id: String) -> bool {
+    for c in s.cfg.clients {
+        if c.client_id == id {
+            return true
+        }
+    }
+    false
+}
+
 fn static_client(s: Server, id: String) -> Option[Client] {
     for c in s.cfg.clients {
         if c.client_id == id {
@@ -1028,8 +1084,12 @@ fn authorize(
             std.http.header(mut r, b"Referrer-Policy", b"same-origin")?
             Ok(Reply(take r))
         },
-        Ok(Approve) => decide(s, random, run, id, digest, principal, true),
-        Ok(Deny) => decide(s, random, run, id, digest, principal, false),
+        Ok(Approve(app)) => if list.len(app) > APP_MAX {
+            error_page(500, "consent app data is over oauth_server.APP_MAX bytes")
+        } else {
+            decide(s, random, run, id, digest, principal, true, app)
+        },
+        Ok(Deny) => decide(s, random, run, id, digest, principal, false, b""),
         Error(_) => unavailable(),
     }
 }
@@ -1110,7 +1170,7 @@ fn decide_post(
     let Some((id, digest)) = split_credential(intent) else {
         return error_page(400, "invalid consent")
     }
-    decide(s, random, run, id, digest, principal, approve)
+    decide(s, random, run, id, digest, principal, approve, b"")
 }
 
 fn decide(
@@ -1121,6 +1181,7 @@ fn decide(
     digest: Bytes,
     principal: String,
     approve: bool,
+    app: Bytes,
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let (code, code_id, code_digest) = fresh(random)
     let decided = run(DecideConsent(Decision(
@@ -1128,6 +1189,7 @@ fn decide(
         digest: clone(digest),
         principal: clone(principal),
         approve: approve,
+        app: clone(app),
         code_id: take code_id,
         code_digest: take code_digest,
         code_ttl_ms: s.cfg.code_ttl_ms,
@@ -1203,6 +1265,7 @@ fn token_endpoint(
                 id: take id,
                 digest: take digest,
                 client_id: clone(client_id),
+                registered: !is_static(s, client_id),
                 redirect_uri: clone(redirect),
                 challenge: s256(verifier),
                 audience: clone(audience),
@@ -1383,8 +1446,21 @@ fn register(
         redirect_uris: take redirects,
         issued_at_s: 0,
     )
-    let issued = match run(EnrollClient(clone(client))) {
+    let issued = match run(EnrollClient(Enrollment(
+        client: clone(client),
+        ttl_ms: s.cfg.client_ttl_ms,
+        unused_max: s.cfg.unused_clients_max,
+    ))) {
         Ok(ClientEnrolled(at)) => at,
+        Ok(RegistrationFull) => {
+            let mut r = std.http.response(429, b"", false)?
+            let mut wait = string.new()
+            std.string.push_uint(mut wait, FULL_RETRY_S, 10, 0, '0')
+            std.http.header(mut r, b"Retry-After", string.into_bytes(take wait))?
+            std.http.header(mut r, b"Cache-Control", b"no-store")?
+            std.http.header(mut r, b"Access-Control-Allow-Origin", b"*")?
+            return Ok(Reply(take r))
+        },
         _ => return unavailable(),
     }
     let mut out = string.from("{\"client_id\":")
@@ -1405,8 +1481,11 @@ fn register(
 // The Store side.
 
 /// Applies one Step in the app's Store transaction. `redeem` runs in the same transaction
-/// before a token is issued, once per code exchange and once per refresh; its Error aborts
-/// the transaction and the client sees invalid_grant (Rejected) or 503 (Unavailable). Each
+/// before a token is issued, once per code exchange and once per refresh. Its Unavailable
+/// aborts the transaction and the client sees 503. Its Rejected on an exchange aborts it and
+/// the client sees invalid_grant. Its Rejected on a refresh ends the family in a committed
+/// transaction, along with anything `redeem` wrote before refusing, so no later refresh from
+/// that family succeeds; the client sees invalid_grant. Each
 /// Step first deletes the rows of up to SWEEP_MAX ended consents, codes, refresh tokens and
 /// families, so the tables need no timer of their own.
 pub fn apply(
@@ -1418,14 +1497,38 @@ pub fn apply(
     let now = store.info(mut tx).at
     sweep(mut tx, t, now) ?=> |_| Unavailable
     match step {
-        FindClient(id) => Ok(ClientFound(store.fetch(tx, t.clients, id) ?=> |_| Unavailable)),
-        EnrollClient(c) => {
-            if let Some(_) = store.fetch(tx, t.clients, c.client_id) ?=> |_| Unavailable {
+        FindClient(id) => Ok(ClientFound(
+            match store.fetch(tx, t.clients, id) ?=> |_| Unavailable {
+                Some(row) => if row.unused_until_ms == 0 || now < row.unused_until_ms {
+                    Some(clone(row.client))
+                } else {
+                    None
+                },
+                None => None,
+            },
+        )),
+        EnrollClient(e) => {
+            let unused = unused_count(tx, t) ?=> |_| Unavailable
+            if unused >= e.unused_max {
+                return Ok(RegistrationFull)
+            }
+            if let Some(_) = store.fetch(tx, t.clients, e.client.client_id) ?=> |_| Unavailable {
                 return Error(Rejected)
             }
-            let mut row = clone(c)
-            row.issued_at_s = now / 1000
-            store.put(mut tx, t.clients, c.client_id, row) ?=> |_| Unavailable
+            let Some(end) = int.checked_add(now, e.ttl_ms) else {
+                return Error(Rejected)
+            }
+            let mut client = clone(e.client)
+            client.issued_at_s = now / 1000
+            store.put(
+                mut tx,
+                t.clients,
+                e.client.client_id,
+                ClientRow(client: take client, unused_until_ms: end),
+            )
+                ?=> |_| Unavailable
+            set_unused(mut tx, t, unused + 1) ?=> |_| Unavailable
+            queue(mut tx, t, end, DUE_CLIENT, e.client.client_id) ?=> |_| Unavailable
             Ok(ClientEnrolled(now / 1000))
         },
         OpenConsent(o) => {
@@ -1482,6 +1585,7 @@ fn decide_tx(mut tx: store.Tx, t: Tables, d: Decision, now: u64) -> Result[Reply
                 digest: clone(d.code_digest),
                 principal: clone(row.principal),
                 request: clone(row.request),
+                app: clone(d.app),
                 expires_at_ms: end,
                 used: false,
             ),
@@ -1541,6 +1645,21 @@ fn exchange_tx(
             return Ok(TokenRefused(InvalidTarget))
         }
     }
+    if e.registered {
+        let Some(client) = store.fetch(tx, t.clients, e.client_id) ?=> |_| Unavailable else {
+            return Ok(TokenRefused(InvalidGrant))
+        }
+        if client.unused_until_ms != 0 {
+            if now >= client.unused_until_ms {
+                return Ok(TokenRefused(InvalidGrant))
+            }
+            let mut used = clone(client)
+            used.unused_until_ms = 0
+            store.put(mut tx, t.clients, e.client_id, used) ?=> |_| Unavailable
+            let unused = unused_count(tx, t) ?=> |_| Unavailable
+            set_unused(mut tx, t, unused - 1) ?=> |_| Unavailable
+        }
+    }
     let minted = redeem(
         mut tx,
         row.principal,
@@ -1549,6 +1668,8 @@ fn exchange_tx(
             audience: clone(row.request.audience),
             scope: clone(row.request.scope),
             refreshed: false,
+            family: clone(e.id),
+            app: clone(row.app),
         ),
     )?
     checked_minted(minted, e.access_max_s)?
@@ -1627,7 +1748,11 @@ fn rotate_tx(
             return Ok(TokenRefused(InvalidScope))
         }
     }
-    let minted = redeem(
+    // The family is keyed by its code, which the sweep keeps while the family lives.
+    let Some(code) = store.fetch(tx, t.codes, row.family) ?=> |_| Unavailable else {
+        return Ok(TokenRefused(InvalidGrant))
+    }
+    let minted = match redeem(
         mut tx,
         row.principal,
         Grant(
@@ -1635,8 +1760,19 @@ fn rotate_tx(
             audience: clone(row.audience),
             scope: clone(row.scope),
             refreshed: true,
+            family: clone(row.family),
+            app: clone(code.app),
         ),
-    )?
+    ) {
+        Ok(m) => m,
+        Error(Rejected) => {
+            let mut ended = clone(family)
+            ended.revoked = true
+            store.put(mut tx, t.families, row.family, ended) ?=> |_| Unavailable
+            return Ok(TokenRefused(InvalidGrant))
+        },
+        Error(Unavailable) => return Error(Unavailable),
+    }
     checked_minted(minted, r.access_max_s)?
     let Some(end) = int.checked_add(now, r.refresh_ttl_ms) else {
         return Error(Rejected)
@@ -1681,6 +1817,34 @@ fn rotate_tx(
 
 // The sweep.
 
+fn unused_count(tx: store.Tx, t: Tables) -> Result[u64, store.Error] {
+    match store.fetch(tx, t.unused, UNUSED_KEY)? {
+        Some(n) => Ok(n),
+        None => Ok(0),
+    }
+}
+
+fn set_unused(mut tx: store.Tx, t: Tables, n: u64) -> Result[(), store.Error] {
+    if n == 0 {
+        let _ = store.delete(mut tx, t.unused, UNUSED_KEY)?
+        return Ok(())
+    }
+    store.put(mut tx, t.unused, UNUSED_KEY, n)
+}
+
+/// Deletes a registered client that ended unused; one that completed an exchange is kept.
+fn end_client(mut tx: store.Tx, t: Tables, id: String) -> Result[(), store.Error] {
+    let Some(row) = store.fetch(tx, t.clients, id)? else {
+        return Ok(())
+    }
+    if row.unused_until_ms == 0 {
+        return Ok(())
+    }
+    let _ = store.delete(mut tx, t.clients, id)?
+    let unused = unused_count(tx, t)?
+    set_unused(mut tx, t, unused - 1)
+}
+
 fn queue(mut tx: store.Tx, t: Tables, at_ms: u64, kind: u8, id: String) -> Result[(), store.Error] {
     store.put(mut tx, t.due, Due(at_ms: at_ms, kind: kind, id: clone(id)), ())
 }
@@ -1722,6 +1886,10 @@ fn sweep(mut tx: store.Tx, t: Tables, now: u64) -> Result[(), store.Error] {
         }
         if now < keep {
             queue(mut tx, t, keep, due.kind, due.id)?
+            continue
+        }
+        if due.kind == DUE_CLIENT {
+            end_client(mut tx, t, due.id)?
             continue
         }
         let _ = if due.kind == DUE_CONSENT {
