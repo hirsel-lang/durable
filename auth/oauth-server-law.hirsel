@@ -17,7 +17,13 @@ const OA_START_MS: u64 = 1000000
 
 const OA_CODE_TTL: u64 = 60000
 
-type OaCall = (oauth_server.Step, Sender[Result[oauth_server.Reply, auth.Error]])
+type OaCall: send =
+    Apply(oauth_server.Step, Sender[Result[oauth_server.Reply, auth.Error]])
+    | Rows(Sender[u64])
+
+fn oa_rows_tx(mut tx: store.Tx, tables: oauth_server.Tables) -> Result[u64, auth.Error] {
+    Ok(oauth_server.law_rows(mut tx, tables) ?=> |_| Unavailable)
+}
 
 fn oa_tx(
     mut tx: store.Tx,
@@ -47,7 +53,19 @@ fn oa_store(take env: (Receiver[OaCall], Clock, Random)) waits {
         store.writer_opening(Memory, 268435456, store.default_settings()),
     ))
     let tables = result.unwrap(store.bind_declaration(mut db, Migrate, oauth_server.declare))
-    while let Ok((take step, take reply)) = channel.receive(calls) {
+    while let Ok(take call) = channel.receive(calls) {
+        let (take step, take reply) = match take call {
+            Apply(take step, take reply) => (take step, take reply),
+            Rows(take reply) => {
+                let counted = result.unwrap(store.run(mut db, None, clone(tables), oa_rows_tx))
+                let Committed(take done) = take counted else {
+                    fail("the row count did not commit")
+                }
+                let store.Done(value: take value, ..) = take done
+                let _ = channel.try_send(reply, take value)
+                continue
+            },
+        }
         let args: (oauth_server.Tables, oauth_server.Step) = (clone(tables), take step)
         let output = result.unwrap(store.run(mut db, None, args, oa_tx))
         let answer: Result[oauth_server.Reply, auth.Error] = match take output {
@@ -114,7 +132,7 @@ fn oa_route(
                 Sender[Result[oauth_server.Reply, auth.Error]],
                 Receiver[Result[oauth_server.Reply, auth.Error]],
             ) = channel.new(1)
-            channel.try_send(state.calls, (take step, take answer)) ?=> |_| Unavailable
+            channel.try_send(state.calls, Apply(take step, take answer)) ?=> |_| Unavailable
             channel.receive(replies) ?=> |_| Unavailable
         },
     )
@@ -155,6 +173,7 @@ type OaRig {
     addr: Addr,
     issuer: String,
     stop: Sender[u64],
+    calls: Sender[OaCall],
     server: Task[()],
     db: Task[()],
     mcp: jwtbind.PublicVerifier,
@@ -208,6 +227,7 @@ fn oa_start(n: Net, real: Clock, c: Clock, tasks: Tasks, r: Random) -> OaRig wai
     let key = result.unwrap(secret.seal(take der, "sign(ed25519)"))
     let (calls, take incoming): (Sender[OaCall], Receiver[OaCall]) = channel.new(8)
     let db = task.spawn(tasks, bytes 33554432, (take incoming, c, r), oa_store)
+    let rows = channel.sender(calls)
     let state = OaState(server: take server, calls: take calls, random: r, key: take key)
     let (stop, ending): (Sender[u64], Receiver[u64]) = channel.new(1)
     let serving = task.spawn(
@@ -222,6 +242,7 @@ fn oa_start(n: Net, real: Clock, c: Clock, tasks: Tasks, r: Random) -> OaRig wai
         addr: addr,
         issuer: clone(issuer),
         stop: take stop,
+        calls: take rows,
         server: take serving,
         db: take db,
         mcp: oa_verifier(issuer, OA_MCP, c),
@@ -230,8 +251,16 @@ fn oa_start(n: Net, real: Clock, c: Clock, tasks: Tasks, r: Random) -> OaRig wai
 }
 
 fn oa_end(take rig: OaRig) waits {
-    let OaRig(stop: take stop, server: take server, db: take db, real: real, ..) = take rig
+    let OaRig(
+        stop: take stop,
+        calls: take calls,
+        server: take server,
+        db: take db,
+        real: real,
+        ..,
+    ) = take rig
     json_peer_stop(real, stop, take server)
+    drop(take calls)
     result.unwrap(task.join(take db))
 }
 
@@ -487,6 +516,20 @@ fn oa_refused(reply: (std.http_client.ResponseHead, String), error: String) -> b
     std.http_client.status(head) == 400
         && oa_json(body, "/error") == Some(clone(error))
         && oa_header(head, b"Cache-Control") == Some("no-store")
+}
+
+/// Rows in the consent, code, refresh-token and family tables and the sweep's queue.
+fn oa_rows(rig: OaRig) -> u64 waits {
+    let (answer, replies): (Sender[u64], Receiver[u64]) = channel.new(1)
+    result.unwrap(channel.try_send(rig.calls, Rows(take answer)))
+    result.unwrap(channel.receive(replies))
+}
+
+/// One Store step: an authorization request for an unknown client, refused after `apply`.
+fn oa_sweep(rig: OaRig) waits {
+    let target = oa_authorize_target("unknown-client", OA_CLI_REDIRECT, "S256", OA_MCP)
+    let (head, _) = oa_http(rig, "GET", target, [], "")
+    assert(std.http_client.status(head) == 400)
 }
 
 fn oa_clock() -> (Clock, ClockHand) {
@@ -863,6 +906,139 @@ fn law_oauth_consent_post_needs_same_origin_and_its_own_intent(
     assert(std.http_client.status(granted) == 302 && oa_returned(granted, b"code") != None)
     let again = oa_approve(rig, "alice", intent)
     assert(std.http_client.status(again) == 400 && oa_header(again, b"Location") == None)
+    oa_end(take rig)
+    Ok(())
+}
+
+/// bug: The server never deletes an expired consent, code or refresh-token family, so its Store
+/// tables grow without bound on a public issuer.
+/// oracle: Hand-derived ends from Config: consent 300 s, code 60 s, refresh 3600 s. The family's
+/// last token is issued at OA_START_MS + 1 s, so at OA_START_MS + 3601 s every row has ended,
+/// and one Store step later none remain. Nine more codes queue 18 ends, more than one step
+/// deletes (16), so one step leaves rows and a second leaves none.
+@test
+fn law_oauth_sweep_deletes_expired_consents_codes_and_families(
+    n: Net,
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), ()] waits {
+    let (c, take wall) = oa_clock()
+    let mut hand = take wall
+    let rig = oa_start(n, real, c, tasks, r)
+    let _undecided = oa_intent(rig, "alice", OA_CLI, OA_CLI_REDIRECT, OA_MCP)
+    let _unused = oa_code(rig, "alice", OA_CLI, OA_CLI_REDIRECT, OA_MCP)
+    let spent = oa_code(rig, "alice", OA_CLI, OA_CLI_REDIRECT, OA_MCP)
+    let wrong = "0000000000000000000000000000000000000000000"
+    assert(oa_refused(
+        oa_exchange(rig, spent, OA_CLI, OA_CLI_REDIRECT, wrong, None),
+        "invalid_grant",
+    ))
+    assert(oa_refused(
+        oa_exchange(rig, spent, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, None),
+        "invalid_grant",
+    ))
+    let code = oa_code(rig, "alice", OA_CLI, OA_CLI_REDIRECT, OA_MCP)
+    let (issued, grant) = oa_exchange(rig, code, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, None)
+    assert(std.http_client.status(issued) == 200)
+    let first = option.unwrap(oa_json(grant, "/refresh_token"))
+    clock.set_wall(mut hand, OA_START_MS + 1000)
+    let (rotated, _) = oa_refresh(rig, first, OA_CLI)
+    assert(std.http_client.status(rotated) == 200)
+    assert(oa_refused(oa_refresh(rig, first, OA_CLI), "invalid_grant"))
+    assert(oa_rows(rig) != 0)
+    clock.set_wall(mut hand, OA_START_MS + 3601000 - 1)
+    oa_sweep(rig)
+    assert(oa_rows(rig) != 0)
+    clock.set_wall(mut hand, OA_START_MS + 3601000)
+    oa_sweep(rig)
+    assert(oa_rows(rig) == 0)
+    for _ in 0u64 .. 9u64 {
+        let _ = oa_code(rig, "bob", OA_CLI, OA_CLI_REDIRECT, OA_MCP)
+    }
+    clock.set_wall(mut hand, OA_START_MS + 3601000 + 300000)
+    oa_sweep(rig)
+    assert(oa_rows(rig) != 0)
+    oa_sweep(rig)
+    assert(oa_rows(rig) == 0)
+    oa_end(take rig)
+    Ok(())
+}
+
+/// bug: A sweep deletes a rotated refresh token before its own end, or a spent code at its own
+/// end while its family lives, so a reused token or a replayed code no longer revokes the
+/// family and the live successor keeps refreshing.
+/// oracle: Hand-derived ends: the code and consent end by OA_START_MS + 300 s, the first token
+/// at OA_START_MS + 3600 s and its successor 1 s later. The second family's code ends 60 s
+/// after it is issued, and its token an hour after that.
+@test
+fn law_oauth_sweep_keeps_a_live_family_refusable(
+    n: Net,
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), ()] waits {
+    let (c, take wall) = oa_clock()
+    let mut hand = take wall
+    let rig = oa_start(n, real, c, tasks, r)
+    let code = oa_code(rig, "alice", OA_CLI, OA_CLI_REDIRECT, OA_MCP)
+    let (_, grant) = oa_exchange(rig, code, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, None)
+    let first = option.unwrap(oa_json(grant, "/refresh_token"))
+    clock.set_wall(mut hand, OA_START_MS + 1000)
+    let (rotated, next) = oa_refresh(rig, first, OA_CLI)
+    assert(std.http_client.status(rotated) == 200)
+    let second = option.unwrap(oa_json(next, "/refresh_token"))
+    clock.set_wall(mut hand, OA_START_MS + 300000)
+    oa_sweep(rig)
+    assert(oa_refused(oa_refresh(rig, first, OA_CLI), "invalid_grant"))
+    assert(oa_refused(oa_refresh(rig, second, OA_CLI), "invalid_grant"))
+    clock.set_wall(mut hand, OA_START_MS + 3600000)
+    oa_sweep(rig)
+    assert(oa_refused(oa_refresh(rig, first, OA_CLI), "invalid_grant"))
+    let replayed = oa_code(rig, "alice", OA_CLI, OA_CLI_REDIRECT, OA_MCP)
+    let (issued, kept) = oa_exchange(rig, replayed, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, None)
+    assert(std.http_client.status(issued) == 200)
+    let third = option.unwrap(oa_json(kept, "/refresh_token"))
+    clock.set_wall(mut hand, OA_START_MS + 3600000 + OA_CODE_TTL)
+    oa_sweep(rig)
+    assert(oa_refused(
+        oa_exchange(rig, replayed, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, None),
+        "invalid_grant",
+    ))
+    assert(oa_refused(oa_refresh(rig, third, OA_CLI), "invalid_grant"))
+    oa_end(take rig)
+    Ok(())
+}
+
+/// bug: A family that keeps rotating keeps every token it ever issued, so an active client's
+/// rows grow without bound.
+/// oracle: Rotating every half refresh TTL, each rotation's step deletes the token that ended
+/// then, so after the third rotation the row count is the same at every later one.
+@test
+fn law_oauth_sweep_holds_a_rotating_family_steady(
+    n: Net,
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), ()] waits {
+    let (c, take wall) = oa_clock()
+    let mut hand = take wall
+    let rig = oa_start(n, real, c, tasks, r)
+    let code = oa_code(rig, "alice", OA_CLI, OA_CLI_REDIRECT, OA_MCP)
+    let (_, grant) = oa_exchange(rig, code, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, None)
+    let mut token = option.unwrap(oa_json(grant, "/refresh_token"))
+    let mut steady = 0u64
+    for k in 1u64 .. 9u64 {
+        clock.set_wall(mut hand, OA_START_MS + k * 1800000)
+        let (rotated, next) = oa_refresh(rig, token, OA_CLI)
+        assert(std.http_client.status(rotated) == 200)
+        token = option.unwrap(oa_json(next, "/refresh_token"))
+        if k == 3 {
+            steady = oa_rows(rig)
+        } else if k > 3 {
+            assert(oa_rows(rig) == steady)
+        }
+    }
     oa_end(take rig)
     Ok(())
 }

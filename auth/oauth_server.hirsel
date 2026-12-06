@@ -25,6 +25,9 @@ const SCOPE_MAX: u64 = 1024
 
 const STATE_MAX: u64 = 1024
 
+/// The most queued ends one Step settles before its own work.
+const SWEEP_MAX: u64 = 16
+
 /// Largest form or registration body the POST routes admit.
 pub const BODY_MAX: u64 = 16384
 
@@ -154,14 +157,38 @@ type RefreshRow: codec + send {
     rotated: bool
 }
 
-/// The Store tables. A family row is keyed by the code that began it and is true once
-/// revoked.
+/// A refresh-token family, keyed by the code that began it. `ends_at_ms` is the latest end of
+/// any token issued in it, so the family and its code outlive every token it issued.
+type FamilyRow: codec + send {
+    revoked: bool,
+    ends_at_ms: u64
+}
+
+// The table a queued end names.
+// Hirsel gap: std.codec.key_of admits no variant type, so the kind is a byte, not an enum.
+const DUE_CONSENT: u8 = 0
+
+const DUE_CODE: u8 = 1
+
+const DUE_REFRESH: u8 = 2
+
+const DUE_FAMILY: u8 = 3
+
+/// A row's end in the sweep queue, ordered by time.
+type Due: codec + key + send {
+    at_ms: u64,
+    kind: u8,
+    id: String
+}
+
+/// The Store tables. `due` holds an end for every consent, code, refresh-token and family row.
 pub opaque type Tables: shareable + send {
     clients: store.Table[String, Client],
     consents: store.Table[String, PendingRow],
     codes: store.Table[String, CodeRow],
     refresh: store.Table[String, RefreshRow],
-    families: store.Table[String, bool]
+    families: store.Table[String, FamilyRow],
+    due: store.Table[Due, ()]
 }
 
 type Opening: codec + send {
@@ -249,6 +276,11 @@ pub fn declare(mut d: store.Declare) -> Result[Tables, store.Error] {
         codes: table(mut d, "oauth.codes")?,
         refresh: table(mut d, "oauth.refresh")?,
         families: table(mut d, "oauth.families")?,
+        due: {
+            let key: std.codec.Key[Due] = std.codec.key_of()
+            let def = store.declare_table(mut d, "oauth.due", key, std.codec.of_unit())?
+            store.finish(mut d, take def)?
+        },
     ))
 }
 
@@ -1374,7 +1406,9 @@ fn register(
 
 /// Applies one Step in the app's Store transaction. `redeem` runs in the same transaction
 /// before a token is issued, once per code exchange and once per refresh; its Error aborts
-/// the transaction and the client sees invalid_grant (Rejected) or 503 (Unavailable).
+/// the transaction and the client sees invalid_grant (Rejected) or 503 (Unavailable). Each
+/// Step first deletes the rows of up to SWEEP_MAX ended consents, codes, refresh tokens and
+/// families, so the tables need no timer of their own.
 pub fn apply(
     mut tx: store.Tx,
     t: Tables,
@@ -1382,6 +1416,7 @@ pub fn apply(
     redeem: scoped fn(mut store.Tx, String, Grant) -> Result[Minted, auth.Error],
 ) -> Result[Reply, auth.Error] {
     let now = store.info(mut tx).at
+    sweep(mut tx, t, now) ?=> |_| Unavailable
     match step {
         FindClient(id) => Ok(ClientFound(store.fetch(tx, t.clients, id) ?=> |_| Unavailable)),
         EnrollClient(c) => {
@@ -1412,6 +1447,7 @@ pub fn apply(
                 ),
             )
                 ?=> |_| Unavailable
+            queue(mut tx, t, end, DUE_CONSENT, o.id) ?=> |_| Unavailable
             Ok(ConsentOpened)
         },
         DecideConsent(d) => decide_tx(mut tx, t, d, now),
@@ -1451,6 +1487,7 @@ fn decide_tx(mut tx: store.Tx, t: Tables, d: Decision, now: u64) -> Result[Reply
             ),
         )
             ?=> |_| Unavailable
+        queue(mut tx, t, end, DUE_CODE, d.code_id) ?=> |_| Unavailable
     }
     Ok(ConsentDecided(Some(Delivery(
         redirect_uri: clone(row.request.redirect_uri),
@@ -1481,8 +1518,12 @@ fn exchange_tx(
         return Ok(TokenRefused(InvalidGrant))
     }
     if row.used {
-        // A replayed code revokes the refresh tokens its first exchange issued.
-        store.put(mut tx, t.families, e.id, true) ?=> |_| Unavailable
+        // A replayed code revokes the refresh tokens its first exchange issued, if it had one.
+        if let Some(family) = store.fetch(tx, t.families, e.id) ?=> |_| Unavailable {
+            let mut revoked = clone(family)
+            revoked.revoked = true
+            store.put(mut tx, t.families, e.id, revoked) ?=> |_| Unavailable
+        }
         return Ok(TokenRefused(InvalidGrant))
     }
     // Any presentation by the code's holder spends it.
@@ -1517,7 +1558,10 @@ fn exchange_tx(
     if let Some(_) = store.fetch(tx, t.refresh, e.refresh_id) ?=> |_| Unavailable {
         return Error(Rejected)
     }
-    store.put(mut tx, t.families, e.id, false) ?=> |_| Unavailable
+    store.put(mut tx, t.families, e.id, FamilyRow(revoked: false, ends_at_ms: end))
+        ?=> |_| Unavailable
+    queue(mut tx, t, end, DUE_FAMILY, e.id) ?=> |_| Unavailable
+    queue(mut tx, t, end, DUE_REFRESH, e.refresh_id) ?=> |_| Unavailable
     store.put(
         mut tx,
         t.refresh,
@@ -1557,12 +1601,17 @@ fn rotate_tx(
     if !std.hmac.equal(row.digest, r.digest) {
         return Ok(TokenRefused(InvalidGrant))
     }
-    if store.fetch(tx, t.families, row.family) ?=> |_| Unavailable != Some(false) {
+    let Some(family) = store.fetch(tx, t.families, row.family) ?=> |_| Unavailable else {
+        return Ok(TokenRefused(InvalidGrant))
+    }
+    if family.revoked {
         return Ok(TokenRefused(InvalidGrant))
     }
     if row.rotated {
         // A rotated token presented again revokes its whole family.
-        store.put(mut tx, t.families, row.family, true) ?=> |_| Unavailable
+        let mut revoked = clone(family)
+        revoked.revoked = true
+        store.put(mut tx, t.families, row.family, revoked) ?=> |_| Unavailable
         return Ok(TokenRefused(InvalidGrant))
     }
     if now >= row.expires_at_ms || row.client_id != r.client_id {
@@ -1598,6 +1647,12 @@ fn rotate_tx(
     let mut old = clone(row)
     old.rotated = true
     store.put(mut tx, t.refresh, r.id, old) ?=> |_| Unavailable
+    if end > family.ends_at_ms {
+        let mut longer = clone(family)
+        longer.ends_at_ms = end
+        store.put(mut tx, t.families, row.family, longer) ?=> |_| Unavailable
+    }
+    queue(mut tx, t, end, DUE_REFRESH, r.next_id) ?=> |_| Unavailable
     store.put(
         mut tx,
         t.refresh,
@@ -1622,4 +1677,62 @@ fn rotate_tx(
         iat_s: now / 1000,
         ttl_s: minted.ttl_s,
     )))
+}
+
+// The sweep.
+
+fn queue(mut tx: store.Tx, t: Tables, at_ms: u64, kind: u8, id: String) -> Result[(), store.Error] {
+    store.put(mut tx, t.due, Due(at_ms: at_ms, kind: kind, id: clone(id)), ())
+}
+
+/// The end of the family a code or refresh token belongs to, or 0 once it is gone.
+fn family_end(tx: store.Tx, t: Tables, family: String) -> Result[u64, store.Error] {
+    match store.fetch(tx, t.families, family)? {
+        Some(f) => Ok(f.ends_at_ms),
+        None => Ok(0),
+    }
+}
+
+/// Settles the first SWEEP_MAX queued ends at or before now. A refresh token goes at its own
+/// end; a rotated one is refused until then and revokes its family. A family and the code that
+/// began it stay until the family's last token ends, so a replayed code still revokes it; while
+/// a family rotates, their queued end moves to the family's, so it holds two rows however long
+/// it lives.
+fn sweep(mut tx: store.Tx, t: Tables, now: u64) -> Result[(), store.Error] {
+    let high = match int.checked_add(now, 1) {
+        Some(after) => store.Excluded(Due(at_ms: after, kind: DUE_CONSENT, id: "")),
+        None => store.Unbounded,
+    }
+    let mut ended: List[Due] = list.new()
+    {
+        let mut rows = store.range(tx, t.due, store.Unbounded, high)?
+        while list.len(ended) < SWEEP_MAX {
+            let Some((due, _)) = store.next_in(tx, mut rows)? else {
+                break
+            }
+            list.push(mut ended, take due)
+        }
+    }
+    for due in ended {
+        let _ = store.delete(mut tx, t.due, due)?
+        let keep = if due.kind == DUE_CODE || due.kind == DUE_FAMILY {
+            family_end(tx, t, due.id)?
+        } else {
+            0
+        }
+        if now < keep {
+            queue(mut tx, t, keep, due.kind, due.id)?
+            continue
+        }
+        let _ = if due.kind == DUE_CONSENT {
+            store.delete(mut tx, t.consents, due.id)?
+        } else if due.kind == DUE_CODE {
+            store.delete(mut tx, t.codes, due.id)?
+        } else if due.kind == DUE_REFRESH {
+            store.delete(mut tx, t.refresh, due.id)?
+        } else {
+            store.delete(mut tx, t.families, due.id)?
+        }
+    }
+    Ok(())
 }

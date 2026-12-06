@@ -1,0 +1,11 @@
+// Row counts the oauth_server sweep laws observe through the opaque Tables.
+/// Rows in the consent, code, refresh-token, family and due tables. Client registrations do
+/// not expire and are not counted.
+pub fn law_rows(mut tx: store.Tx, t: Tables) -> Result[u64, store.Error] {
+    let mut n = store.count(tx, t.consents, Unbounded, Unbounded)?
+    n = n + store.count(tx, t.codes, Unbounded, Unbounded)?
+    n = n + store.count(tx, t.refresh, Unbounded, Unbounded)?
+    n = n + store.count(tx, t.families, Unbounded, Unbounded)?
+    n = n + store.count(tx, t.due, Unbounded, Unbounded)?
+    Ok(n)
+}

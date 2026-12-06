@@ -245,6 +245,11 @@ The library enforces the rest:
   tokens its first exchange issued.
 - Refresh tokens rotate on use. A rotated token presented again revokes its whole family.
 - Codes, intents and refresh tokens are stored only as digests and compared in constant time.
+- Every `apply` first deletes up to 16 ended consents, codes, refresh tokens and families, so
+  the tables need no timer and stop growing. A refresh token goes at its own end. A family and
+  the code that began it stay until the family's last token ends, so a revoked family is
+  refused for as long as any of its tokens could be presented, and a replayed code still
+  revokes it. Registered clients do not expire.
 - Token and registration responses carry `Cache-Control: no-store` and `Pragma: no-cache`, and
   errors use RFC 6749 §5.2 bodies.
 
