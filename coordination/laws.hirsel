@@ -115,6 +115,51 @@ fn idle(mut db: store.Db, c: Clock, name: String, h: rollup.Source[u64], target:
     }
 }
 
+fn published(db: store.Db, h: rollup.Source[u64]) -> Option[u64] waits {
+    let seen = result.unwrap(store.look(result.unwrap(store.reader(db)), store.snapshot(db), None,
+        h, fn(tx: store.Tx, source: rollup.Source[u64]) -> Result[Option[rollup.Position],
+        store.Error] {
+        rollup.position(tx, source)
+    }))
+    let Seen(store.Seen(value: Ok(take at), ..)) = take seen else {
+        fail("rollup position snapshot")
+    }
+    match take at {
+        Some(current) => Some(current.position),
+        None => None,
+    }
+}
+
+// Tends both sources to their first images, at `left` and `right`. After
+// every quantum, while either source has no image the read is CatchingUp.
+// `tend` serves one projector per quantum, so whichever publishes first leaves
+// a read with one source published and the other not.
+fn publish_both(mut db: store.Db, c: Clock, h: List[rollup.Source[u64]], left: u64,
+    right: u64) waits {
+    let mut split = false
+    loop {
+        let debt = result.unwrap(store.tend(mut db, store.Limits(rows: 1, byte_limit: 4096,
+            postings: 4096)))
+        let first = published(db, h[0])
+        let second = published(db, h[1])
+        if first == None || second == None {
+            if let CatchingUp = read(db, h) {} else {
+                fail("an unpublished source is visible")
+            }
+            if first != None || second != None {
+                split = true
+            }
+        }
+        if first == Some(left) && second == Some(right) {
+            break
+        }
+        if store.idle(debt) {
+            host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 1))
+        }
+    }
+    require(split, "no read saw one source published and the other not")
+}
+
 fn read(db: store.Db, handles: List[rollup.Source[u64]]) -> rollup.Read[u64] waits {
     let observed = result.unwrap(store.look(result.unwrap(store.reader(db)), store.snapshot(db),
         None, store.copy_env(handles), fn(tx, h) -> Result[rollup.Read[u64], store.Error] {
@@ -197,18 +242,11 @@ fn derived_reads(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), sto
     let owner = store.follower_owner(svc)?
     let mut dest = store.open(tasks, destination, c, r, settings())?
     let h = derived(mut dest, Migrate, sources, owner, c)?
-    idle(mut dest, c, "left", h[0], older.pos)
-    if let CatchingUp = read(dest, h) {} else {
-        fail("unpublished right source is visible")
-    }
-    idle(mut dest, c, "right", h[1], peer.pos)
+    publish_both(mut dest, c, h, older.pos, peer.pos)
     compare(dest, h, older, peer)
     let _ = write(mut a, x, b"cash", Some(10))
     let _ = write(mut a, x, b"held", None)
     let newer = snapshot(a, x)
-    let _ = write(mut b, y, b"cash", Some(8))
-    let _ = write(mut b, y, b"held", Some(2))
-    let final_b = snapshot(b, y)
     loop {
         match step(mut dest, "left") {
             Merging => break,
@@ -217,6 +255,10 @@ fn derived_reads(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), sto
         }
     }
     compare(dest, h, newer, peer)
+    // Right's source moves only now, so its image above is still `peer`.
+    let _ = write(mut b, y, b"cash", Some(8))
+    let _ = write(mut b, y, b"held", Some(2))
+    let final_b = snapshot(b, y)
     store.close(take dest)?
     let mut resumed = store.open(tasks, destination, c, r, settings())?
     let active = derived(mut resumed, Open, sources, owner, c)?
