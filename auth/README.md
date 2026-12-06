@@ -35,7 +35,9 @@ origin. Passkey relying parties require HTTPS.
 explicit cross-origin peers. On unsafe cookie-bearing requests, `auth.check_csrf`
 checks `Sec-Fetch-Site` and `Origin`, with an exact-origin fallback for browsers that
 omit Fetch Metadata. Use `auth.check_stream_csrf` for SSE and WebSockets and
-`auth.check_login_csrf` for unauthenticated form posts. `auth.validate_return_to`
+`auth.check_login_csrf` for unauthenticated or self-posting auth forms (which require a
+trusted `Origin` header and refuse missing `Origin`, `Origin: null` and cross-origin posts).
+`auth.validate_return_to`
 checks the destination against a relative-path or explicit origin policy.
 
 ## OIDC at the HTTP edge
@@ -213,11 +215,14 @@ RFC 9207 `iss` on the authorization response.
   authorization request's target as the return parameter.
 - `origin`: the `auth.OriginPolicy` that the consent form's POST must pass.
 - `code_ttl_ms` (at most 10 minutes), `consent_ttl_ms`, `refresh_ttl_ms` and `access_max_s`.
-- `client_ttl_ms` and `unused_clients_max` bound dynamic registration: a registered client that
-  completes no code exchange within `client_ttl_ms` (24 hours is a good default) ends and is
-  swept; while `unused_clients_max` (say 1024) such clients are live, `register` answers 429
-  with `Retry-After`. A client that completed an exchange is kept. Per-IP rate limiting of the
-  register path is the deployment edge's job.
+- `client_ttl_ms`, `unused_clients_max`, `unused_clients_per_source_max` and
+  `used_client_idle_ms` bound dynamic registration: a registered client that completes no code
+  exchange within `client_ttl_ms` (24 hours is a good default) ends and is swept; while
+  `unused_clients_max` (say 1024) such clients are live globally, or
+  `unused_clients_per_source_max` (0 defaults to 8) are live for the request's peer address,
+  `register` answers 429 with `Retry-After`. A used registered client with no live refresh
+  family and no use within `used_client_idle_ms` (0 defaults to 30 days) is swept the same way.
+  Static `Config.clients` are never swept.
 
 `oauth_server.mount(mut routes, server, handler)` adds the metadata, authorize (GET and POST),
 token and register routes. Only metadata, token and register answer CORS preflights. Route
@@ -238,7 +243,8 @@ functions cannot capture, so `handler` is the application's route function and c
   `Approve(app)` skips the user: any site can send a signed-in user's browser to the authorize
   URL, so a hook that approves at once hands that site a code. Return it only for clients the
   application trusts, such as its own first-party CLI, never for a dynamically registered
-  client. The page must POST `intent` (from `ask.intent`) and
+  client; recognise a trusted client by its `client_id` in `Config.clients`, never by
+  `client_name` or `redirect_uris`. The page must POST `intent` (from `ask.intent`) and
   `decision` (`approve` or `deny`) to the authorize path. The library checks the origin policy,
   the intent token and that the same principal decides. An intent is used once. A rendered
   page is served with `Referrer-Policy: same-origin`, so the browser sends the page's real
@@ -279,7 +285,9 @@ The library enforces the rest:
   the tables need no timer and stop growing. A refresh token goes at its own end. A family and
   the code that began it stay until the family's last token ends, so a revoked family is
   refused for as long as any of its tokens could be presented, and a replayed code still
-  revokes it. A registered client that never completes a code exchange is swept the same way.
+  revokes it. A registered client that never completes a code exchange, or a used registered
+  client with no live refresh family and no use within `used_client_idle_ms`, is swept the
+  same way; `Config.clients` are never swept.
 - Token and registration responses carry `Cache-Control: no-store` and `Pragma: no-cache`, and
   errors use RFC 6749 §5.2 bodies.
 

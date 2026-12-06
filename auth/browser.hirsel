@@ -9,8 +9,10 @@ pub opaque type BrowserOrigin: shareable + send {
 
 fn canonical_origin(value: String) -> Result[(String, bool, bool), Error] {
     let uri = std.uri.parse(value) ?=> |_| Rejected
-    if uri.path.start != uri.path.end || uri.userinfo != None || uri.query != None ||
-        uri.fragment != None {
+    if uri.path.start != uri.path.end
+        || uri.userinfo != None
+        || uri.query != None
+        || uri.fragment != None {
         return Error(Rejected)
     }
     let mut lower = string.from(value)
@@ -97,8 +99,10 @@ pub fn origin_policy(take primary: BrowserOrigin) -> OriginPolicy {
     OriginPolicy(primary: take primary, extra: list.new())
 }
 
-pub fn origin_policy_with(take primary: BrowserOrigin, take extra: List[BrowserOrigin]) ->
-    OriginPolicy {
+pub fn origin_policy_with(
+    take primary: BrowserOrigin,
+    take extra: List[BrowserOrigin],
+) -> OriginPolicy {
     OriginPolicy(primary: take primary, extra: take extra)
 }
 
@@ -147,10 +151,12 @@ fn origin_evidence(req: std.http.Request, policy: OriginPolicy) -> OriginEvidenc
     Foreign
 }
 
-fn request_evidence(req: std.http.Request, policy: OriginPolicy) -> Result[(OriginEvidence, Option[
-    String]), Error] {
-    if std.http.field_at(req, b"origin", 1) != None || std.http.field_at(req, b"sec-fetch-site",
-        1) != None {
+fn request_evidence(
+    req: std.http.Request,
+    policy: OriginPolicy,
+) -> Result[(OriginEvidence, Option[String]), Error] {
+    if std.http.field_at(req, b"origin", 1) != None
+        || std.http.field_at(req, b"sec-fetch-site", 1) != None {
         return Error(Rejected)
     }
     let origin = origin_evidence(req, policy)
@@ -184,12 +190,14 @@ pub fn check_csrf(req: std.http.Request, policy: OriginPolicy) -> Result[(), Err
     }
     let (origin, site) = request_evidence(req, policy)?
     let trusted = origin == Primary || origin == Extra
-    accepts(match site {
-        None => trusted,
-        Some("same-origin") => trusted || origin == Absent || origin == NullOrigin,
-        Some("none") => trusted,
-        Some(_) => origin == Extra,
-    })
+    accepts(
+        match site {
+            None => trusted,
+            Some("same-origin") => trusted || origin == Absent || origin == NullOrigin,
+            Some("none") => trusted,
+            Some(_) => origin == Extra,
+        },
+    )
 }
 
 /// WebSockets require an explicit origin. Cookie-bearing SSE also requires origin evidence.
@@ -201,28 +209,34 @@ pub fn check_stream_csrf(req: std.http.Request, policy: OriginPolicy) -> Result[
     let (origin, site) = request_evidence(req, policy)?
     let trusted = origin == Primary || origin == Extra
     if upgrade {
-        return accepts(match site {
-            None => trusted,
-            Some("same-origin") => trusted,
-            Some("same-site") => origin == Extra,
-            Some("cross-site") => origin == Extra,
-            Some(_) => false,
-        })
+        return accepts(
+            match site {
+                None => trusted,
+                Some("same-origin") => trusted,
+                Some("same-site") => origin == Extra,
+                Some("cross-site") => origin == Extra,
+                Some(_) => false,
+            },
+        )
     }
-    accepts(match site {
-        None => trusted,
-        Some("same-origin") => trusted || origin == Absent && std.http.method(req) == b"GET",
-        Some(_) => false,
-    })
+    accepts(
+        match site {
+            None => trusted,
+            Some("same-origin") => trusted || origin == Absent && std.http.method(req) == b"GET",
+            Some(_) => false,
+        },
+    )
 }
 
-/// Protects an unauthenticated login form even before the browser holds a session cookie.
+/// Protects an unauthenticated login or self-posting auth form even before the browser holds a
+/// session cookie. Requires a trusted `Origin` header (`Origin: null`, missing `Origin`, and
+/// cross-origin requests are refused).
 pub fn check_login_csrf(req: std.http.Request, policy: OriginPolicy) -> Result[(), Error] {
     let (origin, site) = request_evidence(req, policy)?
     if site == Some("same-site") || site == Some("cross-site") {
         return accepts(origin == Extra)
     }
-    accepts(origin == Absent || origin == Primary || origin == Extra)
+    accepts(origin == Primary || origin == Extra)
 }
 
 pub fn check_request(req: std.http.Request, origin: BrowserOrigin) -> Result[(), Error] {
@@ -246,8 +260,12 @@ pub fn return_to_relative_only() -> ReturnToPolicy {
 }
 
 pub fn return_to_with_origins(take origins: List[BrowserOrigin]) -> ReturnToPolicy {
-    ReturnToPolicy(allowed_origins: take origins, allowed_wildcard_bases: list.new(),
-        wildcard_secure: true, max_bytes: 1024)
+    ReturnToPolicy(
+        allowed_origins: take origins,
+        allowed_wildcard_bases: list.new(),
+        wildcard_secure: true,
+        max_bytes: 1024,
+    )
 }
 
 fn unsafe_redirect_byte(byte: u8) -> bool {
@@ -298,8 +316,8 @@ pub fn validate_return_to(raw: String, policy: ReturnToPolicy) -> Result[String,
         return Error(Rejected)
     }
     let actual_port = std.uri.port_number(target, uri)
-    if secure != policy.wildcard_secure || (secure && actual_port != None && actual_port != Some(
-        443)) {
+    if secure != policy.wildcard_secure
+        || (secure && actual_port != None && actual_port != Some(443)) {
         return Error(Rejected)
     }
     let mut name = string.from(string.slice(target, host.start, host.end))

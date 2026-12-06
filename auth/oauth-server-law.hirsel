@@ -220,12 +220,10 @@ fn oa_route(
     )
 }
 
-fn oa_serve(take args: (Listener, Clock, Tasks, OaState, Receiver[u64])) waits {
-    let (take listener, c, tasks, take state, take stop) = take args
+fn oa_serve(take args: (List[Listener], Clock, Tasks, OaState, Receiver[u64])) waits {
+    let (take sockets, c, tasks, take state, take stop) = take args
     let mut routes: std.router.Builder[OaState] = std.router.builder()
     result.unwrap(oauth_server.mount(mut routes, state.server, oa_route))
-    let mut sockets: List[Listener] = list.with_capacity(1)
-    list.push(mut sockets, take listener)
     let (errors, _) = provide.stderr(bytes 0, None)
     let make: scoped[view] fn() -> OaState = fn() -> OaState {
         OaState(
@@ -253,6 +251,7 @@ type OaRig {
     net: Net,
     real: Clock,
     addr: Addr,
+    peer_b: Addr,
     issuer: String,
     stop: Sender[u64],
     calls: Sender[OaCall],
@@ -271,7 +270,26 @@ fn oa_verifier(issuer: String, audience: String, c: Clock) -> jwtbind.PublicVeri
 }
 
 fn oa_start(n: Net, real: Clock, c: Clock, tasks: Tasks, r: Random) -> OaRig waits {
+    oa_start_with(n, real, c, tasks, r, OA_UNUSED_MAX, 0, 3600000, 0)
+}
+
+fn oa_start_with(
+    n: Net,
+    real: Clock,
+    c: Clock,
+    tasks: Tasks,
+    r: Random,
+    unused_max: u64,
+    per_source_max: u64,
+    refresh_ttl_ms: u64,
+    used_client_idle_ms: u64,
+) -> OaRig waits {
     let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 16))
+    let ip_b = result.unwrap(std.net.parse_ip("::1"))
+    let (take listener_b, peer_b) = result.unwrap(host.listen(n, Addr(ip: ip_b, port: 0), 16))
+    let mut sockets: List[Listener] = list.with_capacity(2)
+    list.push(mut sockets, take listener)
+    list.push(mut sockets, take listener_b)
     let mut issuer = string.from("http://127.0.0.1:")
     std.string.push_uint(mut issuer, int.widen(addr.port), 10, 0, '0')
     let cfg = oauth_server.Config(
@@ -294,10 +312,12 @@ fn oa_start(n: Net, real: Clock, c: Clock, tasks: Tasks, r: Random) -> OaRig wai
         origin: auth.origin_policy(result.unwrap(auth.browser_origin_loopback(issuer))),
         code_ttl_ms: OA_CODE_TTL,
         consent_ttl_ms: 300000,
-        refresh_ttl_ms: 3600000,
+        refresh_ttl_ms: refresh_ttl_ms,
         access_max_s: 600,
         client_ttl_ms: OA_CLIENT_TTL,
-        unused_clients_max: OA_UNUSED_MAX,
+        unused_clients_max: unused_max,
+        unused_clients_per_source_max: per_source_max,
+        used_client_idle_ms: used_client_idle_ms,
     )
     let server = match oauth_server.server(take cfg) {
         Ok(take s) => take s,
@@ -317,13 +337,14 @@ fn oa_start(n: Net, real: Clock, c: Clock, tasks: Tasks, r: Random) -> OaRig wai
     let serving = task.spawn(
         tasks,
         bytes 33554432,
-        (take listener, real, tasks, take state, take ending),
+        (take sockets, real, tasks, take state, take ending),
         oa_serve,
     )
     OaRig(
         net: n,
         real: real,
         addr: addr,
+        peer_b: peer_b,
         issuer: clone(issuer),
         stop: take stop,
         calls: take rows,
@@ -366,6 +387,17 @@ fn oa_http(
     headers: List[(String, String)],
     body: String,
 ) -> (std.http_client.ResponseHead, String) waits {
+    oa_http_at(rig, rig.addr, method, target, headers, body)
+}
+
+fn oa_http_at(
+    rig: OaRig,
+    addr: Addr,
+    method: String,
+    target: String,
+    headers: List[(String, String)],
+    body: String,
+) -> (std.http_client.ResponseHead, String) waits {
     let mut fields: List[std.http_client.Header] = list.new()
     let mut typed = false
     for (k, v) in headers {
@@ -396,7 +428,7 @@ fn oa_http(
     let mut client = result
         .unwrap(std.http_client.dial(
         rig.net,
-        rig.addr,
+        addr,
         "localhost",
         rig.real,
         request,
@@ -606,8 +638,13 @@ fn oa_approve_now(
 
 /// A dynamic registration of a client redirecting to https://app.example/cb.
 fn oa_register(rig: OaRig) -> (std.http_client.ResponseHead, String) waits {
-    oa_http(
+    oa_register_at(rig, rig.addr)
+}
+
+fn oa_register_at(rig: OaRig, addr: Addr) -> (std.http_client.ResponseHead, String) waits {
+    oa_http_at(
         rig,
+        addr,
         "POST",
         "/oauth/register",
         [("Content-Type", "application/json")],
@@ -1070,6 +1107,19 @@ fn law_oauth_consent_post_needs_same_origin_and_its_own_intent(
     let approve = oa_form([("intent", clone(intent)), ("decision", "approve")])
     let (nulled, _) = oa_http(rig, "POST", "/oauth/authorize", oa_posting("alice", "null"), approve)
     assert(std.http_client.status(nulled) == 403)
+    let (no_origin, _) = oa_http(rig, "POST", "/oauth/authorize", oa_as("alice"), approve)
+    assert(std.http_client.status(no_origin) == 403)
+    let (
+        no_origin_same_site,
+        _,
+    ) = oa_http(
+        rig,
+        "POST",
+        "/oauth/authorize",
+        [("X-Law-Principal", "alice"), ("Sec-Fetch-Site", "same-origin")],
+        approve,
+    )
+    assert(std.http_client.status(no_origin_same_site) == 403)
     let (
         cross,
         _,
@@ -1473,7 +1523,7 @@ fn law_oauth_a_redeem_refusal_commits_none_of_its_writes_and_ends_the_grant(
 /// bug: Every registration is a permanent row, so an unauthenticated loop grows the Store
 /// without bound; or a client that did complete an exchange is swept with the unused ones.
 /// oracle: The rig's cap is OA_UNUSED_MAX (4) and its client TTL 24 h; hand-derived row counts
-/// are 4 clients, their 4 queued ends and the one unused-count row.
+/// are 4 clients, their 4 queued ends, the global unused-count row and the per-source row.
 @test
 fn law_oauth_unused_registrations_expire_and_are_capped(
     n: Net,
@@ -1494,7 +1544,7 @@ fn law_oauth_unused_registrations_expire_and_are_capped(
     let (full, _) = oa_register(rig)
     assert(std.http_client.status(full) == 429)
     assert(oa_header(full, b"Retry-After") == Some("60"))
-    assert(oa_rows(rig) == 9)
+    assert(oa_rows(rig) == 10)
     clock.set_wall(mut hand, OA_START_MS + OA_CLIENT_TTL - 1)
     let (still, _) = oa_register(rig)
     assert(std.http_client.status(still) == 429)
@@ -1515,6 +1565,173 @@ fn law_oauth_unused_registrations_expire_and_are_capped(
     let kept = oa_authorize_target(client, "https://app.example/cb", "S256", OA_MCP)
     let (page, _) = oa_http(rig, "GET", kept, oa_as("alice"), "")
     assert(std.http_client.status(page) == 200)
+    oa_end(take rig)
+    Ok(())
+}
+
+/// bug: Dynamic registration only enforces a global unused-client cap, so one source peer can
+/// fill the global budget and starve every other peer.
+/// oracle: With global unused_clients_max=16 and per-source default (8), peer A (127.0.0.1)
+/// registers 8 clients and gets 429 with Retry-After on the 9th, while peer B (::1)
+/// still registers; completing an exchange for one of peer A's clients frees a slot for A.
+@test
+fn law_oauth_per_source_dcr_budget_caps_one_peer_without_blocking_another(
+    n: Net,
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), ()] waits {
+    let (c, _hand) = oa_clock()
+    let rig = oa_start_with(n, real, c, tasks, r, 16, 0, 3600000, 0)
+    let (first_head, first_body) = oa_register_at(rig, rig.addr)
+    assert(std.http_client.status(first_head) == 201)
+    let first_client = option.unwrap(oa_json(first_body, "/client_id"))
+    for _ in 1u64 .. oauth_server.DEFAULT_UNUSED_CLIENTS_PER_SOURCE_MAX {
+        let (ok, _) = oa_register_at(rig, rig.addr)
+        assert(std.http_client.status(ok) == 201)
+    }
+    let (capped, _) = oa_register_at(rig, rig.addr)
+    assert(std.http_client.status(capped) == 429)
+    assert(oa_header(capped, b"Retry-After") == Some("60"))
+    let (peer_b, _) = oa_register_at(rig, rig.peer_b)
+    assert(std.http_client.status(peer_b) == 201)
+    let code = oa_code(rig, "alice", first_client, "https://app.example/cb", OA_MCP)
+    let (
+        issued,
+        _,
+    ) = oa_exchange(rig, code, first_client, "https://app.example/cb", OA_VERIFIER, None)
+    assert(std.http_client.status(issued) == 200)
+    let (reopened, _) = oa_register_at(rig, rig.addr)
+    assert(std.http_client.status(reopened) == 201)
+    let (capped_again, _) = oa_register_at(rig, rig.addr)
+    assert(std.http_client.status(capped_again) == 429)
+    oa_end(take rig)
+    Ok(())
+}
+
+/// bug: A used DCR client lives forever even after all its refresh families have ended and it
+/// has sat idle past used_client_idle_ms; or a client with a live refresh family or a static
+/// Config.clients entry is mistakenly swept.
+/// oracle: With refresh_ttl_ms=2h and used_client_idle_ms=1h, client A (family revoked) is
+/// kept at 1h-1ms and swept at 1h; client B (live family until 2h) stays live at 1h and is
+/// swept after its family ends at 2h; static OA_CLI is never swept.
+@test
+fn law_oauth_idle_used_client_is_swept_unless_family_lives_or_static(
+    n: Net,
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), ()] waits {
+    let (c, take wall) = oa_clock()
+    let mut hand = take wall
+    let idle_ms = 3600000u64
+    let refresh_ms = 7200000u64
+    let rig = oa_start_with(n, real, c, tasks, r, OA_UNUSED_MAX, 0, refresh_ms, idle_ms)
+    let (reg_a, body_a) = oa_register(rig)
+    assert(std.http_client.status(reg_a) == 201)
+    let client_a = option.unwrap(oa_json(body_a, "/client_id"))
+    let code_a = oa_code(rig, "alice", client_a, "https://app.example/cb", OA_MCP)
+    let (
+        ex_a,
+        grant_a,
+    ) = oa_exchange(rig, code_a, client_a, "https://app.example/cb", OA_VERIFIER, None)
+    assert(std.http_client.status(ex_a) == 200)
+    // End client A's refresh family by replaying a rotated token.
+    let tok_a1 = option.unwrap(oa_json(grant_a, "/refresh_token"))
+    let (rot_a, _) = oa_refresh(rig, tok_a1, client_a)
+    assert(std.http_client.status(rot_a) == 200)
+    assert(oa_refused(oa_refresh(rig, tok_a1, client_a), "invalid_grant"))
+    // Client B keeps its refresh family live past idle_ms.
+    let (reg_b, body_b) = oa_register(rig)
+    assert(std.http_client.status(reg_b) == 201)
+    let client_b = option.unwrap(oa_json(body_b, "/client_id"))
+    let code_b = oa_code(rig, "bob", client_b, "https://app.example/cb", OA_MCP)
+    let (
+        ex_b,
+        grant_b,
+    ) = oa_exchange(rig, code_b, client_b, "https://app.example/cb", OA_VERIFIER, None)
+    assert(std.http_client.status(ex_b) == 200)
+    let tok_b = option.unwrap(oa_json(grant_b, "/refresh_token"))
+    // Just before idle_ms: client A is still live.
+    clock.set_wall(mut hand, OA_START_MS + idle_ms - 1)
+    oa_sweep(rig)
+    let (
+        a_before,
+        _,
+    ) = oa_http(
+        rig,
+        "GET",
+        oa_authorize_target(client_a, "https://app.example/cb", "S256", OA_MCP),
+        oa_as("alice"),
+        "",
+    )
+    assert(std.http_client.status(a_before) == 200)
+    // At idle_ms: client A is swept, client B (live family) and static OA_CLI survive.
+    clock.set_wall(mut hand, OA_START_MS + idle_ms)
+    oa_sweep(rig)
+    oa_sweep(rig)
+    let (
+        a_after,
+        _,
+    ) = oa_http(
+        rig,
+        "GET",
+        oa_authorize_target(client_a, "https://app.example/cb", "S256", OA_MCP),
+        oa_as("alice"),
+        "",
+    )
+    assert(std.http_client.status(a_after) == 400)
+    let (
+        b_live,
+        _,
+    ) = oa_http(
+        rig,
+        "GET",
+        oa_authorize_target(client_b, "https://app.example/cb", "S256", OA_MCP),
+        oa_as("bob"),
+        "",
+    )
+    assert(std.http_client.status(b_live) == 200)
+    let (
+        cli_live,
+        _,
+    ) = oa_http(
+        rig,
+        "GET",
+        oa_authorize_target(OA_CLI, OA_CLI_REDIRECT, "S256", OA_MCP),
+        oa_as("alice"),
+        "",
+    )
+    assert(std.http_client.status(cli_live) == 200)
+    // Past client B's family end: client B is swept, static OA_CLI still survives, 0 rows left.
+    clock.set_wall(mut hand, OA_START_MS + refresh_ms)
+    oa_sweep(rig)
+    oa_sweep(rig)
+    let (
+        b_after,
+        _,
+    ) = oa_http(
+        rig,
+        "GET",
+        oa_authorize_target(client_b, "https://app.example/cb", "S256", OA_MCP),
+        oa_as("bob"),
+        "",
+    )
+    assert(std.http_client.status(b_after) == 400)
+    assert(oa_refused(oa_refresh(rig, tok_b, client_b), "invalid_grant"))
+    oa_sweep(rig)
+    assert(oa_rows(rig) == 0)
+    let (
+        cli_still,
+        _,
+    ) = oa_http(
+        rig,
+        "GET",
+        oa_authorize_target(OA_CLI, OA_CLI_REDIRECT, "S256", OA_MCP),
+        oa_as("alice"),
+        "",
+    )
+    assert(std.http_client.status(cli_still) == 200)
     oa_end(take rig)
     Ok(())
 }

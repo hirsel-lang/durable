@@ -37,6 +37,12 @@ pub const APP_MAX: u64 = 256
 /// Seconds a registration refused for the unused-client cap is told to wait.
 const FULL_RETRY_S: u64 = 60
 
+/// Default live unused registrations admitted per source peer.
+pub const DEFAULT_UNUSED_CLIENTS_PER_SOURCE_MAX: u64 = 8
+
+/// Default idle time before a used registered client with no live family is swept (30 days).
+pub const DEFAULT_USED_CLIENT_IDLE_MS: u64 = 2592000000
+
 const METADATA_PREFIX: String = "/.well-known/oauth-authorization-server"
 
 /// A public client: a static entry in Config, or one RFC 7591 registered.
@@ -56,7 +62,11 @@ pub type Client: codec + shareable + send {
 /// receives the authorization request's target in `return_to_param`. `origin` is the
 /// browser policy the consent POST is checked against. A registered client that completes no
 /// code exchange within `client_ttl_ms` (24 h is a good default) ends and is swept; while
-/// `unused_clients_max` (say 1024) such clients are live, registration answers 429.
+/// `unused_clients_max` (say 1024) such clients are live globally, or
+/// `unused_clients_per_source_max` (0 defaults to 8) are live for the request's peer address,
+/// registration answers 429. A used registered client with no live refresh family and no use
+/// within `used_client_idle_ms` (0 defaults to 30 days) is swept the same way; `clients` are
+/// never swept.
 pub type Config: shareable + send {
     issuer: String,
     authorize_path: String,
@@ -73,7 +83,9 @@ pub type Config: shareable + send {
     refresh_ttl_ms: u64,
     access_max_s: u64,
     client_ttl_ms: u64,
-    unused_clients_max: u64
+    unused_clients_max: u64,
+    unused_clients_per_source_max: u64,
+    used_client_idle_ms: u64
 }
 
 pub type ConfigError: send =
@@ -134,7 +146,9 @@ pub type ConsentAsk: send {
 ///
 /// `Approve(app)` approves at once, with no page and no check of the user's intent: any site
 /// can send a signed-in user's browser to the authorize URL. Return it only for a client the
-/// app trusts, such as its own first-party CLI, and never for a dynamically registered one.
+/// app trusts, such as its own first-party CLI, and never for a dynamically registered one;
+/// recognise a trusted client by its `client_id` in `Config.clients`, never by `client_name`
+/// or `redirect_uris`.
 ///
 /// The library never reads `app`. Over APP_MAX bytes gets a 500 page and no code.
 pub type Consent: send = Render(std.http.Response, Bytes) | Approve(Bytes) | Deny
@@ -190,6 +204,7 @@ type RefreshRow: codec + send {
 /// A refresh-token family, keyed by the code that began it. `ends_at_ms` is the latest end of
 /// any token issued in it, so the family and its code outlive every token it issued.
 type FamilyRow: codec + send {
+    client_id: String,
     revoked: bool,
     ends_at_ms: u64
 }
@@ -207,10 +222,16 @@ const DUE_FAMILY: u8 = 3
 const DUE_CLIENT: u8 = 4
 
 /// A registered client. `unused_until_ms` is when it ends unless it completes a code exchange
-/// first; 0 once it has, and then it is kept.
+/// first; 0 once it has, after which `idle_until_ms` bounds how long it stays with no live
+/// refresh family (`live_families == 0`). `due_at_ms` is its queued `oauth.due` timestamp, or 0
+/// when no sweep entry is queued.
 type ClientRow: codec + send {
     client: Client,
-    unused_until_ms: u64
+    source: String,
+    unused_until_ms: u64,
+    idle_until_ms: u64,
+    live_families: u64,
+    due_at_ms: u64
 }
 
 // The key of the one row in `oauth.unused`, the count of live registered clients that have
@@ -247,8 +268,10 @@ type Opening: codec + send {
 
 type Enrollment: codec + send {
     client: Client,
+    source: String,
     ttl_ms: u64,
-    unused_max: u64
+    unused_max: u64,
+    per_source_max: u64
 }
 
 type Decision: codec + send {
@@ -272,6 +295,7 @@ type CodeExchange: codec + send {
     refresh_id: String,
     refresh_digest: Bytes,
     refresh_ttl_ms: u64,
+    used_client_idle_ms: u64,
     access_max_s: u64
 }
 
@@ -284,6 +308,7 @@ type RefreshRotation: codec + send {
     next_id: String,
     next_digest: Bytes,
     refresh_ttl_ms: u64,
+    used_client_idle_ms: u64,
     access_max_s: u64
 }
 
@@ -694,22 +719,29 @@ pub fn server(take cfg: Config) -> Result[Server, ConfigError] {
         || cfg.unused_clients_max == 0 {
         return Error(BadLifetime)
     }
+    let mut resolved = take cfg
+    if resolved.unused_clients_per_source_max == 0 {
+        resolved.unused_clients_per_source_max = DEFAULT_UNUSED_CLIENTS_PER_SOURCE_MAX
+    }
+    if resolved.used_client_idle_ms == 0 {
+        resolved.used_client_idle_ms = DEFAULT_USED_CLIENT_IDLE_MS
+    }
     let mut doc = string.from("{\"issuer\":")
-    std.json.push_quoted(mut doc, cfg.issuer)
-    push_endpoint(mut doc, origin, "authorization_endpoint", cfg.authorize_path)
-    push_endpoint(mut doc, origin, "token_endpoint", cfg.token_path)
-    push_endpoint(mut doc, origin, "registration_endpoint", cfg.register_path)
+    std.json.push_quoted(mut doc, resolved.issuer)
+    push_endpoint(mut doc, origin, "authorization_endpoint", resolved.authorize_path)
+    push_endpoint(mut doc, origin, "token_endpoint", resolved.token_path)
+    push_endpoint(mut doc, origin, "registration_endpoint", resolved.register_path)
     string.push(mut doc, ",\"response_types_supported\":[\"code\"]")
     string.push(mut doc, ",\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"]")
     string.push(mut doc, ",\"token_endpoint_auth_methods_supported\":[\"none\"]")
     string.push(mut doc, ",\"code_challenge_methods_supported\":[\"S256\"]")
-    if list.len(cfg.scopes) != 0 {
+    if list.len(resolved.scopes) != 0 {
         string.push(mut doc, ",\"scopes_supported\":")
-        push_strings(mut doc, cfg.scopes)
+        push_strings(mut doc, resolved.scopes)
     }
     string.push(mut doc, ",\"authorization_response_iss_parameter_supported\":true}")
     Ok(Server(
-        cfg: take cfg,
+        cfg: take resolved,
         origin: take origin,
         metadata_path: take well_known,
         metadata: take doc,
@@ -973,7 +1005,7 @@ pub fn serve(
         if method == b"OPTIONS" {
             return preflight()
         }
-        return register(scratch, mut body, s, random, run)
+        return register(req, scratch, mut body, s, random, run)
     }
     std.http.empty_reply(404, false)
 }
@@ -1290,6 +1322,7 @@ fn token_endpoint(
                 refresh_id: clone(refresh_id),
                 refresh_digest: clone(refresh_digest),
                 refresh_ttl_ms: s.cfg.refresh_ttl_ms,
+                used_client_idle_ms: s.cfg.used_client_idle_ms,
                 access_max_s: s.cfg.access_max_s,
             ))
         } else if g == "refresh_token" {
@@ -1308,6 +1341,7 @@ fn token_endpoint(
                 next_id: clone(refresh_id),
                 next_digest: clone(refresh_digest),
                 refresh_ttl_ms: s.cfg.refresh_ttl_ms,
+                used_client_idle_ms: s.cfg.used_client_idle_ms,
                 access_max_s: s.cfg.access_max_s,
             ))
         } else {
@@ -1396,7 +1430,19 @@ fn listed[in a](x: std.json.ObjectIndex[in a], name: String, allowed: List[Strin
     true
 }
 
+fn source_key(req: std.http.Request) -> String {
+    match std.http.transport_peer(req) {
+        IpPeer(ip) => {
+            let mut out = string.from("ip:")
+            std.net.push_ip(mut out, std.net.unmap_v4(ip))
+            take out
+        },
+        UnixPeer => string.from("unix"),
+    }
+}
+
 fn register(
+    req: std.http.Request,
     scratch: Region,
     mut body: std.http.Responder,
     s: Server,
@@ -1467,8 +1513,10 @@ fn register(
     )
     let issued = match run(EnrollClient(Enrollment(
         client: clone(client),
+        source: source_key(req),
         ttl_ms: s.cfg.client_ttl_ms,
         unused_max: s.cfg.unused_clients_max,
+        per_source_max: s.cfg.unused_clients_per_source_max,
     ))) {
         Ok(ClientEnrolled(at)) => at,
         Ok(RegistrationFull) => {
@@ -1521,7 +1569,7 @@ pub fn apply(
     match step {
         FindClient(id) => Ok(ClientFound(
             match store.fetch(tx, t.clients, id) ?=> |_| Unavailable {
-                Some(row) => if row.unused_until_ms == 0 || now < row.unused_until_ms {
+                Some(row) => if client_live(row, now) {
                     Some(clone(row.client))
                 } else {
                     None
@@ -1530,8 +1578,10 @@ pub fn apply(
             },
         )),
         EnrollClient(e) => {
-            let unused = unused_count(tx, t) ?=> |_| Unavailable
-            if unused >= e.unused_max {
+            let unused = unused_count(tx, t, UNUSED_KEY) ?=> |_| Unavailable
+            let src_key = source_unused_key(e.source)
+            let src_unused = unused_count(tx, t, src_key) ?=> |_| Unavailable
+            if unused >= e.unused_max || src_unused >= e.per_source_max {
                 return Ok(RegistrationFull)
             }
             if let Some(_) = store.fetch(tx, t.clients, e.client.client_id) ?=> |_| Unavailable {
@@ -1546,10 +1596,18 @@ pub fn apply(
                 mut tx,
                 t.clients,
                 e.client.client_id,
-                ClientRow(client: take client, unused_until_ms: end),
+                ClientRow(
+                    client: take client,
+                    source: clone(e.source),
+                    unused_until_ms: end,
+                    idle_until_ms: 0,
+                    live_families: 0,
+                    due_at_ms: end,
+                ),
             )
                 ?=> |_| Unavailable
-            set_unused(mut tx, t, unused + 1) ?=> |_| Unavailable
+            set_unused(mut tx, t, UNUSED_KEY, unused + 1) ?=> |_| Unavailable
+            set_unused(mut tx, t, src_key, src_unused + 1) ?=> |_| Unavailable
             queue(mut tx, t, end, DUE_CLIENT, e.client.client_id) ?=> |_| Unavailable
             Ok(ClientEnrolled(now / 1000))
         },
@@ -1674,9 +1732,7 @@ fn exchange_tx(
     if row.used {
         // A replayed code revokes the refresh tokens its first exchange issued, if it had one.
         if let Some(family) = store.fetch(tx, t.families, e.id) ?=> |_| Unavailable {
-            let mut revoked = clone(family)
-            revoked.revoked = true
-            store.put(mut tx, t.families, e.id, revoked) ?=> |_| Unavailable
+            revoke_family(mut tx, t, e.id, family, now) ?=> |_| Unavailable
         }
         return Ok(TokenRefused(InvalidGrant))
     }
@@ -1695,18 +1751,17 @@ fn exchange_tx(
             return Ok(TokenRefused(InvalidTarget))
         }
     }
-    // A registered client still unused, which only a completed exchange keeps.
-    let mut unused_client: Option[ClientRow] = None
+    // A registered client must still be live; completing an exchange marks it used and extends
+    // its idle window.
+    let mut registered_client: Option[ClientRow] = None
     if e.registered {
         let Some(client) = store.fetch(tx, t.clients, e.client_id) ?=> |_| Unavailable else {
             return Ok(TokenRefused(InvalidGrant))
         }
-        if client.unused_until_ms != 0 {
-            if now >= client.unused_until_ms {
-                return Ok(TokenRefused(InvalidGrant))
-            }
-            unused_client = Some(clone(client))
+        if !client_live(client, now) {
+            return Ok(TokenRefused(InvalidGrant))
         }
+        registered_client = Some(clone(client))
     }
     let Some(
         minted,
@@ -1727,20 +1782,45 @@ fn exchange_tx(
         // The refusal commits the spent code and none of `redeem`'s table writes.
         return Ok(TokenRefused(InvalidGrant))
     }
-    if let Some(client) = unused_client {
-        let mut used = clone(client)
-        used.unused_until_ms = 0
-        store.put(mut tx, t.clients, e.client_id, used) ?=> |_| Unavailable
-        let unused = unused_count(tx, t) ?=> |_| Unavailable
-        set_unused(mut tx, t, unused - 1) ?=> |_| Unavailable
-    }
     let Some(end) = int.checked_add(now, e.refresh_ttl_ms) else {
         return Error(Rejected)
     }
     if let Some(_) = store.fetch(tx, t.refresh, e.refresh_id) ?=> |_| Unavailable {
         return Error(Rejected)
     }
-    store.put(mut tx, t.families, e.id, FamilyRow(revoked: false, ends_at_ms: end))
+    if let Some(client) = registered_client {
+        let Some(idle_end) = int.checked_add(now, e.used_client_idle_ms) else {
+            return Error(Rejected)
+        }
+        let mut updated = clone(client)
+        if updated.unused_until_ms != 0 {
+            let source = clone(updated.source)
+            drop_unused(mut tx, t, source) ?=> |_| Unavailable
+            updated.unused_until_ms = 0
+            updated.source = string.new()
+        }
+        updated.idle_until_ms = order.max(updated.idle_until_ms, idle_end)
+        updated.live_families = updated.live_families + 1
+        if updated.due_at_ms == 0 || updated.idle_until_ms < updated.due_at_ms {
+            if updated.due_at_ms != 0 {
+                let _ = store.delete(
+                    mut tx,
+                    t.due,
+                    Due(at_ms: updated.due_at_ms, kind: DUE_CLIENT, id: clone(e.client_id)),
+                )
+                    ?=> |_| Unavailable
+            }
+            queue(mut tx, t, updated.idle_until_ms, DUE_CLIENT, e.client_id) ?=> |_| Unavailable
+            updated.due_at_ms = updated.idle_until_ms
+        }
+        store.put(mut tx, t.clients, e.client_id, updated) ?=> |_| Unavailable
+    }
+    store.put(
+        mut tx,
+        t.families,
+        e.id,
+        FamilyRow(client_id: clone(e.client_id), revoked: false, ends_at_ms: end),
+    )
         ?=> |_| Unavailable
     queue(mut tx, t, end, DUE_FAMILY, e.id) ?=> |_| Unavailable
     queue(mut tx, t, end, DUE_REFRESH, e.refresh_id) ?=> |_| Unavailable
@@ -1791,9 +1871,7 @@ fn rotate_tx(
     }
     if row.rotated {
         // A rotated token presented again revokes its whole family.
-        let mut revoked = clone(family)
-        revoked.revoked = true
-        store.put(mut tx, t.families, row.family, revoked) ?=> |_| Unavailable
+        revoke_family(mut tx, t, row.family, family, now) ?=> |_| Unavailable
         return Ok(TokenRefused(InvalidGrant))
     }
     if now >= row.expires_at_ms || row.client_id != r.client_id {
@@ -1830,9 +1908,7 @@ fn rotate_tx(
         r.access_max_s,
     )? else {
         // The refusal commits the family's end and none of `redeem`'s table writes.
-        let mut ended = clone(family)
-        ended.revoked = true
-        store.put(mut tx, t.families, row.family, ended) ?=> |_| Unavailable
+        revoke_family(mut tx, t, row.family, family, now) ?=> |_| Unavailable
         return Ok(TokenRefused(InvalidGrant))
     }
     let Some(end) = int.checked_add(now, r.refresh_ttl_ms) else {
@@ -1840,6 +1916,14 @@ fn rotate_tx(
     }
     if let Some(_) = store.fetch(tx, t.refresh, r.next_id) ?=> |_| Unavailable {
         return Error(Rejected)
+    }
+    if let Some(client) = store.fetch(tx, t.clients, row.client_id) ?=> |_| Unavailable {
+        let Some(idle_end) = int.checked_add(now, r.used_client_idle_ms) else {
+            return Error(Rejected)
+        }
+        let mut updated = clone(client)
+        updated.idle_until_ms = order.max(updated.idle_until_ms, idle_end)
+        store.put(mut tx, t.clients, row.client_id, updated) ?=> |_| Unavailable
     }
     let mut old = clone(row)
     old.rotated = true
@@ -1878,32 +1962,114 @@ fn rotate_tx(
 
 // The sweep.
 
-fn unused_count(tx: store.Tx, t: Tables) -> Result[u64, store.Error] {
-    match store.fetch(tx, t.unused, UNUSED_KEY)? {
+fn source_unused_key(source: String) -> String {
+    let mut key = string.from("source:")
+    string.push(mut key, source)
+    take key
+}
+
+fn client_live(row: ClientRow, now: u64) -> bool {
+    if row.unused_until_ms != 0 {
+        return now < row.unused_until_ms
+    }
+    row.live_families != 0 || now < row.idle_until_ms
+}
+
+fn unused_count(tx: store.Tx, t: Tables, key: String) -> Result[u64, store.Error] {
+    match store.fetch(tx, t.unused, key)? {
         Some(n) => Ok(n),
         None => Ok(0),
     }
 }
 
-fn set_unused(mut tx: store.Tx, t: Tables, n: u64) -> Result[(), store.Error] {
+fn set_unused(mut tx: store.Tx, t: Tables, key: String, n: u64) -> Result[(), store.Error] {
     if n == 0 {
-        let _ = store.delete(mut tx, t.unused, UNUSED_KEY)?
+        let _ = store.delete(mut tx, t.unused, key)?
         return Ok(())
     }
-    store.put(mut tx, t.unused, UNUSED_KEY, n)
+    store.put(mut tx, t.unused, key, n)
 }
 
-/// Deletes a registered client that ended unused; one that completed an exchange is kept.
-fn end_client(mut tx: store.Tx, t: Tables, id: String) -> Result[(), store.Error] {
+fn drop_unused(mut tx: store.Tx, t: Tables, source: String) -> Result[(), store.Error] {
+    let unused = unused_count(tx, t, UNUSED_KEY)?
+    if unused > 0 {
+        set_unused(mut tx, t, UNUSED_KEY, unused - 1)?
+    }
+    if source != "" {
+        let key = source_unused_key(source)
+        let per = unused_count(tx, t, key)?
+        if per > 0 {
+            set_unused(mut tx, t, key, per - 1)?
+        }
+    }
+    Ok(())
+}
+
+fn release_client_family(
+    mut tx: store.Tx,
+    t: Tables,
+    client_id: String,
+    now: u64,
+) -> Result[(), store.Error] {
+    let Some(row) = store.fetch(tx, t.clients, client_id)? else {
+        return Ok(())
+    }
+    let mut updated = clone(row)
+    if updated.live_families > 0 {
+        updated.live_families = updated.live_families - 1
+    }
+    if updated.live_families == 0 && updated.unused_until_ms == 0 && updated.due_at_ms == 0 {
+        let at = order.max(now, updated.idle_until_ms)
+        queue(mut tx, t, at, DUE_CLIENT, client_id)?
+        updated.due_at_ms = at
+    }
+    store.put(mut tx, t.clients, client_id, updated)
+}
+
+fn revoke_family(
+    mut tx: store.Tx,
+    t: Tables,
+    family_id: String,
+    family: FamilyRow,
+    now: u64,
+) -> Result[(), store.Error] {
+    if family.revoked {
+        return Ok(())
+    }
+    let mut revoked = clone(family)
+    revoked.revoked = true
+    store.put(mut tx, t.families, family_id, revoked)?
+    release_client_family(mut tx, t, family.client_id, now)
+}
+
+/// Deletes a registered client that ended unused or sat idle with no live refresh family.
+fn end_client(mut tx: store.Tx, t: Tables, id: String, now: u64) -> Result[(), store.Error] {
     let Some(row) = store.fetch(tx, t.clients, id)? else {
         return Ok(())
     }
-    if row.unused_until_ms == 0 {
-        return Ok(())
+    if row.unused_until_ms != 0 {
+        if now < row.unused_until_ms {
+            queue(mut tx, t, row.unused_until_ms, DUE_CLIENT, id)?
+            let mut kept = clone(row)
+            kept.due_at_ms = row.unused_until_ms
+            return store.put(mut tx, t.clients, id, kept)
+        }
+        let _ = store.delete(mut tx, t.clients, id)?
+        return drop_unused(mut tx, t, row.source)
+    }
+    if row.live_families != 0 {
+        let mut kept = clone(row)
+        kept.due_at_ms = 0
+        return store.put(mut tx, t.clients, id, kept)
+    }
+    if now < row.idle_until_ms {
+        queue(mut tx, t, row.idle_until_ms, DUE_CLIENT, id)?
+        let mut kept = clone(row)
+        kept.due_at_ms = row.idle_until_ms
+        return store.put(mut tx, t.clients, id, kept)
     }
     let _ = store.delete(mut tx, t.clients, id)?
-    let unused = unused_count(tx, t)?
-    set_unused(mut tx, t, unused - 1)
+    Ok(())
 }
 
 fn queue(mut tx: store.Tx, t: Tables, at_ms: u64, kind: u8, id: String) -> Result[(), store.Error] {
@@ -1950,17 +2116,24 @@ fn sweep(mut tx: store.Tx, t: Tables, now: u64) -> Result[(), store.Error] {
             continue
         }
         if due.kind == DUE_CLIENT {
-            end_client(mut tx, t, due.id)?
+            end_client(mut tx, t, due.id, now)?
+            continue
+        }
+        if due.kind == DUE_FAMILY {
+            if let Some(family) = store.fetch(tx, t.families, due.id)? {
+                let _ = store.delete(mut tx, t.families, due.id)?
+                if !family.revoked {
+                    release_client_family(mut tx, t, family.client_id, now)?
+                }
+            }
             continue
         }
         let _ = if due.kind == DUE_CONSENT {
             store.delete(mut tx, t.consents, due.id)?
         } else if due.kind == DUE_CODE {
             store.delete(mut tx, t.codes, due.id)?
-        } else if due.kind == DUE_REFRESH {
-            store.delete(mut tx, t.refresh, due.id)?
         } else {
-            store.delete(mut tx, t.families, due.id)?
+            store.delete(mut tx, t.refresh, due.id)?
         }
     }
     Ok(())
