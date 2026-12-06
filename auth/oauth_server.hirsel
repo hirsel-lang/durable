@@ -275,14 +275,6 @@ type CodeExchange: codec + send {
     access_max_s: u64
 }
 
-/// The grant a refused token request named: a code (`refresh` false) or a refresh token,
-/// proven by its digest.
-type Ending: codec + send {
-    id: String,
-    digest: Bytes,
-    refresh: bool
-}
-
 type RefreshRotation: codec + send {
     id: String,
     digest: Bytes,
@@ -304,7 +296,6 @@ pub opaque type Step: codec + send =
     | DecideConsent(Decision)
     | ExchangeCode(CodeExchange)
     | RotateRefresh(RefreshRotation)
-    | EndGrant(Ending)
 
 type Delivery: codec + send {
     redirect_uri: String,
@@ -331,7 +322,6 @@ pub opaque type Reply: codec + send =
     | ConsentDecided(Option[Delivery])
     | TokenIssued(Staged)
     | TokenRefused(TokenError)
-    | GrantEnded
 
 pub fn declare(mut d: store.Declare) -> Result[Tables, store.Error] {
     Ok(Tables(
@@ -1270,7 +1260,6 @@ fn token_endpoint(
         None => None,
     }
     let (refresh, refresh_id, refresh_digest) = fresh(random)
-    let mut ending: Option[Ending] = None
     let step = match grant_type {
         Some(g) => if g == "authorization_code" {
             let (
@@ -1290,7 +1279,6 @@ fn token_endpoint(
             let Some((id, digest)) = split_credential(code) else {
                 return token_error(InvalidGrant)
             }
-            ending = Some(Ending(id: clone(id), digest: clone(digest), refresh: false))
             ExchangeCode(CodeExchange(
                 id: take id,
                 digest: take digest,
@@ -1311,7 +1299,6 @@ fn token_endpoint(
             let Some((id, digest)) = split_credential(presented) else {
                 return token_error(InvalidGrant)
             }
-            ending = Some(Ending(id: clone(id), digest: clone(digest), refresh: true))
             RotateRefresh(RefreshRotation(
                 id: take id,
                 digest: take digest,
@@ -1332,13 +1319,9 @@ fn token_endpoint(
         Ok(TokenIssued(staged)) => issue(s, random, signer, staged, refresh),
         Ok(TokenRefused(e)) => token_error(e),
         Ok(_) => unavailable(),
-        // The refused transaction aborted, so the grant is ended in one of its own before the
-        // client hears invalid_grant.
-        Error(Rejected) => match run(EndGrant(option.unwrap(take ending))) {
-            Ok(GrantEnded) => token_error(InvalidGrant),
-            _ => unavailable(),
-        },
-        Error(Unavailable) => unavailable(),
+        // A refusal is a TokenRefused whose transaction committed the grant's end. A Step that
+        // aborted ended nothing, so it never answers invalid_grant.
+        Error(_) => unavailable(),
     }
 }
 
@@ -1519,18 +1502,19 @@ fn register(
 /// Applies one Step in the app's Store transaction. `redeem` runs in the same transaction
 /// before a token is issued, once per code exchange and once per refresh. Its Unavailable
 /// aborts the transaction and the client sees 503. Its Rejected, or a Minted outside the
-/// bounds, aborts the transaction on an exchange and on a refresh alike, so nothing `redeem`
-/// wrote commits; `serve` then ends the grant in a second transaction (the code is spent and
-/// its family, if any, revoked; a refresh token's family is revoked) and only after that
-/// commits does the client see invalid_grant, so no later exchange or refresh of it succeeds.
-/// Each
+/// bounds, refuses the grant on an exchange and on a refresh alike: `redeem` runs in a Store
+/// layer (`store.rollback_writes_on_error`), so its table writes are discarded as a typed
+/// error discards them, and the same transaction commits the grant's end (the code is spent; a
+/// refresh token's family is revoked). The client sees invalid_grant only from that committed
+/// transaction, so no later exchange or refresh of the grant succeeds. `redeem` captures by
+/// view only, so its transaction is all it changes. Each
 /// Step first deletes the rows of up to SWEEP_MAX ended consents, codes, refresh tokens and
 /// families, so the tables need no timer of their own.
 pub fn apply(
     mut tx: store.Tx,
     t: Tables,
     step: Step,
-    redeem: scoped fn(mut store.Tx, String, Grant) -> Result[Minted, auth.Error],
+    redeem: scoped[view] fn(mut store.Tx, String, Grant) -> Result[Minted, auth.Error],
 ) -> Result[Reply, auth.Error] {
     let now = store.info(mut tx).at
     sweep(mut tx, t, now) ?=> |_| Unavailable
@@ -1595,43 +1579,7 @@ pub fn apply(
         DecideConsent(d) => decide_tx(mut tx, t, d, now),
         ExchangeCode(e) => exchange_tx(mut tx, t, e, now, redeem),
         RotateRefresh(r) => rotate_tx(mut tx, t, r, now, redeem),
-        EndGrant(e) => end_tx(mut tx, t, e),
     }
-}
-
-/// Ends the grant a refused token request named, whatever happened to it since: a concurrent
-/// exchange or rotation is revoked with it. The credential's digest is checked again here.
-fn end_tx(mut tx: store.Tx, t: Tables, e: Ending) -> Result[Reply, auth.Error] {
-    let family = if e.refresh {
-        let Some(row) = store.fetch(tx, t.refresh, e.id) ?=> |_| Unavailable else {
-            return Ok(GrantEnded)
-        }
-        if !std.hmac.equal(row.digest, e.digest) {
-            return Ok(GrantEnded)
-        }
-        clone(row.family)
-    } else {
-        let Some(row) = store.fetch(tx, t.codes, e.id) ?=> |_| Unavailable else {
-            return Ok(GrantEnded)
-        }
-        if !std.hmac.equal(row.digest, e.digest) {
-            return Ok(GrantEnded)
-        }
-        if !row.used {
-            let mut spent = clone(row)
-            spent.used = true
-            store.put(mut tx, t.codes, e.id, spent) ?=> |_| Unavailable
-        }
-        clone(e.id)
-    }
-    if let Some(f) = store.fetch(tx, t.families, family) ?=> |_| Unavailable {
-        if !f.revoked {
-            let mut revoked = clone(f)
-            revoked.revoked = true
-            store.put(mut tx, t.families, family, revoked) ?=> |_| Unavailable
-        }
-    }
-    Ok(GrantEnded)
 }
 
 fn decide_tx(mut tx: store.Tx, t: Tables, d: Decision, now: u64) -> Result[Reply, auth.Error] {
@@ -1683,12 +1631,39 @@ fn checked_minted(m: Minted, access_max_s: u64) -> Result[(), auth.Error] {
     Ok(())
 }
 
+/// Runs `redeem` and the bounds check of what it minted in a transaction layer of their own.
+/// None is a refusal: `redeem` answered Rejected or minted outside the bounds. The layer's
+/// table writes are then discarded and the transaction goes on, so the caller ends the grant
+/// in it.
+/// Unavailable aborts the transaction.
+fn redeemed(
+    mut tx: store.Tx,
+    redeem: scoped[view] fn(mut store.Tx, String, Grant) -> Result[Minted, auth.Error],
+    principal: String,
+    grant: Grant,
+    access_max_s: u64,
+) -> Result[Option[Minted], auth.Error] {
+    let ran = store.rollback_writes_on_error(
+        mut tx,
+        scoped fn(mut layer: store.Tx) -> Result[Minted, auth.Error] {
+            let minted = redeem(mut layer, principal, grant)?
+            checked_minted(minted, access_max_s)?
+            Ok(minted)
+        },
+    )
+    match take ran {
+        Ok(take minted) => Ok(Some(take minted)),
+        Error(Rejected) => Ok(None),
+        Error(Unavailable) => Error(Unavailable),
+    }
+}
+
 fn exchange_tx(
     mut tx: store.Tx,
     t: Tables,
     e: CodeExchange,
     now: u64,
-    redeem: scoped fn(mut store.Tx, String, Grant) -> Result[Minted, auth.Error],
+    redeem: scoped[view] fn(mut store.Tx, String, Grant) -> Result[Minted, auth.Error],
 ) -> Result[Reply, auth.Error] {
     let Some(row) = store.fetch(tx, t.codes, e.id) ?=> |_| Unavailable else {
         return Ok(TokenRefused(InvalidGrant))
@@ -1720,6 +1695,8 @@ fn exchange_tx(
             return Ok(TokenRefused(InvalidTarget))
         }
     }
+    // A registered client still unused, which only a completed exchange keeps.
+    let mut unused_client: Option[ClientRow] = None
     if e.registered {
         let Some(client) = store.fetch(tx, t.clients, e.client_id) ?=> |_| Unavailable else {
             return Ok(TokenRefused(InvalidGrant))
@@ -1728,15 +1705,14 @@ fn exchange_tx(
             if now >= client.unused_until_ms {
                 return Ok(TokenRefused(InvalidGrant))
             }
-            let mut used = clone(client)
-            used.unused_until_ms = 0
-            store.put(mut tx, t.clients, e.client_id, used) ?=> |_| Unavailable
-            let unused = unused_count(tx, t) ?=> |_| Unavailable
-            set_unused(mut tx, t, unused - 1) ?=> |_| Unavailable
+            unused_client = Some(clone(client))
         }
     }
-    let minted = redeem(
+    let Some(
+        minted,
+    ) = redeemed(
         mut tx,
+        redeem,
         row.principal,
         Grant(
             client_id: clone(e.client_id),
@@ -1746,8 +1722,18 @@ fn exchange_tx(
             family: clone(e.id),
             app: clone(row.app),
         ),
-    )?
-    checked_minted(minted, e.access_max_s)?
+        e.access_max_s,
+    )? else {
+        // The refusal commits the spent code and none of `redeem`'s table writes.
+        return Ok(TokenRefused(InvalidGrant))
+    }
+    if let Some(client) = unused_client {
+        let mut used = clone(client)
+        used.unused_until_ms = 0
+        store.put(mut tx, t.clients, e.client_id, used) ?=> |_| Unavailable
+        let unused = unused_count(tx, t) ?=> |_| Unavailable
+        set_unused(mut tx, t, unused - 1) ?=> |_| Unavailable
+    }
     let Some(end) = int.checked_add(now, e.refresh_ttl_ms) else {
         return Error(Rejected)
     }
@@ -1789,7 +1775,7 @@ fn rotate_tx(
     t: Tables,
     r: RefreshRotation,
     now: u64,
-    redeem: scoped fn(mut store.Tx, String, Grant) -> Result[Minted, auth.Error],
+    redeem: scoped[view] fn(mut store.Tx, String, Grant) -> Result[Minted, auth.Error],
 ) -> Result[Reply, auth.Error] {
     let Some(row) = store.fetch(tx, t.refresh, r.id) ?=> |_| Unavailable else {
         return Ok(TokenRefused(InvalidGrant))
@@ -1827,8 +1813,11 @@ fn rotate_tx(
     let Some(code) = store.fetch(tx, t.codes, row.family) ?=> |_| Unavailable else {
         return Ok(TokenRefused(InvalidGrant))
     }
-    let minted = redeem(
+    let Some(
+        minted,
+    ) = redeemed(
         mut tx,
+        redeem,
         row.principal,
         Grant(
             client_id: clone(row.client_id),
@@ -1838,8 +1827,14 @@ fn rotate_tx(
             family: clone(row.family),
             app: clone(code.app),
         ),
-    )?
-    checked_minted(minted, r.access_max_s)?
+        r.access_max_s,
+    )? else {
+        // The refusal commits the family's end and none of `redeem`'s table writes.
+        let mut ended = clone(family)
+        ended.revoked = true
+        store.put(mut tx, t.families, row.family, ended) ?=> |_| Unavailable
+        return Ok(TokenRefused(InvalidGrant))
+    }
     let Some(end) = int.checked_add(now, r.refresh_ttl_ms) else {
         return Error(Rejected)
     }

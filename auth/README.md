@@ -255,11 +255,13 @@ refresh of its tokens, different for every code) and the approved consent's `app
 app that revokes a grant can record family to grant and refuse that family. It returns the
 token's `subject` and lifetime, or an error that refuses the grant (`invalid_grant`).
 `Unavailable` aborts the transaction and the client sees 503. `Rejected`, or a lifetime or
-subject out of bounds, aborts the transaction on a code exchange and on a refresh alike, so
-nothing `redeem` wrote commits. The library then ends the grant in a transaction of its own
-(the code is spent and its family revoked; a refresh token's family is revoked), and only
-after that commits does the client see `invalid_grant`, so no later exchange or refresh of
-that grant succeeds. The library signs the access token after commit with
+subject out of bounds, refuses the grant on a code exchange and on a refresh alike: `redeem`
+runs in a Store layer (`store.rollback_writes_on_error`), so a refusal discards its table
+writes as a typed error does, and the library commits the grant's end in that same
+transaction (the code is spent; a refresh token's family is revoked). The client sees
+`invalid_grant` only from that committed transaction, so no later exchange or refresh of that
+grant succeeds. `apply` takes `redeem` as a `scoped[view] fn`: it captures by view only, so
+the transaction is all it changes. The library signs the access token after commit with
 the `std.jwt.Signer` given to `serve`. Its claims are `iss` (the issuer), `sub`, `aud` (the
 canonical resource), `client_id`, `jti`, `iat`, `exp` and `scope`.
 

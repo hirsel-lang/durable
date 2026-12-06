@@ -34,6 +34,7 @@ type OaCall: send =
     Apply(oauth_server.Step, Sender[Result[oauth_server.Reply, auth.Error]])
     | Rows(Sender[u64])
     | Marks(Sender[u64])
+    | Admit(Option[u64])
 
 /// The server's tables and the law's own table of what `redeem` wrote, keyed by family.
 type OaTables: shareable + send {
@@ -102,9 +103,15 @@ fn oa_store(take env: (Receiver[OaCall], Clock, Random)) waits {
         store.writer_opening(Memory, 268435456, store.default_settings()),
     ))
     let tables = result.unwrap(store.bind_declaration(mut db, Migrate, oa_declare))
+    // The Steps the Store still answers before an outage the law set; None is no outage.
+    let mut left: Option[u64] = None
     while let Ok(take call) = channel.receive(calls) {
         let (take step, take reply) = match take call {
             Apply(take step, take reply) => (take step, take reply),
+            Admit(steps) => {
+                left = steps
+                continue
+            },
             Marks(take reply) => {
                 let counted = result.unwrap(store.run(mut db, None, clone(tables), oa_marks_tx))
                 let Committed(take done) = take counted else {
@@ -123,6 +130,13 @@ fn oa_store(take env: (Receiver[OaCall], Clock, Random)) waits {
                 let _ = channel.try_send(reply, take value)
                 continue
             },
+        }
+        if let Some(steps) = left {
+            if steps == 0 {
+                let _ = channel.try_send(reply, Error(Unavailable))
+                continue
+            }
+            left = Some(steps - 1)
         }
         let args: (OaTables, oauth_server.Step) = (clone(tables), take step)
         let output = result.unwrap(store.run(mut db, None, args, oa_tx))
@@ -661,6 +675,12 @@ fn oa_marks(rig: OaRig) -> u64 waits {
     let (answer, replies): (Sender[u64], Receiver[u64]) = channel.new(1)
     result.unwrap(channel.try_send(rig.calls, Marks(take answer)))
     result.unwrap(channel.receive(replies))
+}
+
+/// From now the Store answers `steps` more Steps and refuses every later one as Unavailable;
+/// None ends the outage.
+fn oa_admit(rig: OaRig, steps: Option[u64]) {
+    result.unwrap(channel.try_send(rig.calls, Admit(steps)))
 }
 
 /// The code an approval POST returns for OA_CLI, the form also carrying `stray` as `app`.
@@ -1377,10 +1397,16 @@ fn law_oauth_refresh_family_reaches_redeem_and_a_refusal_ends_it(
 
 /// bug: A redeem refusal leaves different committed state on the two token paths: a refused
 /// refresh commits what redeem wrote before refusing, and a refused exchange leaves its code
-/// live, so the same code exchanges once redeem would admit it.
-/// oracle: The spec of apply: a refusal commits none of redeem's writes and ends the grant. The
-/// law's redeem writes a mark before it refuses, so 0 marks commit; it refuses only inside a
-/// hand-set window, so a retry after it succeeds unless the grant was ended.
+/// live, so the same code exchanges once redeem would admit it. Or the end rides a Store step
+/// after the refusing one: when that step fails the client sees 503, the grant stays live and
+/// the same code or refresh token is accepted once redeem admits it. Or the refusal commits the
+/// library's own mark that a registered client completed an exchange, so the client is kept
+/// for ever.
+/// oracle: The spec of apply: a refusal commits none of redeem's writes and ends the grant in
+/// the transaction that refuses. The law's redeem writes a mark before it refuses, so 0 marks
+/// commit; it refuses only inside a hand-set window, so a retry after it succeeds unless the
+/// grant was ended; the Store answers each refused request's one Step and no other. A
+/// registered client with no completed exchange ends at the rig's 24 h client TTL.
 @test
 fn law_oauth_a_redeem_refusal_commits_none_of_its_writes_and_ends_the_grant(
     n: Net,
@@ -1400,12 +1426,35 @@ fn law_oauth_a_redeem_refusal_commits_none_of_its_writes_and_ends_the_grant(
     )
     clock.set_wall(mut hand, OA_REFUSE_FROM)
     let code = option.unwrap(oa_returned(oa_approve_now(rig, "bob", OA_REVOKED), b"code"))
+    let (enrolled, made) = oa_register(rig)
+    assert(std.http_client.status(enrolled) == 201)
+    let guest = option.unwrap(oa_json(made, "/client_id"))
+    let mut refusing = string.from("=")
+    string.push(mut refusing, OA_REVOKED)
+    let (
+        sent,
+        _,
+    ) = oa_http(
+        rig,
+        "GET",
+        oa_authorize_target(guest, "https://app.example/cb", "S256", OA_MCP),
+        [("X-Law-Principal", "carol"), ("X-Law-App", take refusing)],
+        "",
+    )
+    let theirs = option.unwrap(oa_returned(sent, b"code"))
+    oa_admit(rig, Some(1))
     assert(oa_refused(
         oa_exchange(rig, code, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, None),
         "invalid_grant",
     ))
-    assert(oa_marks(rig) == 0)
+    oa_admit(rig, Some(1))
     assert(oa_refused(oa_refresh(rig, token, OA_CLI), "invalid_grant"))
+    oa_admit(rig, Some(1))
+    assert(oa_refused(
+        oa_exchange(rig, theirs, guest, "https://app.example/cb", OA_VERIFIER, None),
+        "invalid_grant",
+    ))
+    oa_admit(rig, None)
     assert(oa_marks(rig) == 0)
     clock.set_wall(mut hand, OA_REFUSE_UNTIL)
     assert(oa_refused(
@@ -1413,6 +1462,10 @@ fn law_oauth_a_redeem_refusal_commits_none_of_its_writes_and_ends_the_grant(
         "invalid_grant",
     ))
     assert(oa_refused(oa_refresh(rig, token, OA_CLI), "invalid_grant"))
+    clock.set_wall(mut hand, OA_REFUSE_FROM + OA_CLIENT_TTL)
+    let ended = oa_authorize_target(guest, "https://app.example/cb", "S256", OA_MCP)
+    let (unknown, _) = oa_http(rig, "GET", ended, oa_as("carol"), "")
+    assert(std.http_client.status(unknown) == 400)
     oa_end(take rig)
     Ok(())
 }
