@@ -67,7 +67,7 @@ fn submit_call(mut db: store.Db, h: Producer, p: reservation.order.Plan, rollbac
 
 fn inspect_order(db: store.Db, h: Producer, id: u64) -> Option[
     coordination.reservation.Checkout] waits {
-    let got = result.unwrap(store.look(result.unwrap(store.reader(db, 0)), store.snapshot(db), None,
+    let got = result.unwrap(store.look(result.unwrap(store.reader(db)), store.snapshot(db), None,
         ((clone(h) : Producer), id), fn(tx, env) -> Result[Option[
         coordination.reservation.Checkout], store.Error] {
         coordination.reservation.checkout(tx, env.0.orders, order_id(env.1))
@@ -81,7 +81,7 @@ fn inspect_order(db: store.Db, h: Producer, id: u64) -> Option[
 fn phase_work(db: store.Db, h: Producer, terms: reservation.Terms, phase: reservation.Phase) ->
     Option[delivery.Row] waits {
     let args: (Producer, reservation.Terms, reservation.Phase) = (clone(h), clone(terms), phase)
-    let got = result.unwrap(store.look(result.unwrap(store.reader(db, 0)), store.snapshot(db), None,
+    let got = result.unwrap(store.look(result.unwrap(store.reader(db)), store.snapshot(db), None,
         args, fn(tx, env) -> Result[Option[delivery.Row], store.Error] {
         coordination.reservation.work_row(tx, env.0.workers, env.1, env.2)
     }))
@@ -125,7 +125,7 @@ fn park(mut db: store.Db, h: Producer, row: delivery.Row, mark: Mark) waits {
 
 fn check_park(db: store.Db, h: Producer, id: runner.triggers.Id, take expected: Option[
     Mark]) waits {
-    let result = result.unwrap(store.look(result.unwrap(store.reader(db, 0)), store.snapshot(db),
+    let result = result.unwrap(store.look(result.unwrap(store.reader(db)), store.snapshot(db),
         None, ((clone(h) : Producer), id), fn(tx, env) -> Result[Option[runner.triggers.Hold],
         store.Error] {
         let p = option.unwrap(runner.triggers.fetch_pending(tx, env.0.triggers, env.1)?)
@@ -186,7 +186,7 @@ fn checkout_persistence(root: Dir, c: Clock, r: Random, tasks: Tasks, net: Net,
     for leg in frozen {
         map.insert(mut wakes, clone(leg.job.slot), leg.due_ms)
     }
-    let rdr = store.reader(db, 0)?
+    let rdr = store.reader(db)?
     let mut all = runner.triggers.scan_pending(rdr, store.snapshot(db), h.triggers)?
     while let Some(pending) = runner.triggers.next_scanned(rdr, mut all)? {
         if !runner.triggers.is_granted(pending) {
@@ -286,7 +286,7 @@ fn checkout_persistence(root: Dir, c: Clock, r: Random, tasks: Tasks, net: Net,
     let inherited = store.bind_declaration(mut restored, Open, producer_schema)?
     require(!submit_call(mut restored, inherited, split_plan(3, epoch + 240000), false),
         "restored coordinator admitted original namespace")
-    if let Some(_) = runner.triggers.next_pending(store.reader(restored, 0)?,
+    if let Some(_) = runner.triggers.next_pending(store.reader(restored)?,
         store.snapshot(restored), inherited.triggers, scoped fn(_id: runner.triggers.Id) -> bool {
         false
     })? {

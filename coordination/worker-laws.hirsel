@@ -148,7 +148,7 @@ fn worker_recovery(root: Dir, c: Clock, r: Random, tasks: Tasks, n: Net, verifie
             }
             let mut idle_db = store.open(tasks, dir, c, r, settings())?
             let handles = store.bind_declaration(mut idle_db, Open, producer_schema)?
-            let outcome = runner.triggers.outcome(store.reader(idle_db, 0)?, store.snapshot(
+            let outcome = runner.triggers.outcome(store.reader(idle_db)?, store.snapshot(
                 idle_db), handles.triggers, original.run)?
             match outcome {
                 Some(OutOfBytes(need, room)) => {

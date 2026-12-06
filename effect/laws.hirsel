@@ -59,7 +59,7 @@ fn sequenced_push(c: Clock, r: Random) -> Result[(), ()] waits {
         fail("index commit")
     }
     let after = store.snapshot(db)
-    let reader = result.unwrap(store.reader(db, store.READER_PIN_MIN))
+    let reader = result.unwrap(store.reader(db))
     let lookup = fn(tx: store.Tx, i: index.Index[u64, u64]) -> Result[index.Read[u64],
         store.Error] {
         index.get(tx, i, 8, Some(index.Mark(epoch: 1, seq: 1)))
@@ -124,7 +124,7 @@ fn restored_op_is_inert(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(),
     }
     let id = done.value
     store.durable(mut db, done.ticket)?
-    if let Pending = effect.status(store.reader(db, store.READER_PIN_MIN)?, store.snapshot(db),
+    if let Pending = effect.status(store.reader(db)?, store.snapshot(db),
         h.triggers, id)? {} else {
         fail("parent status")
     }
@@ -139,7 +139,7 @@ fn restored_op_is_inert(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(),
     let mut restored = store.open(tasks, child, c, r, options)?
     let t = store.bind_declaration(mut restored, Open, schema)?
     let snap = store.snapshot(restored)
-    let reader = store.reader(restored, store.READER_PIN_MIN)?
+    let reader = store.reader(restored)?
     if let Inherited = effect.status(reader, snap, t.triggers, id)? {} else {
         fail("inherited status")
     }

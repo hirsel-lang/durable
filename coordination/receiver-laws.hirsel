@@ -382,7 +382,7 @@ fn participant_persistence(root: Dir, c: Clock, r: Random, tasks: Tasks, net: Ne
     stop_receiver(take second)
     let mut db = store.open(tasks, dir, c, r, settings())?
     let h = store.bind_declaration(mut db, Open, receiver_schema)?
-    let rd = store.reader(db, 0)?
+    let rd = store.reader(db)?
     let snap = store.snapshot(db)
     let cash = option.unwrap(store.get(rd, snap, h.accounts, b"cash")?)
     require(cash.available == 7 && cash.pending_debits == 0 && cash.pending_credits == 0,

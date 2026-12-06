@@ -39,10 +39,15 @@ fn image_key(name: String, generation: u32, key: Bytes) -> (String, u32, Bytes) 
     (string.from(name), generation, clone(key))
 }
 
-fn apply[V](mut tx: store.Tx, fold: Fold[V], delta: store.Delta[Bytes, V]) -> Result[(),
+fn apply[V](mut tx: store.Tx, fold: Fold[V], mut page: store.FoldPage[Bytes, V]) -> Result[(),
     store.Error] {
-    store.put(mut tx, fold.tables.images, image_key(fold.namespace, delta.generation, delta.key),
-        delta.value)
+    let mut written = 0u64
+    while let Some(delta) = store.next_change(mut page, written)? {
+        store.put(mut tx, fold.tables.images, image_key(fold.namespace, delta.generation,
+            delta.key), delta.value)?
+        written += 1
+    }
+    Ok(())
 }
 
 fn after[V](tx: store.Tx, fold: Fold[V], generation: u32, last: Option[Bytes]) -> Result[Option[(

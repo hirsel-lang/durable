@@ -78,14 +78,29 @@ fn derived(mut db: store.Db, mode: store.Mode, sources: List[Upstream],
     Ok(take handles)
 }
 
+// Tends until `name` takes a projector quantum, or nothing is owed (its step
+// would be Idle).
 fn step(mut db: store.Db, name: String) -> store.Stepped waits {
-    result.unwrap(store.project_step(mut db, name, store.Limits(rows: 1, byte_limit: 4096)))
+    loop {
+        let debt = result.unwrap(store.tend(mut db, store.Limits(rows: 1, byte_limit: 4096,
+            postings: 4096)))
+        let done = store.idle(debt)
+        let store.Debt(did: take did, ..) = take debt
+        if let Projected(stepped, take s) = take did {
+            if stepped == name {
+                return take s
+            }
+        }
+        if done {
+            return Idle
+        }
+    }
 }
 
 fn idle(mut db: store.Db, c: Clock, name: String, h: rollup.Source[u64], target: u64) waits {
     loop {
         if let Idle = step(mut db, name) {
-            let seen = result.unwrap(store.look(result.unwrap(store.reader(db, 0)),
+            let seen = result.unwrap(store.look(result.unwrap(store.reader(db)),
                 store.snapshot(db), None, h, fn(tx: store.Tx, source: rollup.Source[u64]) -> Result[
                 Option[rollup.Position], store.Error] {
                 rollup.position(tx, source)
@@ -101,7 +116,7 @@ fn idle(mut db: store.Db, c: Clock, name: String, h: rollup.Source[u64], target:
 }
 
 fn read(db: store.Db, handles: List[rollup.Source[u64]]) -> rollup.Read[u64] waits {
-    let observed = result.unwrap(store.look(result.unwrap(store.reader(db, 0)), store.snapshot(db),
+    let observed = result.unwrap(store.look(result.unwrap(store.reader(db)), store.snapshot(db),
         None, store.copy_env(handles), fn(tx, h) -> Result[rollup.Read[u64], store.Error] {
         rollup.read(tx, h)
     }))
@@ -120,7 +135,7 @@ type Direct {
 
 fn snapshot(db: store.Db, table: store.Table[Bytes, u64]) -> Direct waits {
     let s = store.snapshot(db)
-    let r = result.unwrap(store.reader(db, 0))
+    let r = result.unwrap(store.reader(db))
     Direct(id: store.snapshot_identity(s), pos: store.version(s),
         cash: option.unwrap(result.unwrap(store.get(r, s, table, b"cash"))),
         held: result.unwrap(store.get(r, s, table, b"held")))

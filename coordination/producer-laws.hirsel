@@ -163,7 +163,7 @@ fn act(mut db: store.Db, h: Producer, take cmd: Action) waits {
 type ReadWork: codec + send = Target(Bytes) | Version(u64)
 
 fn work(db: store.Db, h: Producer, take which: ReadWork) -> delivery.Row waits {
-    let looked = result.unwrap(store.look(result.unwrap(store.reader(db, 0)), store.snapshot(db),
+    let looked = result.unwrap(store.look(result.unwrap(store.reader(db)), store.snapshot(db),
         None, ((clone(h) : Producer), take which), fn(tx: store.Tx, env: (Producer, ReadWork)) ->
         Result[Option[delivery.Row], store.Error] {
         match env.1 {
@@ -182,7 +182,7 @@ fn evidence(row: delivery.Row, observation: delivery.Proof) -> delivery.Ack {
 }
 
 fn summary(db: store.Db, h: Producer) -> (fanout.Status, outbox.State) waits {
-    let observed = result.unwrap(store.look(result.unwrap(store.reader(db, 0)), store.snapshot(db),
+    let observed = result.unwrap(store.look(result.unwrap(store.reader(db)), store.snapshot(db),
         None, h, fn(tx: store.Tx, v: Producer) -> Result[(fanout.Status, outbox.State),
         store.Error] {
         Ok((fanout.status(tx, v.messages, v.workers, b"checkout", b"news")?, option.unwrap(
@@ -272,7 +272,7 @@ fn fanout_publication(root: Dir, c: Clock, r: Random, tasks: Tasks, net: Net,
     stop_receiver(take server)
     let mut sink = store.open(tasks, sink_dir, c, r, settings())?
     let rs = store.bind_declaration(mut sink, Open, receiver_schema)?
-    let reader = store.reader(sink, 0)?
+    let reader = store.reader(sink)?
     let snap = store.snapshot(sink)
     require(store.get(reader, snap, rs.effects, b"A")? == Some(1u64) && store.get(reader, snap,
         rs.effects, b"B")? == Some(1u64) && store.get(reader, snap, rs.effects, b"C")? == None,
