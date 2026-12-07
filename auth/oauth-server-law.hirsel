@@ -1945,3 +1945,59 @@ fn law_oauth_config_refuses_zero_dcr_limits_and_bad_proxy() -> Result[(), ()] {
     }
     Ok(())
 }
+
+/// bug: A trusted proxy's missing, repeated, list-valued or malformed client-address header
+/// silently falls back to the proxy's own address, so a misnamed header or a list such as
+/// `X-Forwarded-For` merges every client behind the proxy into one DCR budget.
+/// oracle: Runner ingress policy and http.md's trusted-peer rule: a trusted peer must supply
+/// exactly one literal IP in the configured field, else 400. With per_source_max=1, each bad
+/// claim from trusted 127.0.0.1 gets 400 and a clean claim then still gets 201.
+@test
+fn law_oauth_trusted_proxy_refuses_missing_repeated_or_malformed_client_header(
+    n: Net,
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), ()] waits {
+    let (c, _hand) = oa_clock()
+    let proxy = oauth_server.TrustedProxy(
+        peers: [option.unwrap(std.net.parse_prefix("127.0.0.1/32"))],
+        header: "Fly-Client-IP",
+    )
+    let rig = oa_start_with(
+        n,
+        real,
+        c,
+        tasks,
+        r,
+        16,
+        1,
+        3600000,
+        oauth_server.DEFAULT_USED_CLIENT_IDLE_MS,
+        Some(take proxy),
+    )
+    let (missing, _) = oa_register_with(rig, rig.addr, [])
+    assert(std.http_client.status(missing) == 400)
+    let (missing_again, _) = oa_register_with(rig, rig.addr, [])
+    assert(std.http_client.status(missing_again) == 400)
+    let (
+        repeated,
+        _,
+    ) = oa_register_with(
+        rig,
+        rig.addr,
+        [("Fly-Client-IP", "198.51.100.10"), ("Fly-Client-IP", "198.51.100.11")],
+    )
+    assert(std.http_client.status(repeated) == 400)
+    let (
+        listed,
+        _,
+    ) = oa_register_with(rig, rig.addr, [("Fly-Client-IP", "198.51.100.10, 198.51.100.11")])
+    assert(std.http_client.status(listed) == 400)
+    let (garbage, _) = oa_register_with(rig, rig.addr, [("Fly-Client-IP", "unknown")])
+    assert(std.http_client.status(garbage) == 400)
+    let (clean, _) = oa_register_with(rig, rig.addr, [("Fly-Client-IP", "198.51.100.10")])
+    assert(std.http_client.status(clean) == 201)
+    oa_end(take rig)
+    Ok(())
+}

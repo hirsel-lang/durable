@@ -228,8 +228,9 @@ RFC 9207 `iss` on the authorization response.
   429 with `Retry-After`. IPv4 keys on the full address (v4-mapped IPv6 keys as IPv4), and
   IPv6 keys on its `/64` prefix. With `trusted_proxy: None`, the source is the transport
   peer; with `Some(TrustedProxy(peers, header))` (for example `Fly-Client-IP` or
-  `CF-Connecting-IP`), a request whose transport peer matches one of `peers` may supply the
-  client IP in a single `header` field, and forwarded headers from untrusted peers are
+  `CF-Connecting-IP`), a request whose transport peer matches one of `peers` must supply the
+  client IP as one literal in a single `header` field, and `register` answers 400 when that
+  field is missing, repeated, a list or malformed. Forwarded headers from untrusted peers are
   ignored. A used registered client with no live refresh family and no use within
   `used_client_idle_ms` is swept the same way. Static `Config.clients` are never swept.
 

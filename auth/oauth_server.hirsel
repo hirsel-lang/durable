@@ -56,7 +56,8 @@ pub type Client: codec + shareable + send {
 
 /// A trusted reverse-proxy hop that attests the client's IP address in a single header
 /// (for example `Fly-Client-IP` or `CF-Connecting-IP`). Only requests whose transport peer
-/// matches one of `peers` may supply the client address through `header`.
+/// matches one of `peers` supply the client address, and each must carry exactly one `header`
+/// field holding one IP literal; registration refuses any other such request with 400.
 pub type TrustedProxy: shareable + send {
     peers: List[std.net.Prefix],
     header: String
@@ -75,7 +76,8 @@ pub type TrustedProxy: shareable + send {
 /// for the request's source key, registration answers 429. An IPv4 source keys on the full
 /// address (v4-mapped IPv6 keys as IPv4), and an IPv6 source keys on its /64 prefix. When
 /// `trusted_proxy` is `Some(TrustedProxy(peers, header))`, a request whose transport peer
-/// matches one of `peers` may supply the client IP in a single `header` field; a forwarded
+/// matches one of `peers` must supply the client IP as one literal in a single `header` field
+/// (registration answers 400 when it is missing, repeated, a list or malformed); a forwarded
 /// header from any other peer is ignored. A used registered client with no live refresh family
 /// and no use within `used_client_idle_ms` (`DEFAULT_USED_CLIENT_IDLE_MS` is 30 days) is swept
 /// the same way; `clients` are never swept. Every limit and lifetime field must be nonzero.
@@ -1468,12 +1470,12 @@ fn peer_trusted(ip: Ip, peers: List[std.net.Prefix]) -> bool {
     false
 }
 
+// A trusted proxy must attest exactly one literal IP in its header. A missing, repeated,
+// list-valued or malformed claim is refused rather than charged to the proxy, which would merge
+// every client behind it into one budget.
 fn attested_ip(req: std.http.Request, header: String) -> Option[Ip] {
     let name = string.as_bytes(header)
-    let Some(raw) = std.http.field(req, name) else {
-        return None
-    }
-    // A repeated header is ambiguous; ignore it rather than picking one.
+    let raw = std.http.field(req, name)?
     if std.http.field_at(req, name, 1) != None {
         return None
     }
@@ -1485,9 +1487,7 @@ fn attested_ip(req: std.http.Request, header: String) -> Option[Ip] {
     while end > start && (raw[end - 1] == b' ' || raw[end - 1] == b'\t') {
         end -= 1
     }
-    let Some(text) = string.view_utf8(list.slice(raw, start, end)) else {
-        return None
-    }
+    let text = string.view_utf8(list.slice(raw, start, end))?
     match std.net.parse_ip(text) {
         Ok(ip) => Some(ip),
         Error(_) => None,
@@ -1506,23 +1506,21 @@ fn ip_source_key(ip: Ip) -> String {
     take out
 }
 
-fn source_key(req: std.http.Request, s: Server) -> String {
+/// None refuses the request: a trusted proxy sent no single parseable client IP.
+fn source_key(req: std.http.Request, s: Server) -> Option[String] {
     match std.http.transport_peer(req) {
         IpPeer(peer_ip) => {
             let ip = match view s.cfg.trusted_proxy {
                 Some(proxy) => if peer_trusted(peer_ip, proxy.peers) {
-                    match attested_ip(req, proxy.header) {
-                        Some(client_ip) => client_ip,
-                        None => peer_ip,
-                    }
+                    attested_ip(req, proxy.header)?
                 } else {
                     peer_ip
                 },
                 None => peer_ip,
             }
-            ip_source_key(ip)
+            Some(ip_source_key(ip))
         },
-        UnixPeer => string.from("unix"),
+        UnixPeer => Some(string.from("unix")),
     }
 }
 
@@ -1537,6 +1535,9 @@ fn register(
     let mut data: Bytes = list.new()
     if let Error(e) = std.http.read_body(mut body, mut data) {
         return registration_error("invalid_client_metadata")
+    }
+    let Some(source) = source_key(req, s) else {
+        return registration_error("invalid_request")
     }
     let Ok(text) = string.from_utf8(take data) else {
         return registration_error("invalid_client_metadata")
@@ -1598,7 +1599,7 @@ fn register(
     )
     let issued = match run(EnrollClient(Enrollment(
         client: clone(client),
-        source: source_key(req, s),
+        source: take source,
         ttl_ms: s.cfg.client_ttl_ms,
         unused_max: s.cfg.unused_clients_max,
         per_source_max: s.cfg.unused_clients_per_source_max,
