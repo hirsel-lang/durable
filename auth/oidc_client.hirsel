@@ -219,6 +219,18 @@ pub fn share_client(c: OidcClient) -> OidcClient {
         keys: take keys, clock: c.clock)
 }
 
+/// The validated provider's issuer, read-only, for `auth.begin_oidc_flow` in the edge's
+/// `begin_tx`. The client secret has no accessor.
+pub fn provider_issuer(c: OidcClient) -> View[String] in c {
+    view c.spec.issuer
+}
+
+/// The validated provider's client ID, read-only, for `auth.begin_oidc_flow` in the edge's
+/// `begin_tx`.
+pub fn provider_client_id(c: OidcClient) -> View[String] in c {
+    view c.spec.client_id
+}
+
 pub fn client(rt: OidcRuntime) -> OidcClient {
     share_client(rt.client)
 }

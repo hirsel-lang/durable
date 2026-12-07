@@ -10,7 +10,7 @@ const RENEW_AFTER: u64 = 2000
 const CEREMONY_TTL: u64 = 120000
 
 type Action: send =
-    Open(auth.ChallengeSeed, String, String)
+    Open(auth.ChallengeSeed, String, String, String, String)
     | Claim(String, auth.ChallengeProof, Option[String])
     | Complete(String, auth.Registration, Option[String])
     | Inspect(Option[String])
@@ -50,7 +50,7 @@ type Answer: send =
 
 type Call = (Action, Sender[Result[Answer, auth.Error]])
 
-type TxArgs = (auth.Tables, String, String, auth.RelyingParty, Action)
+type TxArgs = (auth.Tables, auth.RelyingParty, Action)
 
 fn handle_text(handle: Bytes) -> String {
     let mut text = string.new()
@@ -59,10 +59,10 @@ fn handle_text(handle: Bytes) -> String {
 }
 
 fn app_tx(mut tx: store.Tx, args: TxArgs) -> Result[Answer, auth.Error] {
-    let (tables, issuer, client_id, rp, action) = view args
+    let (tables, rp, action) = view args
     match action {
-        Open(seed, target, redirect) => Ok(Opened(auth.begin_oidc_flow(mut tx, tables, issuer,
-            client_id, redirect, target, b"", seed, CEREMONY_TTL)?)),
+        Open(seed, target, redirect, issuer, client_id) => Ok(Opened(auth.begin_oidc_flow(mut tx,
+            tables, issuer, client_id, redirect, target, b"", seed, CEREMONY_TTL)?)),
         Claim(state, proof, callback_iss) => Ok(
             Spent(auth.claim_oidc_flow(mut tx, tables, state, proof, callback_iss)?)),
         Complete(subject, reg, hint) => {
@@ -123,21 +123,18 @@ type StoreEnv: send {
     calls: Receiver[Call],
     clock: Clock,
     random: Random,
-    issuer: String,
-    client_id: String,
     rp: auth.RelyingParty
 }
 
 fn serve_store(take env: StoreEnv) waits {
-    let StoreEnv(calls: take calls, clock: clock, random: random, issuer: take issuer,
-        client_id: take client_id, rp: take rp) = take env
+    let StoreEnv(calls: take calls, clock: clock, random: random, rp: take rp) = take env
     let mut db = result.unwrap(store.memory(clock, random,
         store.writer_opening(Memory, 268435456, store.default_settings())))
     let tables = result.unwrap(store.bind_declaration(mut db, Migrate, auth.declare))
     // Each session's provider logout hint, keyed on the id auth.create returned.
     let mut hints: Map[String, String] = map.new()
     while let Ok((take action, take reply)) = channel.receive(calls) {
-        let args: TxArgs = (clone(tables), clone(issuer), clone(client_id), clone(rp), take action)
+        let args: TxArgs = (clone(tables), clone(rp), take action)
         let output = result.unwrap(store.run(mut db, None, args, app_tx))
         let answer: Result[Answer, auth.Error] = match take output {
             Committed(take outcome) => {
@@ -373,8 +370,9 @@ fn app_route(req: std.http.Request, _scratch: Region, mut _out: std.http.Respond
             b"/auth/login" => match auth.edge.handle_login(req, state.cfg, state.oidc, state.random,
                 None, scoped fn(take seed: auth.ChallengeSeed, target: String, uri: String) ->
                 Result[auth.OidcRequest, auth.Error] waits {
-                let Opened(take grant) = ask(state, Open(take seed, clone(target), clone(
-                    uri)))? else {
+                let Opened(take grant) = ask(state, Open(take seed, clone(target), clone(uri),
+                    clone(auth.oidc_client.provider_issuer(state.oidc)),
+                    clone(auth.oidc_client.provider_client_id(state.oidc))))? else {
                     return Error(Rejected)
                 }
                 Ok(take grant)
@@ -487,8 +485,8 @@ pub fn main(d: Dir, n: Net, c: Clock, r: Random, tasks: Tasks, e: Env, out: Stdo
         session_max_lifetime_ms: SESSION_LIFETIME, renew_after_ms: RENEW_AFTER,
         challenge_ttl_ms: CEREMONY_TTL, callback_timeout_ms: 10000, return_to_param: "next")
     let (calls, take incoming): (Sender[Call], Receiver[Call]) = channel.new(16)
-    let db = task.spawn(tasks, bytes 67108864, StoreEnv(calls: take incoming, clock: c, random: r,
-        issuer: clone(issuer), client_id: clone(client_id), rp: take rp), serve_store)
+    let db = task.spawn(tasks, bytes 67108864,
+        StoreEnv(calls: take incoming, clock: c, random: r, rp: take rp), serve_store)
     let now = option.unwrap(std.time.from_unix_ms((host.wall_ms(c) / 1000 - 3600) * 1000))
     let until = option.unwrap(std.time.from_unix_ms((host.wall_ms(c) / 1000 + 86400) * 1000))
     let mut ca = result.unwrap(std.https.run_ca(r, "auth-interop app CA", now, until))

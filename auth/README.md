@@ -60,6 +60,9 @@ authorization code. The callback exchanges that code once and passes the request
 `TokenReply` and the exchange deadline to the verifier hook. It generates a session
 registration after the verifier returns an identity, then calls the completion transaction.
 The callback clears the pre-authentication cookie on success and refusal.
+`oidc_client.provider_issuer` and `oidc_client.provider_client_id` read the validated
+provider identity from the client, so `begin_tx` passes them to `auth.begin_oidc_flow`
+without keeping its own copy. The client secret has no accessor.
 
 Use `oidc_client.verify` for standard OIDC or OAuth user-info. `OidcIdToken` requires
 `include_nonce: true`, which discovery sets. `OAuth2UserInfo` takes the TLS endpoint,
