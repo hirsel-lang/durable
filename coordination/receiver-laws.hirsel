@@ -351,6 +351,7 @@ fn start_receiver(
         subscription_read_bytes: None,
         frame_bytes: Some(65536),
         stream_queue: Some(4),
+        services: runner.no_services(),
     )
     let config: runner.PlaceConfig[
         jwtbind.PublicGrant,

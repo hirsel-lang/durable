@@ -348,6 +348,7 @@ fn keyed_delivery(
         subscription_read_bytes: None,
         frame_bytes: Some(65536),
         stream_queue: Some(4),
+        services: runner.no_services(),
     )
     let cfg: runner.PlaceConfig[
         Grant,
