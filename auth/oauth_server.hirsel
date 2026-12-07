@@ -78,7 +78,9 @@ pub type TrustedProxy: shareable + send {
 /// `trusted_proxy` is `Some(TrustedProxy(peers, header))`, a request whose transport peer
 /// matches one of `peers` must supply the client IP as one literal in a single `header` field
 /// (registration answers 400 when it is missing, repeated, a list or malformed); a forwarded
-/// header from any other peer is ignored. A used registered client with no live refresh family
+/// header from any other peer is ignored. A `peers` entry with a zero-bit prefix (`0.0.0.0/0`,
+/// `::/0`) would trust every peer and is refused with `BadProxy`. A request over a Unix socket
+/// is charged to one shared `"unix"` source key, which is meant for a local-only listener. A used registered client with no live refresh family
 /// and no use within `used_client_idle_ms` (`DEFAULT_USED_CLIENT_IDLE_MS` is 30 days) is swept
 /// the same way; `clients` are never swept. Every limit and lifetime field must be nonzero.
 pub type Config: shareable + send {
@@ -753,6 +755,12 @@ pub fn server(take cfg: Config) -> Result[Server, ConfigError] {
     if let Some(proxy) = view cfg.trusted_proxy {
         if list.len(proxy.peers) == 0 || !header_name_ok(proxy.header) {
             return Error(BadProxy)
+        }
+        // A zero-bit prefix trusts every peer, so any client could choose its own source key.
+        for p in proxy.peers {
+            if std.net.prefix_length(p) == 0 {
+                return Error(BadProxy)
+            }
         }
     }
     let resolved = take cfg

@@ -1887,10 +1887,11 @@ fn law_oauth_ipv6_source_key_groups_by_64_prefix(
 
 /// bug: oauth_server.server silently replaces 0 with a hidden default for
 /// unused_clients_per_source_max or used_client_idle_ms, unlike every other limit field, or
-/// accepts an empty/malformed trusted_proxy configuration.
+/// accepts an empty/malformed trusted_proxy configuration or a zero-bit peer prefix that
+/// trusts every client.
 /// oracle: A base Config with explicit defaults is Ok; setting either field to 0 returns
-/// Error(BadLifetime); empty peers or an invalid header name in trusted_proxy returns
-/// Error(BadProxy).
+/// Error(BadLifetime); empty peers, an invalid header name or a 0.0.0.0/0 or ::/0 peer in
+/// trusted_proxy returns Error(BadProxy).
 @test
 fn law_oauth_config_refuses_zero_dcr_limits_and_bad_proxy() -> Result[(), ()] {
     let base = fn() -> oauth_server.Config {
@@ -1942,6 +1943,20 @@ fn law_oauth_config_refuses_zero_dcr_limits_and_bad_proxy() -> Result[(), ()] {
     ))
     let Error(BadProxy) = oauth_server.server(take bad_header) else {
         fail("invalid trusted_proxy header was not refused with BadProxy")
+    }
+    for any in ["0.0.0.0/0", "::/0"] {
+        let mut wide = base()
+        wide
+            .trusted_proxy = Some(oauth_server.TrustedProxy(
+            peers: [
+                option.unwrap(std.net.parse_prefix("127.0.0.1/32")),
+                option.unwrap(std.net.parse_prefix(any)),
+            ],
+            header: "Fly-Client-IP",
+        ))
+        let Error(BadProxy) = oauth_server.server(take wide) else {
+            fail("zero-bit trusted_proxy prefix was not refused with BadProxy")
+        }
     }
     Ok(())
 }

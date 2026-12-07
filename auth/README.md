@@ -231,7 +231,9 @@ RFC 9207 `iss` on the authorization response.
   `CF-Connecting-IP`), a request whose transport peer matches one of `peers` must supply the
   client IP as one literal in a single `header` field, and `register` answers 400 when that
   field is missing, repeated, a list or malformed. Forwarded headers from untrusted peers are
-  ignored. A used registered client with no live refresh family and no use within
+  ignored. A `peers` entry with a zero-bit prefix (`0.0.0.0/0`, `::/0`) would trust every peer,
+  so `server` refuses it with `BadProxy`. A request over a Unix socket is charged to one shared
+  `"unix"` source key; that is meant for a local-only listener. A used registered client with no live refresh family and no use within
   `used_client_idle_ms` is swept the same way. Static `Config.clients` are never swept.
 
 `oauth_server.mount(mut routes, server, handler)` adds the metadata, authorize (GET and POST),
