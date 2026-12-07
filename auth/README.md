@@ -218,14 +218,20 @@ RFC 9207 `iss` on the authorization response.
   authorization request's target as the return parameter.
 - `origin`: the `auth.OriginPolicy` that the consent form's POST must pass.
 - `code_ttl_ms` (at most 10 minutes), `consent_ttl_ms`, `refresh_ttl_ms` and `access_max_s`.
-- `client_ttl_ms`, `unused_clients_max`, `unused_clients_per_source_max` and
-  `used_client_idle_ms` bound dynamic registration: a registered client that completes no code
+- `client_ttl_ms`, `unused_clients_max`, `unused_clients_per_source_max`,
+  `used_client_idle_ms` and `trusted_proxy` bound dynamic registration: every limit and
+  lifetime field must be nonzero (`DEFAULT_UNUSED_CLIENTS_PER_SOURCE_MAX` is 8 and
+  `DEFAULT_USED_CLIENT_IDLE_MS` is 30 days). A registered client that completes no code
   exchange within `client_ttl_ms` (24 hours is a good default) ends and is swept; while
   `unused_clients_max` (say 1024) such clients are live globally, or
-  `unused_clients_per_source_max` (0 defaults to 8) are live for the request's peer address,
-  `register` answers 429 with `Retry-After`. A used registered client with no live refresh
-  family and no use within `used_client_idle_ms` (0 defaults to 30 days) is swept the same way.
-  Static `Config.clients` are never swept.
+  `unused_clients_per_source_max` are live for the request's source key, `register` answers
+  429 with `Retry-After`. IPv4 keys on the full address (v4-mapped IPv6 keys as IPv4), and
+  IPv6 keys on its `/64` prefix. With `trusted_proxy: None`, the source is the transport
+  peer; with `Some(TrustedProxy(peers, header))` (for example `Fly-Client-IP` or
+  `CF-Connecting-IP`), a request whose transport peer matches one of `peers` may supply the
+  client IP in a single `header` field, and forwarded headers from untrusted peers are
+  ignored. A used registered client with no live refresh family and no use within
+  `used_client_idle_ms` is swept the same way. Static `Config.clients` are never swept.
 
 `oauth_server.mount(mut routes, server, handler)` adds the metadata, authorize (GET and POST),
 token and register routes. Only metadata, token and register answer CORS preflights. Route

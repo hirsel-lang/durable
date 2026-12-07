@@ -270,7 +270,18 @@ fn oa_verifier(issuer: String, audience: String, c: Clock) -> jwtbind.PublicVeri
 }
 
 fn oa_start(n: Net, real: Clock, c: Clock, tasks: Tasks, r: Random) -> OaRig waits {
-    oa_start_with(n, real, c, tasks, r, OA_UNUSED_MAX, 0, 3600000, 0)
+    oa_start_with(
+        n,
+        real,
+        c,
+        tasks,
+        r,
+        OA_UNUSED_MAX,
+        oauth_server.DEFAULT_UNUSED_CLIENTS_PER_SOURCE_MAX,
+        3600000,
+        oauth_server.DEFAULT_USED_CLIENT_IDLE_MS,
+        None,
+    )
 }
 
 fn oa_start_with(
@@ -283,6 +294,7 @@ fn oa_start_with(
     per_source_max: u64,
     refresh_ttl_ms: u64,
     used_client_idle_ms: u64,
+    take trusted_proxy: Option[oauth_server.TrustedProxy],
 ) -> OaRig waits {
     let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 16))
     let ip_b = result.unwrap(std.net.parse_ip("::1"))
@@ -318,6 +330,7 @@ fn oa_start_with(
         unused_clients_max: unused_max,
         unused_clients_per_source_max: per_source_max,
         used_client_idle_ms: used_client_idle_ms,
+        trusted_proxy: take trusted_proxy,
     )
     let server = match oauth_server.server(take cfg) {
         Ok(take s) => take s,
@@ -642,12 +655,24 @@ fn oa_register(rig: OaRig) -> (std.http_client.ResponseHead, String) waits {
 }
 
 fn oa_register_at(rig: OaRig, addr: Addr) -> (std.http_client.ResponseHead, String) waits {
+    oa_register_with(rig, addr, [])
+}
+
+fn oa_register_with(
+    rig: OaRig,
+    addr: Addr,
+    extra: List[(String, String)],
+) -> (std.http_client.ResponseHead, String) waits {
+    let mut headers: List[(String, String)] = [("Content-Type", "application/json")]
+    for (k, v) in extra {
+        list.push(mut headers, (clone(k), clone(v)))
+    }
     oa_http_at(
         rig,
         addr,
         "POST",
         "/oauth/register",
-        [("Content-Type", "application/json")],
+        take headers,
         "{\"redirect_uris\":[\"https://app.example/cb\"],\"token_endpoint_auth_method\":\"none\"}",
     )
 }
@@ -1582,7 +1607,18 @@ fn law_oauth_per_source_dcr_budget_caps_one_peer_without_blocking_another(
     r: Random,
 ) -> Result[(), ()] waits {
     let (c, _hand) = oa_clock()
-    let rig = oa_start_with(n, real, c, tasks, r, 16, 0, 3600000, 0)
+    let rig = oa_start_with(
+        n,
+        real,
+        c,
+        tasks,
+        r,
+        16,
+        oauth_server.DEFAULT_UNUSED_CLIENTS_PER_SOURCE_MAX,
+        3600000,
+        oauth_server.DEFAULT_USED_CLIENT_IDLE_MS,
+        None,
+    )
     let (first_head, first_body) = oa_register_at(rig, rig.addr)
     assert(std.http_client.status(first_head) == 201)
     let first_client = option.unwrap(oa_json(first_body, "/client_id"))
@@ -1626,7 +1662,18 @@ fn law_oauth_idle_used_client_is_swept_unless_family_lives_or_static(
     let mut hand = take wall
     let idle_ms = 3600000u64
     let refresh_ms = 7200000u64
-    let rig = oa_start_with(n, real, c, tasks, r, OA_UNUSED_MAX, 0, refresh_ms, idle_ms)
+    let rig = oa_start_with(
+        n,
+        real,
+        c,
+        tasks,
+        r,
+        OA_UNUSED_MAX,
+        oauth_server.DEFAULT_UNUSED_CLIENTS_PER_SOURCE_MAX,
+        refresh_ms,
+        idle_ms,
+        None,
+    )
     let (reg_a, body_a) = oa_register(rig)
     assert(std.http_client.status(reg_a) == 201)
     let client_a = option.unwrap(oa_json(body_a, "/client_id"))
@@ -1733,5 +1780,168 @@ fn law_oauth_idle_used_client_is_swept_unless_family_lives_or_static(
     )
     assert(std.http_client.status(cli_still) == 200)
     oa_end(take rig)
+    Ok(())
+}
+
+/// bug: Behind a reverse proxy every client shares the proxy's transport peer so one client
+/// exhausts the per-source budget for all of them; or a spoofed forwarded header from an
+/// untrusted peer lets an attacker forge fresh source keys.
+/// oracle: With trusted_proxy=[127.0.0.1/32] + Fly-Client-IP and per_source_max=2, clients A
+/// (198.51.100.10) and B (198.51.100.11) behind 127.0.0.1 each get 2 registrations before 429,
+/// v4-mapped ::ffff:198.51.100.10 shares A's exhausted budget, and untrusted peer ::1 cannot
+/// bypass its 2-registration cap by spoofing Fly-Client-IP.
+@test
+fn law_oauth_trusted_proxy_attributes_source_and_ignores_untrusted_header(
+    n: Net,
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), ()] waits {
+    let (c, _hand) = oa_clock()
+    let proxy = oauth_server.TrustedProxy(
+        peers: [option.unwrap(std.net.parse_prefix("127.0.0.1/32"))],
+        header: "Fly-Client-IP",
+    )
+    let rig = oa_start_with(
+        n,
+        real,
+        c,
+        tasks,
+        r,
+        16,
+        2,
+        3600000,
+        oauth_server.DEFAULT_USED_CLIENT_IDLE_MS,
+        Some(take proxy),
+    )
+    // Client A behind trusted proxy 127.0.0.1 gets 2 slots, then 429.
+    for _ in 0u64 .. 2u64 {
+        let (ok, _) = oa_register_with(rig, rig.addr, [("Fly-Client-IP", "198.51.100.10")])
+        assert(std.http_client.status(ok) == 201)
+    }
+    let (a_full, _) = oa_register_with(rig, rig.addr, [("Fly-Client-IP", "198.51.100.10")])
+    assert(std.http_client.status(a_full) == 429)
+    assert(oa_header(a_full, b"Retry-After") == Some("60"))
+    // IPv4-mapped IPv6 for client A keys as IPv4 and shares A's exhausted budget.
+    let (a_mapped, _) = oa_register_with(rig, rig.addr, [("Fly-Client-IP", "::ffff:198.51.100.10")])
+    assert(std.http_client.status(a_mapped) == 429)
+    // Client B behind the same trusted proxy gets its own 2-slot budget.
+    for _ in 0u64 .. 2u64 {
+        let (ok, _) = oa_register_with(rig, rig.addr, [("Fly-Client-IP", "198.51.100.11")])
+        assert(std.http_client.status(ok) == 201)
+    }
+    let (b_full, _) = oa_register_with(rig, rig.addr, [("Fly-Client-IP", "198.51.100.11")])
+    assert(std.http_client.status(b_full) == 429)
+    // Untrusted peer ::1 cannot change its source key by spoofing Fly-Client-IP.
+    let (u1, _) = oa_register_with(rig, rig.peer_b, [("Fly-Client-IP", "203.0.113.1")])
+    assert(std.http_client.status(u1) == 201)
+    let (u2, _) = oa_register_with(rig, rig.peer_b, [("Fly-Client-IP", "203.0.113.2")])
+    assert(std.http_client.status(u2) == 201)
+    let (u3, _) = oa_register_with(rig, rig.peer_b, [("Fly-Client-IP", "203.0.113.3")])
+    assert(std.http_client.status(u3) == 429)
+    oa_end(take rig)
+    Ok(())
+}
+
+/// bug: Keying IPv6 sources on the full /128 address lets one host rotate addresses within its
+/// /64 allocation to get a fresh DCR budget on every request.
+/// oracle: With per_source_max=2, two distinct addresses in 2001:db8:1:2::/64 exhaust the
+/// budget so a third address in that /64 gets 429, while an address in 2001:db8:1:3::/64
+/// succeeds with 201.
+@test
+fn law_oauth_ipv6_source_key_groups_by_64_prefix(
+    n: Net,
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), ()] waits {
+    let (c, _hand) = oa_clock()
+    let proxy = oauth_server.TrustedProxy(
+        peers: [option.unwrap(std.net.parse_prefix("127.0.0.1/32"))],
+        header: "CF-Connecting-IP",
+    )
+    let rig = oa_start_with(
+        n,
+        real,
+        c,
+        tasks,
+        r,
+        16,
+        2,
+        3600000,
+        oauth_server.DEFAULT_USED_CLIENT_IDLE_MS,
+        Some(take proxy),
+    )
+    let (r1, _) = oa_register_with(rig, rig.addr, [("CF-Connecting-IP", "2001:db8:1:2::1")])
+    assert(std.http_client.status(r1) == 201)
+    let (r2, _) = oa_register_with(rig, rig.addr, [("CF-Connecting-IP", "2001:db8:1:2::2")])
+    assert(std.http_client.status(r2) == 201)
+    let (r3, _) = oa_register_with(rig, rig.addr, [("CF-Connecting-IP", "2001:db8:1:2:ffff::99")])
+    assert(std.http_client.status(r3) == 429)
+    assert(oa_header(r3, b"Retry-After") == Some("60"))
+    let (other, _) = oa_register_with(rig, rig.addr, [("CF-Connecting-IP", "2001:db8:1:3::1")])
+    assert(std.http_client.status(other) == 201)
+    oa_end(take rig)
+    Ok(())
+}
+
+/// bug: oauth_server.server silently replaces 0 with a hidden default for
+/// unused_clients_per_source_max or used_client_idle_ms, unlike every other limit field, or
+/// accepts an empty/malformed trusted_proxy configuration.
+/// oracle: A base Config with explicit defaults is Ok; setting either field to 0 returns
+/// Error(BadLifetime); empty peers or an invalid header name in trusted_proxy returns
+/// Error(BadProxy).
+@test
+fn law_oauth_config_refuses_zero_dcr_limits_and_bad_proxy() -> Result[(), ()] {
+    let base = fn() -> oauth_server.Config {
+        oauth_server.Config(
+            issuer: "https://auth.example",
+            authorize_path: "/oauth/authorize",
+            token_path: "/oauth/token",
+            register_path: "/oauth/register",
+            resources: [OA_MCP],
+            scopes: ["mcp"],
+            clients: [],
+            sign_in: "/sign-in",
+            return_to_param: "next",
+            origin: auth.origin_policy(result.unwrap(auth.browser_origin("https://auth.example"))),
+            code_ttl_ms: OA_CODE_TTL,
+            consent_ttl_ms: 300000,
+            refresh_ttl_ms: 3600000,
+            access_max_s: 600,
+            client_ttl_ms: OA_CLIENT_TTL,
+            unused_clients_max: 16,
+            unused_clients_per_source_max: oauth_server.DEFAULT_UNUSED_CLIENTS_PER_SOURCE_MAX,
+            used_client_idle_ms: oauth_server.DEFAULT_USED_CLIENT_IDLE_MS,
+            trusted_proxy: None,
+        )
+    }
+    let Ok(_) = oauth_server.server(base()) else {
+        fail("base config was refused")
+    }
+    let mut zero_per_source = base()
+    zero_per_source.unused_clients_per_source_max = 0
+    let Error(BadLifetime) = oauth_server.server(take zero_per_source) else {
+        fail("zero unused_clients_per_source_max was not refused with BadLifetime")
+    }
+    let mut zero_idle = base()
+    zero_idle.used_client_idle_ms = 0
+    let Error(BadLifetime) = oauth_server.server(take zero_idle) else {
+        fail("zero used_client_idle_ms was not refused with BadLifetime")
+    }
+    let mut empty_peers = base()
+    empty_peers.trusted_proxy = Some(oauth_server.TrustedProxy(peers: [], header: "Fly-Client-IP"))
+    let Error(BadProxy) = oauth_server.server(take empty_peers) else {
+        fail("empty trusted_proxy peers was not refused with BadProxy")
+    }
+    let mut bad_header = base()
+    bad_header
+        .trusted_proxy = Some(oauth_server.TrustedProxy(
+        peers: [option.unwrap(std.net.parse_prefix("127.0.0.1/32"))],
+        header: "Bad Header",
+    ))
+    let Error(BadProxy) = oauth_server.server(take bad_header) else {
+        fail("invalid trusted_proxy header was not refused with BadProxy")
+    }
     Ok(())
 }

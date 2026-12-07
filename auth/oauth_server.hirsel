@@ -54,6 +54,14 @@ pub type Client: codec + shareable + send {
     issued_at_s: u64
 }
 
+/// A trusted reverse-proxy hop that attests the client's IP address in a single header
+/// (for example `Fly-Client-IP` or `CF-Connecting-IP`). Only requests whose transport peer
+/// matches one of `peers` may supply the client address through `header`.
+pub type TrustedProxy: shareable + send {
+    peers: List[std.net.Prefix],
+    header: String
+}
+
 /// `issuer` is the https URL (http only on 127.0.0.1, [::1] or localhost) that metadata,
 /// the `iss` response parameter and every minted token's `iss` carry; give the mcp bearer
 /// grant the same value. The three paths are where `mount` serves the endpoints on the
@@ -63,10 +71,14 @@ pub type Client: codec + shareable + send {
 /// browser policy the consent POST is checked against. A registered client that completes no
 /// code exchange within `client_ttl_ms` (24 h is a good default) ends and is swept; while
 /// `unused_clients_max` (say 1024) such clients are live globally, or
-/// `unused_clients_per_source_max` (0 defaults to 8) are live for the request's peer address,
-/// registration answers 429. A used registered client with no live refresh family and no use
-/// within `used_client_idle_ms` (0 defaults to 30 days) is swept the same way; `clients` are
-/// never swept.
+/// `unused_clients_per_source_max` (`DEFAULT_UNUSED_CLIENTS_PER_SOURCE_MAX` is 8) are live
+/// for the request's source key, registration answers 429. An IPv4 source keys on the full
+/// address (v4-mapped IPv6 keys as IPv4), and an IPv6 source keys on its /64 prefix. When
+/// `trusted_proxy` is `Some(TrustedProxy(peers, header))`, a request whose transport peer
+/// matches one of `peers` may supply the client IP in a single `header` field; a forwarded
+/// header from any other peer is ignored. A used registered client with no live refresh family
+/// and no use within `used_client_idle_ms` (`DEFAULT_USED_CLIENT_IDLE_MS` is 30 days) is swept
+/// the same way; `clients` are never swept. Every limit and lifetime field must be nonzero.
 pub type Config: shareable + send {
     issuer: String,
     authorize_path: String,
@@ -85,7 +97,8 @@ pub type Config: shareable + send {
     client_ttl_ms: u64,
     unused_clients_max: u64,
     unused_clients_per_source_max: u64,
-    used_client_idle_ms: u64
+    used_client_idle_ms: u64,
+    trusted_proxy: Option[TrustedProxy]
 }
 
 pub type ConfigError: send =
@@ -96,6 +109,7 @@ pub type ConfigError: send =
     | BadClient
     | BadLifetime
     | BadSignIn
+    | BadProxy
 
 /// A checked Config with its metadata document.
 pub opaque type Server: shareable + send {
@@ -651,6 +665,19 @@ fn push_endpoint(mut out: String, origin: String, name: String, path: String) {
     push_member(mut out, name, url)
 }
 
+fn header_name_ok(name: String) -> bool {
+    let n = string.byte_len(name)
+    if n == 0 || n > NAME_MAX {
+        return false
+    }
+    for b in string.as_bytes(name) {
+        if !std.http1.token(b) {
+            return false
+        }
+    }
+    true
+}
+
 /// Checks cfg and builds its RFC 8414 metadata.
 pub fn server(take cfg: Config) -> Result[Server, ConfigError] {
     let Some(u) = web_url(cfg.issuer) else {
@@ -716,16 +743,17 @@ pub fn server(take cfg: Config) -> Result[Server, ConfigError] {
         || cfg.access_max_s == 0
         || cfg.access_max_s > ACCESS_MAX_S
         || cfg.client_ttl_ms == 0
-        || cfg.unused_clients_max == 0 {
+        || cfg.unused_clients_max == 0
+        || cfg.unused_clients_per_source_max == 0
+        || cfg.used_client_idle_ms == 0 {
         return Error(BadLifetime)
     }
-    let mut resolved = take cfg
-    if resolved.unused_clients_per_source_max == 0 {
-        resolved.unused_clients_per_source_max = DEFAULT_UNUSED_CLIENTS_PER_SOURCE_MAX
+    if let Some(proxy) = view cfg.trusted_proxy {
+        if list.len(proxy.peers) == 0 || !header_name_ok(proxy.header) {
+            return Error(BadProxy)
+        }
     }
-    if resolved.used_client_idle_ms == 0 {
-        resolved.used_client_idle_ms = DEFAULT_USED_CLIENT_IDLE_MS
-    }
+    let resolved = take cfg
     let mut doc = string.from("{\"issuer\":")
     std.json.push_quoted(mut doc, resolved.issuer)
     push_endpoint(mut doc, origin, "authorization_endpoint", resolved.authorize_path)
@@ -1430,12 +1458,69 @@ fn listed[in a](x: std.json.ObjectIndex[in a], name: String, allowed: List[Strin
     true
 }
 
-fn source_key(req: std.http.Request) -> String {
+fn peer_trusted(ip: Ip, peers: List[std.net.Prefix]) -> bool {
+    let unmapped = std.net.unmap_v4(ip)
+    for prefix in peers {
+        if std.net.contains(prefix, ip) || std.net.contains(prefix, unmapped) {
+            return true
+        }
+    }
+    false
+}
+
+fn attested_ip(req: std.http.Request, header: String) -> Option[Ip] {
+    let name = string.as_bytes(header)
+    let Some(raw) = std.http.field(req, name) else {
+        return None
+    }
+    // A repeated header is ambiguous; ignore it rather than picking one.
+    if std.http.field_at(req, name, 1) != None {
+        return None
+    }
+    let mut start = 0u64
+    let mut end = list.len(raw)
+    while start < end && (raw[start] == b' ' || raw[start] == b'\t') {
+        start += 1
+    }
+    while end > start && (raw[end - 1] == b' ' || raw[end - 1] == b'\t') {
+        end -= 1
+    }
+    let Some(text) = string.view_utf8(list.slice(raw, start, end)) else {
+        return None
+    }
+    match std.net.parse_ip(text) {
+        Ok(ip) => Some(ip),
+        Error(_) => None,
+    }
+}
+
+fn ip_source_key(ip: Ip) -> String {
+    let canonical = std.net.unmap_v4(ip)
+    let mut out = string.from("ip:")
+    match canonical {
+        V4(_, _, _, _) => std.net.push_ip(mut out, canonical),
+        V6(_, _, _, _, _, _, _, _) => {
+            std.net.push_prefix(mut out, option.unwrap(std.net.prefix(canonical, 64)))
+        },
+    }
+    take out
+}
+
+fn source_key(req: std.http.Request, s: Server) -> String {
     match std.http.transport_peer(req) {
-        IpPeer(ip) => {
-            let mut out = string.from("ip:")
-            std.net.push_ip(mut out, std.net.unmap_v4(ip))
-            take out
+        IpPeer(peer_ip) => {
+            let ip = match view s.cfg.trusted_proxy {
+                Some(proxy) => if peer_trusted(peer_ip, proxy.peers) {
+                    match attested_ip(req, proxy.header) {
+                        Some(client_ip) => client_ip,
+                        None => peer_ip,
+                    }
+                } else {
+                    peer_ip
+                },
+                None => peer_ip,
+            }
+            ip_source_key(ip)
         },
         UnixPeer => string.from("unix"),
     }
@@ -1513,7 +1598,7 @@ fn register(
     )
     let issued = match run(EnrollClient(Enrollment(
         client: clone(client),
-        source: source_key(req),
+        source: source_key(req, s),
         ttl_ms: s.cfg.client_ttl_ms,
         unused_max: s.cfg.unused_clients_max,
         per_source_max: s.cfg.unused_clients_per_source_max,
