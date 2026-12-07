@@ -317,16 +317,29 @@ fn derived_reads(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), sto
     publish_both(mut dest, c, h, older.pos, peer.pos)
     compare(dest, h, older, peer)
     let _ = write(mut a, x, b"cash", Some(10))
+    let middle = snapshot(a, x)
     let _ = write(mut a, x, b"held", None)
     let newer = snapshot(a, x)
+    let mut last = older.pos
     loop {
-        match step(mut dest, "left") {
-            Merging => break,
+        let stepped = step(mut dest, "left")
+        let at = option.unwrap(published(dest, h[0]))
+        require(at >= last, "left projection went backwards")
+        last = at
+        // The follower may still be reading an earlier cut when a merge starts.
+        if at == older.pos {
+            compare(dest, h, older, peer)
+        } else if at == middle.pos {
+            compare(dest, h, middle, peer)
+        } else {
+            compare(dest, h, newer, peer)
+        }
+        match stepped {
+            Merging if at == newer.pos => break,
             Idle => host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 1)),
             _ => (),
         }
     }
-    compare(dest, h, newer, peer)
     // Right's source moves only now, so its image above is still `peer`.
     let _ = write(mut b, y, b"cash", Some(8))
     let _ = write(mut b, y, b"held", Some(2))
