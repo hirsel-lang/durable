@@ -31,8 +31,10 @@ fn same(entry: Entry) -> Result[Step, Invalid] {
 }
 
 fn fresh(epoch: u32) -> Result[Step, Invalid] {
-    Ok(Step(entry: Entry(epoch: epoch, state: Creating, reach: None, refused: None),
-        effect: Ensure(epoch)))
+    Ok(Step(
+        entry: Entry(epoch: epoch, state: Creating, reach: None, refused: None),
+        effect: Ensure(epoch),
+    ))
 }
 
 pub fn step(take prior: Option[Entry], event: Event) -> Result[Step, Invalid] {
@@ -62,40 +64,82 @@ pub fn step(take prior: Option[Entry], event: Event) -> Result[Step, Invalid] {
             } else {
                 clone(entry.state)
             }
-            Ok(Step(entry: Entry(epoch: entry.epoch, state: take state, reach: Some(clone(reach)),
-                refused: None), effect: Nothing))
+            Ok(Step(
+                entry: Entry(
+                    epoch: entry.epoch,
+                    state: take state,
+                    reach: Some(clone(reach)),
+                    refused: None,
+                ),
+                effect: Nothing,
+            ))
         },
         Refused(epoch, why) => {
             if removed || epoch != entry.epoch {
                 return same(entry)
             }
             if let Gone = why {
-                return Ok(Step(entry: Entry(epoch: entry.epoch, state: Removed, reach: None,
-                    refused: Some(Gone)), effect: Nothing))
+                return Ok(Step(
+                    entry: Entry(
+                        epoch: entry.epoch,
+                        state: Removed,
+                        reach: None,
+                        refused: Some(Gone),
+                    ),
+                    effect: Nothing,
+                ))
             }
-            Ok(Step(entry: Entry(epoch: entry.epoch, state: clone(entry.state),
-                reach: clone(entry.reach), refused: Some(clone(why))), effect: Nothing))
+            Ok(Step(
+                entry: Entry(
+                    epoch: entry.epoch,
+                    state: clone(entry.state),
+                    reach: clone(entry.reach),
+                    refused: Some(clone(why)),
+                ),
+                effect: Nothing,
+            ))
         },
         Suspend => {
             if entry.state != (Active : State) {
                 return Error(NotActive)
             }
-            Ok(Step(entry: Entry(epoch: entry.epoch, state: Suspended, reach: clone(entry.reach),
-                refused: clone(entry.refused)), effect: Nothing))
+            Ok(Step(
+                entry: Entry(
+                    epoch: entry.epoch,
+                    state: Suspended,
+                    reach: clone(entry.reach),
+                    refused: clone(entry.refused),
+                ),
+                effect: Nothing,
+            ))
         },
         Resume => {
             if entry.state != (Suspended : State) {
                 return Error(NotSuspended)
             }
-            Ok(Step(entry: Entry(epoch: entry.epoch, state: Active, reach: clone(entry.reach),
-                refused: clone(entry.refused)), effect: Nothing))
+            Ok(Step(
+                entry: Entry(
+                    epoch: entry.epoch,
+                    state: Active,
+                    reach: clone(entry.reach),
+                    refused: clone(entry.refused),
+                ),
+                effect: Nothing,
+            ))
         },
         Remove => {
             if removed {
                 return same(entry)
             }
-            Ok(Step(entry: Entry(epoch: entry.epoch, state: Removed, reach: None,
-                refused: clone(entry.refused)), effect: Remove(entry.epoch)))
+            Ok(Step(
+                entry: Entry(
+                    epoch: entry.epoch,
+                    state: Removed,
+                    reach: None,
+                    refused: clone(entry.refused),
+                ),
+                effect: Remove(entry.epoch),
+            ))
         },
     }
 }

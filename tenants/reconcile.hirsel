@@ -26,12 +26,18 @@ pub fn plan(rows: List[(Bytes, lifecycle.Entry)], children: List[Bytes]) -> List
             }
         }
     }
-    std.list.sort(mut missing, fn(a: (Bytes, u32), b: (Bytes, u32)) -> Order {
-        list.compare_bytes(a.0, b.0)
-    })
-    std.list.sort(mut unwanted, fn(a: Bytes, b: Bytes) -> Order {
-        list.compare_bytes(a, b)
-    })
+    std.list.sort(
+        mut missing,
+        fn(a: (Bytes, u32), b: (Bytes, u32)) -> Order {
+            list.compare_bytes(a.0, b.0)
+        },
+    )
+    std.list.sort(
+        mut unwanted,
+        fn(a: Bytes, b: Bytes) -> Order {
+            list.compare_bytes(a, b)
+        },
+    )
     std.list.dedup(mut unwanted)
     let mut out: List[Drift] = list.with_capacity(list.len(missing) + list.len(unwanted))
     for m in missing {
@@ -47,8 +53,10 @@ const PAGE: u32 = 256
 
 /// Every registered key of the directory's class, or the refusal that stopped the
 /// listing. Never part of a class.
-pub fn census(grant: effects.Grant, take directory: String) -> Result[List[Bytes],
-    places.Refused] waits {
+pub fn census(
+    grant: effects.Grant,
+    take directory: String,
+) -> Result[List[Bytes], places.Refused] waits {
     let Some(class) = map.get(grant.classes, directory) else {
         return Error(Denied)
     }
@@ -68,8 +76,12 @@ pub fn census(grant: effects.Grant, take directory: String) -> Result[List[Bytes
 }
 
 /// Reads every row, plans against `children` and stages the repair of each drift.
-pub fn repair(mut tx: store.Tx, w: effects.Worker, dir: directory.Directory, children: List[
-    Bytes]) -> Result[List[Drift], directory.Error] {
+pub fn repair(
+    mut tx: store.Tx,
+    w: effects.Worker,
+    dir: directory.Directory,
+    children: List[Bytes],
+) -> Result[List[Drift], directory.Error] {
     let mut rows: List[(Bytes, lifecycle.Entry)] = list.new()
     for (id, saved) in directory.entries(tx, dir)? {
         list.push(mut rows, (clone(id), clone(saved.entry)))

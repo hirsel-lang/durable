@@ -17,8 +17,14 @@ type ExchangePeer: send {
 }
 
 fn token_peer(take peer: ExchangePeer) -> Option[List[Secret]] waits {
-    let ExchangePeer(net: take port, reply: take response, expect: take expect, secrets: want,
-        requests, profile) = take peer
+    let ExchangePeer(
+        net: take port,
+        reply: take response,
+        expect: take expect,
+        secrets: want,
+        requests,
+        profile,
+    ) = take peer
     let mut service = take port
     let mut slots: u64 = 0
     let mut connections = 0u64
@@ -80,13 +86,14 @@ fn token_peer(take peer: ExchangePeer) -> Option[List[Secret]] waits {
                 result.unwrap(provide.reply(mut service, take c, provide.net_reply(Count(n))))
                 let txt = result.unwrap(string.from_utf8(take headers))
                 let seen = if profile != None && answered == 1 {
-                    slots == 1 && string.find(txt, 0, "GET /user HTTP/1.1") != None && string.find(
-                        txt, 0, "User-Agent: hirsel-auth") != None && string.find(txt, 0,
-                        "Authorization: Bearer ") != None && string.find(txt, 0,
-                        "private-user-token") == None
+                    slots == 1
+                        && string.find(txt, 0, "GET /user HTTP/1.1") != None
+                        && string.find(txt, 0, "User-Agent: hirsel-auth") != None
+                        && string.find(txt, 0, "Authorization: Bearer ") != None
+                        && string.find(txt, 0, "private-user-token") == None
                 } else {
-                    let mut matched = slots == want && string.find(txt, 0,
-                        "POST /token HTTP/1.1") != None
+                    let mut matched = slots == want
+                        && string.find(txt, 0, "POST /token HTTP/1.1") != None
                     for e in expect {
                         if string.find(txt, 0, e) == None {
                             matched = false
@@ -119,11 +126,14 @@ fn token_peer(take peer: ExchangePeer) -> Option[List[Secret]] waits {
 
 fn signed_id(r: Random, nonce: String) -> String {
     let mut key: Bytes = list.new()
-    assert(std.hex.decode(mut key,
-        b"302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"))
+    assert(std.hex.decode(
+        mut key,
+        b"302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+    ))
     let signer = std.jwt.signer(EdDsa, r, result.unwrap(secret.seal(take key, "sign(ed25519)")))
     let mut claims = string.from(
-        "{\"iss\":\"https://issuer.test\",\"sub\":\"42\",\"aud\":\"client +~\",\"iat\":900,\"exp\":1100,\"nonce\":")
+        "{\"iss\":\"https://issuer.test\",\"sub\":\"42\",\"aud\":\"client +~\",\"iat\":900,\"exp\":1100,\"nonce\":",
+    )
     std.json.push_quoted(mut claims, nonce)
     string.push(mut claims, "}")
     let mut token = string.new()
@@ -134,20 +144,35 @@ fn signed_id(r: Random, nonce: String) -> String {
 @test
 fn oidc_exchange_and_consume(r: Random, tasks: Tasks) -> Result[(), store.Error] waits {
     let (c, take hand) = provide.clock(0, 1000000)
-    let mut db = result.unwrap(
-        store.memory(c, r, store.writer_opening(Memory, 268435456, store.default_settings())))
+    let mut db = result
+        .unwrap(store.memory(
+        c,
+        r,
+        store.writer_opening(Memory, 268435456, store.default_settings()),
+    ))
     let t = store.bind_declaration(mut db, Migrate, auth.declare)?
     let (take browser, take seed) = auth.fresh_challenge(r)
     let parsed = result.unwrap(auth.parse_provider_jwks(JWKS))
-    let start: (auth.Tables, auth.ChallengeSeed, auth.ProviderJwks) = (clone(t), take seed,
-        take parsed)
-    let issued = store.run(mut db, None, start, fn(mut tx, env) -> Result[auth.OidcRequest,
-        auth.Error] {
-        let p = auth.Provider(issuer: ISS, client_id: CLIENT,
-            token_endpoint: "https://issuer.test/token", redirect_uri: "https://client.test/cb")
-        auth.cache_provider(mut tx, env.0, p, env.2, 1100000)?
-        auth.begin_oidc(mut tx, env.0, ISS, env.1, 60000)
-    })?
+    let start: (
+        auth.Tables,
+        auth.ChallengeSeed,
+        auth.ProviderJwks,
+    ) = (clone(t), take seed, take parsed)
+    let issued = store.run(
+        mut db,
+        None,
+        start,
+        fn(mut tx, env) -> Result[auth.OidcRequest, auth.Error] {
+            let p = auth.Provider(
+                issuer: ISS,
+                client_id: CLIENT,
+                token_endpoint: "https://issuer.test/token",
+                redirect_uri: "https://client.test/cb",
+            )
+            auth.cache_provider(mut tx, env.0, p, env.2, 1100000)?
+            auth.begin_oidc(mut tx, env.0, ISS, env.1, 60000)
+        },
+    )?
     let Committed(take create) = take issued else {
         fail("OIDC begin")
     }
@@ -172,20 +197,45 @@ fn oidc_exchange_and_consume(r: Random, tasks: Tasks) -> Result[(), store.Error]
     string.push(mut reply, json)
     let (n, port) = provide.net(bytes 65536)
     let mut expect: List[String] = list.new()
-    list.push(mut expect, string.from(
-        "grant_type=authorization_code&client_id=client+%2B%7E&redirect_uri=https%3A%2F%2Fclient.test%2Fcb&code="))
+    list.push(
+        mut expect,
+        string.from(
+            "grant_type=authorization_code&client_id=client+%2B%7E&redirect_uri=https%3A%2F%2Fclient.test%2Fcb&code=",
+        ),
+    )
     list.push(mut expect, string.from("&code_verifier="))
     // A confidential client's token endpoint expects a third sealed segment,
     // the client_secret_post field allowed by OpenID Connect Core §9.
     list.push(mut expect, string.from("&client_secret="))
-    let remote = task.spawn(tasks, bytes 1048576, ExchangePeer(net: take port, reply: take reply,
-        expect: take expect, secrets: 3, requests: 1, profile: None), token_peer)
+    let remote = task.spawn(
+        tasks,
+        bytes 1048576,
+        ExchangePeer(
+            net: take port,
+            reply: take reply,
+            expect: take expect,
+            secrets: 3,
+            requests: 1,
+            profile: None,
+        ),
+        token_peer,
+    )
     let ex = result.unwrap(auth.exchanger(n, tasks, c, System))
     let reader = store.reader(db)?
     let snap = store.snapshot(db)
     let jwks = result.unwrap(auth.load_provider_jwks(reader, snap, t, ISS))
-    let token = result.unwrap(auth.exchange_oidc(ex, reader, snap, t, prompt.challenge.state,
-        browser, "code", Some(app_secret()), 1000000000))
+    let token = result
+        .unwrap(auth.exchange_oidc(
+        ex,
+        reader,
+        snap,
+        t,
+        prompt.challenge.state,
+        browser,
+        "code",
+        Some(app_secret()),
+        1000000000,
+    ))
     let Some(_) = result.unwrap(task.join(take remote)) else {
         fail("OIDC exchange form")
     }
@@ -193,29 +243,40 @@ fn oidc_exchange_and_consume(r: Random, tasks: Tasks) -> Result[(), store.Error]
         fail("OIDC exchange")
     }
     let wrong = signed_id(r, "other")
-    let verification: (auth.Tables, String, String, String, String, auth.ProviderJwks) = (take t,
-        clone(prompt.challenge.state), take browser, take token, take wrong, take jwks)
-    let verified = store.run(mut db, None, verification, fn(mut tx, env) -> Result[(), auth.Error] {
-        if let Ok(_) = auth.finish_oidc(mut tx, env.0, env.1, env.2, env.4, env.5) {
-            fail("accepted wrong nonce")
-        }
-        if let Ok(_) = auth.finish_oidc(mut tx, env.0, env.1, "foreign-browser", env.3, env.5) {
-            fail("accepted wrong browser")
-        }
-        let mut damaged = string.from(env.3)
-        string.push(mut damaged, "A")
-        if let Ok(_) = auth.finish_oidc(mut tx, env.0, env.1, env.2, damaged, env.5) {
-            fail("accepted damaged token")
-        }
-        let identity = auth.finish_oidc(mut tx, env.0, env.1, env.2, env.3, env.5)?
-        if identity.issuer != ISS || identity.subject != "42" {
-            fail("wrong principal")
-        }
-        if let Ok(_) = auth.finish_oidc(mut tx, env.0, env.1, env.2, env.3, env.5) {
-            fail("replayed token")
-        }
-        Ok(())
-    })?
+    let verification: (
+        auth.Tables,
+        String,
+        String,
+        String,
+        String,
+        auth.ProviderJwks,
+    ) = (take t, clone(prompt.challenge.state), take browser, take token, take wrong, take jwks)
+    let verified = store.run(
+        mut db,
+        None,
+        verification,
+        fn(mut tx, env) -> Result[(), auth.Error] {
+            if let Ok(_) = auth.finish_oidc(mut tx, env.0, env.1, env.2, env.4, env.5) {
+                fail("accepted wrong nonce")
+            }
+            if let Ok(_) = auth.finish_oidc(mut tx, env.0, env.1, "foreign-browser", env.3, env.5) {
+                fail("accepted wrong browser")
+            }
+            let mut damaged = string.from(env.3)
+            string.push(mut damaged, "A")
+            if let Ok(_) = auth.finish_oidc(mut tx, env.0, env.1, env.2, damaged, env.5) {
+                fail("accepted damaged token")
+            }
+            let identity = auth.finish_oidc(mut tx, env.0, env.1, env.2, env.3, env.5)?
+            if identity.issuer != ISS || identity.subject != "42" {
+                fail("wrong principal")
+            }
+            if let Ok(_) = auth.finish_oidc(mut tx, env.0, env.1, env.2, env.3, env.5) {
+                fail("replayed token")
+            }
+            Ok(())
+        },
+    )?
     let Committed(_) = verified else {
         fail("OIDC verification")
     }
@@ -230,15 +291,22 @@ const EDGE_REDIRECT: String = "https://client.test/cb"
 const EDGE_DEADLINE: u64 = 1000000000
 
 fn edge_claim(spec: oidc_client.ProviderSpec, nonce: String) -> auth.ClaimedOidc {
-    auth.ClaimedOidc(issuer: clone(spec.issuer), client_id: clone(spec.client_id),
-        redirect_uri: clone(spec.redirect_uri), nonce: clone(nonce), return_to: "/app",
-        app_meta: b"")
+    auth.ClaimedOidc(
+        issuer: clone(spec.issuer),
+        client_id: clone(spec.client_id),
+        redirect_uri: clone(spec.redirect_uri),
+        nonce: clone(nonce),
+        return_to: "/app",
+        app_meta: b"",
+    )
 }
 
 fn law_sign(r: Random, claims: String, kid: Option[String]) -> String {
     let mut der: Bytes = list.new()
-    assert(std.hex.decode(mut der,
-        b"302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"))
+    assert(std.hex.decode(
+        mut der,
+        b"302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+    ))
     let key = result.unwrap(secret.seal(take der, "sign(ed25519)"))
     let signer = std.jwt.signer(EdDsa, r, take key)
     let tagged = match kid {
@@ -263,47 +331,89 @@ fn test_grant(kind: String, token: String, suffix: String) -> String {
 fn http_token_reply(status: String, text: String, keep_alive: bool) -> String {
     let mut reply = string.from("HTTP/1.1 ")
     string.push(mut reply, status)
-    string.push(mut reply, if keep_alive {
-        "\r\nContent-Length: "
-    } else {
-        "\r\nConnection: close\r\nContent-Length: "
-    })
+    string.push(
+        mut reply,
+        if keep_alive {
+            "\r\nContent-Length: "
+        } else {
+            "\r\nConnection: close\r\nContent-Length: "
+        },
+    )
     std.string.push_uint(mut reply, string.byte_len(text), 10, 0, '0')
     string.push(mut reply, "\r\n\r\n")
     string.push(mut reply, text)
     take reply
 }
 
-fn tls_edge_peer(tasks: Tasks, text: String, count: u64, confidential: bool) -> (Net, Task[Option[
-    List[Secret]]]) {
+fn tls_edge_peer(
+    tasks: Tasks,
+    text: String,
+    count: u64,
+    confidential: bool,
+) -> (Net, Task[Option[List[Secret]]]) {
     let (n, take port) = provide.net(bytes 65536)
     let reply = http_token_reply("200 OK", text, false)
     let mut expect: List[String] = ["&code=", "&code_verifier="]
     if confidential {
         list.push(mut expect, "&client_secret=")
     }
-    let remote = task.spawn(tasks, bytes 1048576, ExchangePeer(net: take port, reply: take reply,
-        expect: take expect, secrets: count, requests: 1, profile: None), token_peer)
+    let remote = task.spawn(
+        tasks,
+        bytes 1048576,
+        ExchangePeer(
+            net: take port,
+            reply: take reply,
+            expect: take expect,
+            secrets: count,
+            requests: 1,
+            profile: None,
+        ),
+        token_peer,
+    )
     (n, take remote)
 }
 
 fn test_oidc(mode: auth.ClientAuthMode) -> oidc_client.ProviderSpec {
-    oidc_client.ProviderSpec(issuer: ISS, client_id: CLIENT,
+    oidc_client.ProviderSpec(
+        issuer: ISS,
+        client_id: CLIENT,
         authorization_endpoint: "https://issuer.test/authorize",
-        token_endpoint: "https://issuer.test/token", jwks_uri: Some("https://issuer.test/jwks"),
-        redirect_uri: EDGE_REDIRECT, scopes: ["openid"], extra_authorize_params: list.new(),
-        client_auth: mode, verification: OidcIdToken, include_nonce: true, logout: LocalOnly,
-        leeway_secs: 0, signing_algorithms: oidc_client.default_signing_algorithms())
+        token_endpoint: "https://issuer.test/token",
+        jwks_uri: Some("https://issuer.test/jwks"),
+        redirect_uri: EDGE_REDIRECT,
+        scopes: ["openid"],
+        extra_authorize_params: list.new(),
+        client_auth: mode,
+        verification: OidcIdToken,
+        include_nonce: true,
+        logout: LocalOnly,
+        leeway_secs: 0,
+        signing_algorithms: oidc_client.default_signing_algorithms(),
+    )
 }
 
-fn finish_ceremony(mut db: store.Db, tables: auth.Tables, state: String, proof: auth.ChallengeProof,
-    iss: Option[String]) -> Result[auth.ClaimedOidc, auth.Error] waits {
-    let args: (auth.Tables, String, auth.ChallengeProof, Option[String]) = (clone(tables), clone(
-        state), clone(proof), clone(iss))
-    let output = store.run(mut db, None, args, fn(mut tx, input) -> Result[auth.ClaimedOidc,
-        auth.Error] {
-        auth.claim_oidc_flow(mut tx, input.0, input.1, input.2, input.3)
-    }) ?=> |_| Unavailable
+fn finish_ceremony(
+    mut db: store.Db,
+    tables: auth.Tables,
+    state: String,
+    proof: auth.ChallengeProof,
+    iss: Option[String],
+) -> Result[auth.ClaimedOidc, auth.Error] waits {
+    let args: (
+        auth.Tables,
+        String,
+        auth.ChallengeProof,
+        Option[String],
+    ) = (clone(tables), clone(state), clone(proof), clone(iss))
+    let output = store.run(
+        mut db,
+        None,
+        args,
+        fn(mut tx, input) -> Result[auth.ClaimedOidc, auth.Error] {
+            auth.claim_oidc_flow(mut tx, input.0, input.1, input.2, input.3)
+        },
+    )
+        ?=> |_| Unavailable
     match take output {
         Committed(take done) => {
             let store.Done(value: take value, ..) = take done
@@ -321,8 +431,12 @@ fn finish_ceremony(mut db: store.Db, tables: auth.Tables, state: String, proof: 
 fn law_ceremony_wal_clean_atomic_claim_and_rfc9207_iss(r: Random) -> Result[(), store.Error] waits {
     let (c, take wall) = provide.clock(0, 1000000)
     let mut hand = take wall
-    let mut db = result.unwrap(
-        store.memory(c, r, store.writer_opening(Memory, 268435456, store.default_settings())))
+    let mut db = result
+        .unwrap(store.memory(
+        c,
+        r,
+        store.writer_opening(Memory, 268435456, store.default_settings()),
+    ))
     let t = store.bind_declaration(mut db, Migrate, auth.declare)?
     let (take verifier, take seed) = auth.fresh_challenge(r)
     let proof = result.unwrap(auth.challenge_proof(verifier))
@@ -337,17 +451,41 @@ fn law_ceremony_wal_clean_atomic_claim_and_rfc9207_iss(r: Random) -> Result[(), 
     let wrong = result.unwrap(auth.challenge_proof(EDGE_VERIFIER))
     let meta = b"\x00\xffinvite\x01"
     let start_args: (auth.Tables, auth.ChallengeSeed, Bytes) = (clone(t), take seed, clone(meta))
-    let started = store.run(mut db, None, start_args, fn(mut tx, args) -> Result[auth.OidcRequest,
-        auth.Error] {
-        let mut large: Bytes = list.with_capacity(2049)
-        list.fill(mut large, 2049, 0)
-        let Error(Rejected) = auth.begin_oidc_flow(mut tx, args.0, ISS, CLIENT, EDGE_REDIRECT,
-            "/app", take large, args.1, 2000) else {
-            fail("oversized metadata admitted")
-        }
-        auth.begin_oidc_flow(mut tx, args.0, ISS, CLIENT, EDGE_REDIRECT, "/app", clone(args.2),
-            args.1, 2000)
-    })?
+    let started = store.run(
+        mut db,
+        None,
+        start_args,
+        fn(mut tx, args) -> Result[auth.OidcRequest, auth.Error] {
+            let mut large: Bytes = list.with_capacity(2049)
+            list.fill(mut large, 2049, 0)
+            let Error(
+                Rejected,
+            ) = auth.begin_oidc_flow(
+                mut tx,
+                args.0,
+                ISS,
+                CLIENT,
+                EDGE_REDIRECT,
+                "/app",
+                take large,
+                args.1,
+                2000,
+            ) else {
+                fail("oversized metadata admitted")
+            }
+            auth.begin_oidc_flow(
+                mut tx,
+                args.0,
+                ISS,
+                CLIENT,
+                EDGE_REDIRECT,
+                "/app",
+                clone(args.2),
+                args.1,
+                2000,
+            )
+        },
+    )?
     let Committed(issued) = started else {
         fail("valid ceremony did not commit")
     }
@@ -355,8 +493,9 @@ fn law_ceremony_wal_clean_atomic_claim_and_rfc9207_iss(r: Random) -> Result[(), 
     let Error(Rejected) = finish_ceremony(mut db, t, state, wrong, None) else {
         fail("foreign verifier accepted")
     }
-    let Error(Rejected) = finish_ceremony(mut db, t, state, proof, Some(
-        "https://other.test")) else {
+    let Error(
+        Rejected,
+    ) = finish_ceremony(mut db, t, state, proof, Some("https://other.test")) else {
         fail("issuer mix-up accepted")
     }
     let spent = result.unwrap(finish_ceremony(mut db, t, state, proof, Some(ISS)))
@@ -368,42 +507,74 @@ fn law_ceremony_wal_clean_atomic_claim_and_rfc9207_iss(r: Random) -> Result[(), 
     }
     let (take second_browser, take second_seed) = auth.fresh_challenge(r)
     let second_args: (auth.Tables, auth.ChallengeSeed) = (clone(t), take second_seed)
-    let expiry = store.run(mut db, None, second_args, fn(mut tx, args) -> Result[auth.OidcRequest,
-        auth.Error] {
-        auth.begin_oidc_flow(mut tx, args.0, ISS, CLIENT, EDGE_REDIRECT, "/", b"", args.1, 2000)
-    })?
+    let expiry = store.run(
+        mut db,
+        None,
+        second_args,
+        fn(mut tx, args) -> Result[auth.OidcRequest, auth.Error] {
+            auth.begin_oidc_flow(mut tx, args.0, ISS, CLIENT, EDGE_REDIRECT, "/", b"", args.1, 2000)
+        },
+    )?
     let Committed(second) = expiry else {
         fail("second ceremony")
     }
     clock.set_wall(mut hand, 1002000)
     let second_proof = result.unwrap(auth.challenge_proof(second_browser))
-    let Error(Rejected) = finish_ceremony(mut db, t, second.value.challenge.state, second_proof,
-        None) else {
+    let Error(
+        Rejected,
+    ) = finish_ceremony(mut db, t, second.value.challenge.state, second_proof, None) else {
         fail("ceremony accepted at exclusive expiry")
     }
     Ok(())
 }
 
 @test
-fn law_oidc_client_secret_narrowed_and_never_escapes(r: Random, tasks: Tasks) -> Result[(),
-    ()] waits {
+fn law_oidc_client_secret_narrowed_and_never_escapes(
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
     let (c, take wall) = provide.clock(0, 1000000)
     let spec = test_oidc(ClientSecretPost)
     let signed = test_grant("id_token", signed_id(r, "expected-nonce"), "")
     let (n, take remote) = tls_edge_peer(tasks, signed, 3, true)
     let foreign = result.unwrap(secret.seal(b"foreign", "tls_send(other.test)"))
-    let Error(Rejected) = oidc_client.start(clone(spec), Some(take foreign), Some(JWKS), Tls(
-        System), n, c, r, tasks) else {
+    let Error(
+        Rejected,
+    ) = oidc_client.start(
+        clone(spec),
+        Some(take foreign),
+        Some(JWKS),
+        Tls(System),
+        n,
+        c,
+        r,
+        tasks,
+    ) else {
         fail("startup accepted an unrelated TLS secret grant")
     }
-    let credential = result.unwrap(
-        secret.seal(b"test-credential", "tls_send(issuer.test,other.test)"))
-    let rt = result.unwrap(oidc_client.start(clone(spec), Some(take credential), Some(JWKS),
-        Tls(System), n, c, r, tasks))
+    let credential = result
+        .unwrap(secret.seal(b"test-credential", "tls_send(issuer.test,other.test)"))
+    let rt = result
+        .unwrap(oidc_client.start(
+        clone(spec),
+        Some(take credential),
+        Some(JWKS),
+        Tls(System),
+        n,
+        c,
+        r,
+        tasks,
+    ))
     let client = oidc_client.client(rt)
     let ceremony = edge_claim(spec, "expected-nonce")
-    let reply = result.unwrap(
-        oidc_client.exchange_tokens(client, ceremony, "test-code", EDGE_VERIFIER, EDGE_DEADLINE))
+    let reply = result
+        .unwrap(oidc_client.exchange_tokens(
+        client,
+        ceremony,
+        "test-code",
+        EDGE_VERIFIER,
+        EDGE_DEADLINE,
+    ))
     let identity = result.unwrap(oidc_client.verify(client, ceremony, reply, EDGE_DEADLINE))
     assert(identity.subject == "42" && identity.issuer == ISS)
     let Some(take sealed) = result.unwrap(task.join(take remote)) else {
@@ -422,26 +593,45 @@ fn law_oidc_client_secret_narrowed_and_never_escapes(r: Random, tasks: Tasks) ->
 }
 
 @test
-fn law_backchannel_logout_rejects_nonce_and_id_token_replay(r: Random, tasks: Tasks) -> Result[(),
-    ()] waits {
+fn law_backchannel_logout_rejects_nonce_and_id_token_replay(
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
     let (c, take wall) = provide.clock(0, 1000000)
     let (n, take unused) = provide.net(bytes 0)
-    let rt = result.unwrap(
-        oidc_client.start(test_oidc(PublicPkceOnly), None, Some(JWKS), Tls(System), n, c, r, tasks))
+    let rt = result
+        .unwrap(oidc_client.start(
+        test_oidc(PublicPkceOnly),
+        None,
+        Some(JWKS),
+        Tls(System),
+        n,
+        c,
+        r,
+        tasks,
+    ))
     let client = oidc_client.client(rt)
     let claims =
         "{\"iss\":\"https://issuer.test\",\"aud\":\"client +~\",\"sid\":\"sid\",\"jti\":\"logout-1\",\"iat\":900,\"exp\":1100,\"events\":{\"http://schemas.openid.net/event/backchannel-logout\":{}}"
     let mut valid = string.from(claims)
     string.push(mut valid, "}")
-    let verified = result.unwrap(
-        oidc_client.verify_backchannel_logout(client, law_sign(r, valid, None), EDGE_DEADLINE))
-    assert(verified.jti == "logout-1" && verified.sid == Some("sid") && verified.expires_at_ms ==
-        1100000)
+    let verified = result
+        .unwrap(oidc_client.verify_backchannel_logout(
+        client,
+        law_sign(r, valid, None),
+        EDGE_DEADLINE,
+    ))
+    assert(
+        verified.jti == "logout-1"
+            && verified.sid == Some("sid")
+            && verified.expires_at_ms == 1100000,
+    )
     let mut forbidden = string.from(claims)
     string.push(mut forbidden, ",\"nonce\":null}")
     for token in [law_sign(r, forbidden, None), signed_id(r, "nonce")] {
-        let Error(Rejected) = oidc_client.verify_backchannel_logout(client, token,
-            EDGE_DEADLINE) else {
+        let Error(
+            Rejected,
+        ) = oidc_client.verify_backchannel_logout(client, token, EDGE_DEADLINE) else {
             fail("nonce-bearing token accepted as a logout token")
         }
     }

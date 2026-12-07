@@ -66,9 +66,14 @@ pub type VerifiedLogoutToken: codec + send {
 }
 
 fn reserved_parameter(key: Bytes) -> bool {
-    key == b"state" || key == b"nonce" || key == b"code_challenge" || key ==
-        b"code_challenge_method" || key == b"client_id" || key == b"redirect_uri" || key ==
-        b"response_type" || key == b"scope"
+    key == b"state"
+        || key == b"nonce"
+        || key == b"code_challenge"
+        || key == b"code_challenge_method"
+        || key == b"client_id"
+        || key == b"redirect_uri"
+        || key == b"response_type"
+        || key == b"scope"
 }
 
 fn check_query(endpoint: String, collision: scoped fn(Bytes) -> bool) -> Result[(), auth.Error] {
@@ -95,8 +100,10 @@ fn resource_use(endpoint: String, host: String) -> Result[String, auth.Error] {
     let Some(Name(name)) = uri.host else {
         return Error(Rejected)
     }
-    if !std.http1.equal_ascii(string.as_bytes(string.slice(valid, name.start, name.end)),
-        string.as_bytes(host)) {
+    if !std.http1.equal_ascii(
+        string.as_bytes(string.slice(valid, name.start, name.end)),
+        string.as_bytes(host),
+    ) {
         return Error(Rejected)
     }
     let mut uses = string.from("tls_send(")
@@ -116,9 +123,12 @@ pub fn validate_provider(spec: ProviderSpec, transport: auth.Transport) -> Resul
         return Error(Rejected)
     }
     let _ = auth.transport_url(spec.authorization_endpoint, transport)?
-    check_query(spec.authorization_endpoint, scoped fn(key: Bytes) -> bool {
-        reserved_parameter(key)
-    })?
+    check_query(
+        spec.authorization_endpoint,
+        scoped fn(key: Bytes) -> bool {
+            reserved_parameter(key)
+        },
+    )?
     let _ = auth.transport_url(spec.token_endpoint, transport)?
     let _ = auth.transport_url(spec.redirect_uri, transport)?
     if let Some(url) = view spec.jwks_uri {
@@ -126,8 +136,9 @@ pub fn validate_provider(spec: ProviderSpec, transport: auth.Transport) -> Resul
     }
     let mut extra: std.set.Set[String] = std.set.new()
     for (name, _) in spec.extra_authorize_params {
-        if name == "" || reserved_parameter(string.as_bytes(name)) || std.set.contains(extra,
-            name) {
+        if name == ""
+            || reserved_parameter(string.as_bytes(name))
+            || std.set.contains(extra, name) {
             return Error(Rejected)
         }
         let _ = std.set.insert(mut extra, clone(name))
@@ -157,8 +168,8 @@ pub fn validate_provider(spec: ProviderSpec, transport: auth.Transport) -> Resul
                 return Error(Rejected)
             }
         },
-        _ => if list.len(spec.signing_algorithms) == 0 || (spec.verification == OidcIdToken &&
-            !spec.include_nonce) {
+        _ => if list.len(spec.signing_algorithms) == 0
+            || (spec.verification == OidcIdToken && !spec.include_nonce) {
             return Error(Rejected)
         },
     }
@@ -169,15 +180,21 @@ pub fn validate_provider(spec: ProviderSpec, transport: auth.Transport) -> Resul
                 return Error(Rejected)
             }
             let _ = auth.transport_url(endpoint, transport)?
-            check_query(endpoint, scoped fn(key: Bytes) -> bool {
-                key == string.as_bytes(session_param) || key == string.as_bytes(return_param)
-            })?
+            check_query(
+                endpoint,
+                scoped fn(key: Bytes) -> bool {
+                    key == string.as_bytes(session_param) || key == string.as_bytes(return_param)
+                },
+            )?
         },
         OidcEndSession(endpoint) => {
             let _ = auth.transport_url(endpoint, transport)?
-            check_query(endpoint, scoped fn(key: Bytes) -> bool {
-                key == b"post_logout_redirect_uri"
-            })?
+            check_query(
+                endpoint,
+                scoped fn(key: Bytes) -> bool {
+                    key == b"post_logout_redirect_uri"
+                },
+            )?
         },
     }
     Ok(())
@@ -214,9 +231,14 @@ pub fn share_client(c: OidcClient) -> OidcClient {
         Some(h) => Some(jwks.share(h)),
         None => None,
     }
-    OidcClient(spec: arc.share(c.spec), secret: take credential,
-        transport: share_transport(c.transport), http: std.http_client.share(c.http),
-        keys: take keys, clock: c.clock)
+    OidcClient(
+        spec: arc.share(c.spec),
+        secret: take credential,
+        transport: share_transport(c.transport),
+        http: std.http_client.share(c.http),
+        keys: take keys,
+        clock: c.clock,
+    )
 }
 
 /// The validated provider's issuer, read-only, for `auth.begin_oidc_flow` in the edge's
@@ -243,9 +265,16 @@ pub fn stop(take rt: OidcRuntime) waits {
     }
 }
 
-pub fn start(take spec: ProviderSpec, take client_secret: Option[Secret],
-    take static_jwks_override: Option[String], take transport: auth.Transport, net: Net,
-    clock: Clock, random: Random, tasks: Tasks) -> Result[OidcRuntime, auth.Error] waits {
+pub fn start(
+    take spec: ProviderSpec,
+    take client_secret: Option[Secret],
+    take static_jwks_override: Option[String],
+    take transport: auth.Transport,
+    net: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[OidcRuntime, auth.Error] waits {
     validate_provider(spec, transport)?
     let credential = match client_secret {
         Some(s) => {
@@ -290,16 +319,24 @@ pub fn start(take spec: ProviderSpec, take client_secret: Option[Secret],
     limits.redirects = Return
     limits.conns_max = 8
     limits.waiters_max = 32
-    let pool = std.http_client.pool(net, clock, tasks, auth.transport_trust(transport),
-        limits) ?=> |_| Unavailable
-    let runtime = OidcClient(spec: arc.new(take spec), secret: take credential,
-        transport: take transport, http: std.http_client.handle(pool), keys: take handle,
-        clock: clock)
+    let pool = std.http_client.pool(net, clock, tasks, auth.transport_trust(transport), limits)
+        ?=> |_| Unavailable
+    let runtime = OidcClient(
+        spec: arc.new(take spec),
+        secret: take credential,
+        transport: take transport,
+        http: std.http_client.handle(pool),
+        keys: take handle,
+        clock: clock,
+    )
     Ok(OidcRuntime(client: take runtime, keys: take keys, pool: take pool))
 }
 
-fn request(c: OidcClient, req: std.http_client.Fetch, deadline: u64) -> Result[(u16, Bytes),
-    auth.Error] waits {
+fn request(
+    c: OidcClient,
+    req: std.http_client.Fetch,
+    deadline: u64,
+) -> Result[(u16, Bytes), auth.Error] waits {
     if host.mono_ns(c.clock) >= deadline {
         return Error(Unavailable)
     }
@@ -326,8 +363,10 @@ fn append_query(endpoint: String, query: Bytes) -> Result[String, auth.Error] {
     Ok(take url)
 }
 
-pub fn effective_redirect_uri(c: OidcClient, override_uri: Option[String]) -> Result[String,
-    auth.Error] {
+pub fn effective_redirect_uri(
+    c: OidcClient,
+    override_uri: Option[String],
+) -> Result[String, auth.Error] {
     let uri: String = match override_uri {
         Some(value) => clone(value),
         None => clone(c.spec.redirect_uri),
@@ -336,8 +375,11 @@ pub fn effective_redirect_uri(c: OidcClient, override_uri: Option[String]) -> Re
     Ok(take uri)
 }
 
-pub fn authorization_url(c: OidcClient, req: auth.OidcRequest, redirect_uri_override: Option[
-    String]) -> Result[String, auth.Error] {
+pub fn authorization_url(
+    c: OidcClient,
+    req: auth.OidcRequest,
+    redirect_uri_override: Option[String],
+) -> Result[String, auth.Error] {
     let redirect = effective_redirect_uri(c, redirect_uri_override)?
     let mut writer = std.uri.form_writer()
     let mut query: Bytes = list.new()
@@ -421,8 +463,12 @@ fn accepted_algorithms(c: OidcClient) -> Result[std.jwt.Allow, auth.Error] {
     Ok(std.jwt.Allow(first: algorithm(c.spec.signing_algorithms[0]), rest: take rest))
 }
 
-fn verify_token(c: OidcClient, token: String, take rules: std.jwt.Rules, deadline: u64) -> Result[
-    std.jwt.Jwt, auth.Error] waits {
+fn verify_token(
+    c: OidcClient,
+    token: String,
+    take rules: std.jwt.Rules,
+    deadline: u64,
+) -> Result[std.jwt.Jwt, auth.Error] waits {
     let Some(keys) = view c.keys else {
         return Error(Rejected)
     }
@@ -436,14 +482,25 @@ fn verify_token(c: OidcClient, token: String, take rules: std.jwt.Rules, deadlin
     Ok(take jwt)
 }
 
-fn identity(issuer: String, subject: String, profile: Map[String, String], claims: String,
-    take sid: Option[String], take logout_hint: Option[String]) -> Result[VerifiedIdentity,
-    auth.Error] {
-    Ok(VerifiedIdentity(issuer: clone(issuer), subject: clone(subject),
-        email: field_text(profile, "email")?, email_verified: field_bool(profile,
-        "email_verified")?, name: field_text(profile, "name")?,
-        picture: field_text(profile, "picture")?, sid: take sid, logout_hint: take logout_hint,
-        claims_json: clone(claims)))
+fn identity(
+    issuer: String,
+    subject: String,
+    profile: Map[String, String],
+    claims: String,
+    take sid: Option[String],
+    take logout_hint: Option[String],
+) -> Result[VerifiedIdentity, auth.Error] {
+    Ok(VerifiedIdentity(
+        issuer: clone(issuer),
+        subject: clone(subject),
+        email: field_text(profile, "email")?,
+        email_verified: field_bool(profile, "email_verified")?,
+        name: field_text(profile, "name")?,
+        picture: field_text(profile, "picture")?,
+        sid: take sid,
+        logout_hint: take logout_hint,
+        claims_json: clone(claims),
+    ))
 }
 
 /// A single token exchange's reply. Only protocol operations can read held tokens.
@@ -475,8 +532,12 @@ fn claimed_client(c: OidcClient, claimed: auth.ClaimedOidc) -> Result[(), auth.E
     Ok(())
 }
 
-pub fn verify_id_token(c: OidcClient, claimed: auth.ClaimedOidc, reply: TokenReply,
-    deadline: u64) -> Result[VerifiedIdentity, auth.Error] waits {
+pub fn verify_id_token(
+    c: OidcClient,
+    claimed: auth.ClaimedOidc,
+    reply: TokenReply,
+    deadline: u64,
+) -> Result[VerifiedIdentity, auth.Error] waits {
     claimed_client(c, claimed)?
     if !c.spec.include_nonce {
         return Error(Rejected)
@@ -485,8 +546,13 @@ pub fn verify_id_token(c: OidcClient, claimed: auth.ClaimedOidc, reply: TokenRep
         return Error(Rejected)
     }
     let token = std.json.decode(raw, string_value) ?=> |_| Rejected
-    let rules = auth.id_token_rules(c.spec.issuer, c.spec.client_id, accepted_algorithms(c)?,
-        host.wall_ms(c.clock), c.spec.leeway_secs)
+    let rules = auth.id_token_rules(
+        c.spec.issuer,
+        c.spec.client_id,
+        accepted_algorithms(c)?,
+        host.wall_ms(c.clock),
+        c.spec.leeway_secs,
+    )
     let jwt = verify_token(c, token, take rules, deadline)?
     let sub = auth.id_token_subject(jwt.claims, c.spec.client_id, claimed.nonce)?
     let fields = auth.json_members(jwt.claims.json)?
@@ -499,8 +565,12 @@ pub fn verify_id_token(c: OidcClient, claimed: auth.ClaimedOidc, reply: TokenRep
     identity(c.spec.issuer, sub, fields, jwt.claims.json, take sid, take logout_hint)
 }
 
-pub fn verify_access_jwt(c: OidcClient, reply: TokenReply, client_binding: ClientBinding,
-    deadline: u64) -> Result[std.jwt.Claims, auth.Error] waits {
+pub fn verify_access_jwt(
+    c: OidcClient,
+    reply: TokenReply,
+    client_binding: ClientBinding,
+    deadline: u64,
+) -> Result[std.jwt.Claims, auth.Error] waits {
     let Some(raw) = view reply.access_jwt else {
         return Error(Rejected)
     }
@@ -511,9 +581,14 @@ pub fn verify_access_jwt(c: OidcClient, reply: TokenReply, client_binding: Clien
         Audience => Some(clone(c.spec.client_id)),
         StringClaim(_) => None,
     }
-    let rules = std.jwt.Rules(allow: accepted_algorithms(c)?, now_secs: host.wall_ms(c.clock) /
-        1000, leeway_secs: c.spec.leeway_secs, iss: Some(clone(c.spec.issuer)), aud: take aud,
-        require_exp: true)
+    let rules = std.jwt.Rules(
+        allow: accepted_algorithms(c)?,
+        now_secs: host.wall_ms(c.clock) / 1000,
+        leeway_secs: c.spec.leeway_secs,
+        iss: Some(clone(c.spec.issuer)),
+        aud: take aud,
+        require_exp: true,
+    )
     let jwt = verify_token(c, token, take rules, deadline)?
     match client_binding {
         Audience => if list.len(jwt.claims.aud) != 1 {
@@ -530,8 +605,10 @@ pub fn verify_access_jwt(c: OidcClient, reply: TokenReply, client_binding: Clien
     Ok(take claims)
 }
 
-fn user_info_subject(fields: Map[String, String], selector: UserInfoSubject) -> Result[String,
-    auth.Error] {
+fn user_info_subject(
+    fields: Map[String, String],
+    selector: UserInfoSubject,
+) -> Result[String, auth.Error] {
     match selector {
         TextField(key) => required_text(fields, key),
         TextOrUnsignedField(key) => {
@@ -549,24 +626,41 @@ fn user_info_subject(fields: Map[String, String], selector: UserInfoSubject) -> 
     }
 }
 
-fn user_info(c: OidcClient, reply: TokenReply, endpoint: String, selector: UserInfoSubject,
-    deadline: u64) -> Result[VerifiedIdentity, auth.Error] waits {
+fn user_info(
+    c: OidcClient,
+    reply: TokenReply,
+    endpoint: String,
+    selector: UserInfoSubject,
+    deadline: u64,
+) -> Result[VerifiedIdentity, auth.Error] waits {
     let Some(token) = view reply.bearer else {
         return Error(Rejected)
     }
-    let headers: List[std.http_client.Header] = [std.http_client.Header(name: "Authorization",
-        value: Protected(b"Bearer ", secret.share(token))), std.http_client.Header(name: "Accept",
-        value: Public(b"application/json")), std.http_client.Header(name: "User-Agent",
-        value: Public(b"hirsel-auth"))]
-    let req = std.http_client.Fetch(method: "GET", url: clone(endpoint), headers: take headers,
-        body: list.new())
+    let headers: List[
+        std.http_client.Header,
+    ] = [
+        std.http_client.Header(
+            name: "Authorization",
+            value: Protected(b"Bearer ", secret.share(token)),
+        ),
+        std.http_client.Header(name: "Accept", value: Public(b"application/json")),
+        std.http_client.Header(name: "User-Agent", value: Public(b"hirsel-auth")),
+    ]
+    let req = std.http_client.Fetch(
+        method: "GET",
+        url: clone(endpoint),
+        headers: take headers,
+        body: list.new(),
+    )
     let (status, take body) = request(c, req, deadline)?
     if status != 200 {
-        return Error(if status >= 500 {
-            Unavailable
-        } else {
-            Rejected
-        })
+        return Error(
+            if status >= 500 {
+                Unavailable
+            } else {
+                Rejected
+            },
+        )
     }
     let text = string.from_utf8(take body) ?=> |_| Rejected
     let profile = auth.json_members(text)?
@@ -575,18 +669,34 @@ fn user_info(c: OidcClient, reply: TokenReply, endpoint: String, selector: UserI
 }
 
 /// Exchange one claimed authorization code and keep the bounded response request-local.
-pub fn exchange_tokens(c: OidcClient, claimed: auth.ClaimedOidc, code: String, verifier: String,
-    deadline: u64) -> Result[TokenReply, auth.OAuth2Error] in c waits {
+pub fn exchange_tokens(
+    c: OidcClient,
+    claimed: auth.ClaimedOidc,
+    code: String,
+    verifier: String,
+    deadline: u64,
+) -> Result[TokenReply, auth.OAuth2Error] in c waits {
     claimed_client(c, claimed) ?=> Local
     let _ = effective_redirect_uri(c, Some(clone(claimed.redirect_uri))) ?=> Local
-    let req = auth.oidc_token_request(c.spec.token_endpoint, c.spec.client_id, claimed.redirect_uri,
-        code, verifier, c.spec.client_auth, c.secret, c.transport) ?=> Local
+    let req = auth.oidc_token_request(
+        c.spec.token_endpoint,
+        c.spec.client_id,
+        claimed.redirect_uri,
+        code,
+        verifier,
+        c.spec.client_auth,
+        c.secret,
+        c.transport,
+    )
+        ?=> Local
     let (status, take body) = request(c, req, deadline) ?=> Local
     let mut fields = auth.token_fields(status, take body)?
     let id_token = map.remove(mut fields, "id_token")
     let raw_access = map.remove(mut fields, "access_token")
-    let (take access_jwt, take bearer): (Option[String], Option[Secret]) =
-        match c.spec.verification {
+    let (
+        take access_jwt,
+        take bearer,
+    ): (Option[String], Option[Secret]) = match c.spec.verification {
         SignedTokens => (take raw_access, None),
         OAuth2UserInfo(endpoint, host, _) => {
             let uses = resource_use(endpoint, host) ?=> Local
@@ -605,13 +715,21 @@ pub fn exchange_tokens(c: OidcClient, claimed: auth.ClaimedOidc, code: String, v
     for key in ["refresh_token", "scope", "expires_in", "token_type"] {
         let _ = map.remove(mut fields, key)
     }
-    Ok(TokenReply(id_token: take id_token, access_jwt: take access_jwt, bearer: take bearer,
-        extensions: take fields))
+    Ok(TokenReply(
+        id_token: take id_token,
+        access_jwt: take access_jwt,
+        bearer: take bearer,
+        extensions: take fields,
+    ))
 }
 
 /// Default callback verification for OIDC and OAuth user-info.
-pub fn verify(c: OidcClient, claimed: auth.ClaimedOidc, reply: TokenReply, deadline: u64) -> Result[
-    VerifiedIdentity, auth.Error] waits {
+pub fn verify(
+    c: OidcClient,
+    claimed: auth.ClaimedOidc,
+    reply: TokenReply,
+    deadline: u64,
+) -> Result[VerifiedIdentity, auth.Error] waits {
     claimed_client(c, claimed)?
     match c.spec.verification {
         OidcIdToken => verify_id_token(c, claimed, reply, deadline),
@@ -656,10 +774,18 @@ pub fn logout_url(c: OidcClient, logout_hint: Option[String], return_to: String)
     }
 }
 
-pub fn verify_backchannel_logout(c: OidcClient, logout_token: String, deadline_ns: u64) -> Result[
-    VerifiedLogoutToken, auth.Error] waits {
-    let rules = auth.id_token_rules(c.spec.issuer, c.spec.client_id, accepted_algorithms(c)?,
-        host.wall_ms(c.clock), c.spec.leeway_secs)
+pub fn verify_backchannel_logout(
+    c: OidcClient,
+    logout_token: String,
+    deadline_ns: u64,
+) -> Result[VerifiedLogoutToken, auth.Error] waits {
+    let rules = auth.id_token_rules(
+        c.spec.issuer,
+        c.spec.client_id,
+        accepted_algorithms(c)?,
+        host.wall_ms(c.clock),
+        c.spec.leeway_secs,
+    )
     let jwt = verify_token(c, logout_token, take rules, deadline_ns)?
     let fields = auth.json_members(jwt.claims.json)?
     let Some(raw_events) = map.get(fields, "events") else {
@@ -672,8 +798,10 @@ pub fn verify_backchannel_logout(c: OidcClient, logout_token: String, deadline_n
     let _ = auth.json_members(event)?
     let sub = field_text(fields, "sub")?
     let sid = field_text(fields, "sid")?
-    if map.contains(fields, "nonce") || (sub == None && sid == None) || sub == Some("") || sid ==
-        Some("") {
+    if map.contains(fields, "nonce")
+        || (sub == None && sid == None)
+        || sub == Some("")
+        || sid == Some("") {
         return Error(Rejected)
     }
     let Some(exp) = jwt.claims.exp else {
@@ -682,13 +810,26 @@ pub fn verify_backchannel_logout(c: OidcClient, logout_token: String, deadline_n
     let Some(exp_ms) = int.checked_mul(exp, 1000u64) else {
         return Error(Rejected)
     }
-    Ok(VerifiedLogoutToken(jti: required_text(fields, "jti")?, issuer: clone(c.spec.issuer),
-        subject: take sub, sid: take sid, expires_at_ms: exp_ms))
+    Ok(VerifiedLogoutToken(
+        jti: required_text(fields, "jti")?,
+        issuer: clone(c.spec.issuer),
+        subject: take sub,
+        sid: take sid,
+        expires_at_ms: exp_ms,
+    ))
 }
 
-pub fn discover_provider(expected_issuer: String, client_id: String, redirect_uri: String,
-    scopes: List[String], net: Net, clock: Clock, tasks: Tasks, take transport: auth.Transport,
-    deadline_ns: u64) -> Result[ProviderSpec, auth.Error] waits {
+pub fn discover_provider(
+    expected_issuer: String,
+    client_id: String,
+    redirect_uri: String,
+    scopes: List[String],
+    net: Net,
+    clock: Clock,
+    tasks: Tasks,
+    take transport: auth.Transport,
+    deadline_ns: u64,
+) -> Result[ProviderSpec, auth.Error] waits {
     let _ = auth.transport_url(expected_issuer, transport)?
     let issuer = std.uri.parse(expected_issuer) ?=> |_| Rejected
     if issuer.query != None {
@@ -705,17 +846,19 @@ pub fn discover_provider(expected_issuer: String, client_id: String, redirect_ur
     limits.redirects = Return
     limits.conns_max = 1
     limits.waiters_max = 1
-    let pool = std.http_client.pool(net, clock, tasks, auth.transport_trust(transport),
-        limits) ?=> |_| Unavailable
+    let pool = std.http_client.pool(net, clock, tasks, auth.transport_trust(transport), limits)
+        ?=> |_| Unavailable
     let mut body: Bytes = list.new()
-    let status = std.http_client.get(std.http_client.handle(pool), mut body, dial,
-        deadline_ns) ?=> |_| Unavailable
+    let status = std.http_client.get(std.http_client.handle(pool), mut body, dial, deadline_ns)
+        ?=> |_| Unavailable
     if status != 200 {
-        return Error(if status >= 500 {
-            Unavailable
-        } else {
-            Rejected
-        })
+        return Error(
+            if status >= 500 {
+                Unavailable
+            } else {
+                Rejected
+            },
+        )
     }
     let text = string.from_utf8(take body) ?=> |_| Rejected
     let fields = auth.json_members(text)?
@@ -725,12 +868,17 @@ pub fn discover_provider(expected_issuer: String, client_id: String, redirect_ur
     let Some(raw) = map.get(fields, "id_token_signing_alg_values_supported") else {
         return Error(Rejected)
     }
-    let advertised: List[String] = std.json.decode(raw, fn(s: String, mut c: std.json.Cursor) ->
-        Result[List[String], std.json.Error] {
-        let mut names: List[String] = list.new()
-        std.json.list_of(mut names, s, mut c, string_value)?
-        Ok(take names)
-    }) ?=> |_| Rejected
+    let advertised: List[
+        String,
+    ] = std.json.decode(
+        raw,
+        fn(s: String, mut c: std.json.Cursor) -> Result[List[String], std.json.Error] {
+            let mut names: List[String] = list.new()
+            std.json.list_of(mut names, s, mut c, string_value)?
+            Ok(take names)
+        },
+    )
+        ?=> |_| Rejected
     let mut allowed: List[SigningAlgorithm] = list.new()
     for (name, alg) in [("RS256", Rsa256), ("ES256", Ec256), ("EdDSA", Ed25519)] {
         if list.contains(advertised, name) {
@@ -741,13 +889,22 @@ pub fn discover_provider(expected_issuer: String, client_id: String, redirect_ur
         Some(take endpoint) => OidcEndSession(take endpoint),
         None => LocalOnly,
     }
-    let spec = ProviderSpec(issuer: clone(expected_issuer), client_id: clone(client_id),
+    let spec = ProviderSpec(
+        issuer: clone(expected_issuer),
+        client_id: clone(client_id),
         authorization_endpoint: required_text(fields, "authorization_endpoint")?,
         token_endpoint: required_text(fields, "token_endpoint")?,
-        jwks_uri: Some(required_text(fields, "jwks_uri")?), redirect_uri: clone(redirect_uri),
-        scopes: clone(scopes), extra_authorize_params: list.new(), client_auth: ClientSecretPost,
-        verification: OidcIdToken, include_nonce: true, logout: take end, leeway_secs: 30,
-        signing_algorithms: take allowed)
+        jwks_uri: Some(required_text(fields, "jwks_uri")?),
+        redirect_uri: clone(redirect_uri),
+        scopes: clone(scopes),
+        extra_authorize_params: list.new(),
+        client_auth: ClientSecretPost,
+        verification: OidcIdToken,
+        include_nonce: true,
+        logout: take end,
+        leeway_secs: 30,
+        signing_algorithms: take allowed,
+    )
     validate_provider(spec, transport)?
     Ok(take spec)
 }

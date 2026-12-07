@@ -25,8 +25,10 @@ fn https(value: String) -> bool {
     let Ok(uri) = std.uri.parse(value) else {
         return false
     }
-    std.string.starts_with(value, "https://") && uri.host != None && uri.userinfo == None &&
-        uri.fragment == None
+    std.string.starts_with(value, "https://")
+        && uri.host != None
+        && uri.userinfo == None
+        && uri.fragment == None
 }
 
 /// Parsed keys and the source document they came from. Callers parse or load
@@ -44,8 +46,12 @@ pub fn parse_provider_jwks(document: String) -> Result[ProviderJwks, Error] {
     Ok(ProviderJwks(document: clone(document), keys: take keys))
 }
 
-pub fn load_provider_jwks(reader: store.Reader, snap: store.Snapshot, t: Tables, issuer: String) ->
-    Result[ProviderJwks, Error] waits {
+pub fn load_provider_jwks(
+    reader: store.Reader,
+    snap: store.Snapshot,
+    t: Tables,
+    issuer: String,
+) -> Result[ProviderJwks, Error] waits {
     let row = store.get(reader, snap, t.providers, issuer) ?=> |_| Unavailable
     let Some(p) = view row else {
         return Error(Rejected)
@@ -54,11 +60,20 @@ pub fn load_provider_jwks(reader: store.Reader, snap: store.Snapshot, t: Tables,
 }
 
 /// Install only from a trusted issuer configuration and its granted JWKS refresh.
-pub fn cache_provider(mut tx: store.Tx, t: Tables, p: Provider, jwks: ProviderJwks,
-    good_until_ms: u64) -> Result[(), Error] {
+pub fn cache_provider(
+    mut tx: store.Tx,
+    t: Tables,
+    p: Provider,
+    jwks: ProviderJwks,
+    good_until_ms: u64,
+) -> Result[(), Error] {
     let now = store.info(mut tx).at
-    if !https(p.issuer) || !https(p.token_endpoint) || !https(p.redirect_uri) || p.client_id ==
-        "" || good_until_ms <= now || good_until_ms - now > 86400000 {
+    if !https(p.issuer)
+        || !https(p.token_endpoint)
+        || !https(p.redirect_uri)
+        || p.client_id == ""
+        || good_until_ms <= now
+        || good_until_ms - now > 86400000 {
         return Error(Rejected)
     }
     let row = ProviderKeys(config: clone(p), jwks: clone(jwks.document), good_until_ms)
@@ -66,8 +81,13 @@ pub fn cache_provider(mut tx: store.Tx, t: Tables, p: Provider, jwks: ProviderJw
     Ok(())
 }
 
-pub fn begin_oidc(mut tx: store.Tx, t: Tables, issuer: String, seed: ChallengeSeed, ttl_ms: u64) ->
-    Result[OidcRequest, Error] {
+pub fn begin_oidc(
+    mut tx: store.Tx,
+    t: Tables,
+    issuer: String,
+    seed: ChallengeSeed,
+    ttl_ms: u64,
+) -> Result[OidcRequest, Error] {
     let found = store.fetch(tx, t.providers, issuer) ?=> |_| Unavailable
     let Some(p) = view found else {
         return Error(Rejected)
@@ -75,8 +95,13 @@ pub fn begin_oidc(mut tx: store.Tx, t: Tables, issuer: String, seed: ChallengeSe
     if p.good_until_ms <= store.info(mut tx).at {
         return Error(Unavailable)
     }
-    let prompt = open_challenge(mut tx, t, seed, Oidc(clone(issuer), clone(p.config.client_id)),
-        ttl_ms)?
+    let prompt = open_challenge(
+        mut tx,
+        t,
+        seed,
+        Oidc(clone(issuer), clone(p.config.client_id)),
+        ttl_ms,
+    )?
     oidc_request(take prompt, seed)
 }
 
@@ -92,33 +117,56 @@ type Extra {
 }
 
 fn extras(s: String, mut c: std.json.Cursor) -> Result[Extra, std.json.Error] {
-    std.json.record_of(s, mut c, Extra(nonce: None, azp: None), fn(k: String, text: String,
-        mut v: std.json.Cursor, mut out: Extra) -> Result[(), std.json.Error] {
-        if k == "nonce" {
-            let mut decoded = string.new()
-            std.json.read_string(mut decoded, text, mut v)?
-            out.nonce = Some(take decoded)
-        } else if k == "azp" {
-            let mut decoded = string.new()
-            std.json.read_string(mut decoded, text, mut v)?
-            out.azp = Some(take decoded)
-        } else {
-            std.json.skip_value(text, mut v)?
-        }
-        Ok(())
-    })
+    std.json.record_of(
+        s,
+        mut c,
+        Extra(nonce: None, azp: None),
+        fn(
+            k: String,
+            text: String,
+            mut v: std.json.Cursor,
+            mut out: Extra,
+        ) -> Result[(), std.json.Error] {
+            if k == "nonce" {
+                let mut decoded = string.new()
+                std.json.read_string(mut decoded, text, mut v)?
+                out.nonce = Some(take decoded)
+            } else if k == "azp" {
+                let mut decoded = string.new()
+                std.json.read_string(mut decoded, text, mut v)?
+                out.azp = Some(take decoded)
+            } else {
+                std.json.skip_value(text, mut v)?
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Signature and registered claim rules shared by pinned and refreshed public keys.
-pub fn id_token_rules(issuer: String, client_id: String, take allow: std.jwt.Allow, now_ms: u64,
-    leeway_secs: u64) -> std.jwt.Rules {
-    std.jwt.Rules(allow: take allow, now_secs: now_ms / 1000, leeway_secs, iss: Some(clone(issuer)),
-        aud: Some(clone(client_id)), require_exp: true)
+pub fn id_token_rules(
+    issuer: String,
+    client_id: String,
+    take allow: std.jwt.Allow,
+    now_ms: u64,
+    leeway_secs: u64,
+) -> std.jwt.Rules {
+    std.jwt.Rules(
+        allow: take allow,
+        now_secs: now_ms / 1000,
+        leeway_secs,
+        iss: Some(clone(issuer)),
+        aud: Some(clone(client_id)),
+        require_exp: true,
+    )
 }
 
 /// OIDC claims required after signature and registered claim verification.
-pub fn id_token_subject(claims: std.jwt.Claims, client_id: String, nonce: String) -> Result[String,
-    Error] {
+pub fn id_token_subject(
+    claims: std.jwt.Claims,
+    client_id: String,
+    nonce: String,
+) -> Result[String, Error] {
     let Some(sub) = view claims.sub else {
         return Error(Rejected)
     }
@@ -126,24 +174,37 @@ pub fn id_token_subject(claims: std.jwt.Claims, client_id: String, nonce: String
         return Error(Rejected)
     }
     let extra = std.json.decode(claims.json, extras) ?=> |_| Rejected
-    if extra.nonce != Some(clone(nonce)) || (list.len(claims.aud) > 1 || extra.azp != None) &&
-        extra.azp != Some(clone(client_id)) {
+    if extra.nonce != Some(clone(nonce))
+        || (list.len(claims.aud) > 1 || extra.azp != None) && extra.azp != Some(clone(client_id)) {
         return Error(Rejected)
     }
     Ok(clone(sub))
 }
 
-fn verify_id(p: Provider, keys: std.jwt.PublicKeys, nonce: String, id_token: String, now_ms: u64) ->
-    Result[Identity, Error] {
+fn verify_id(
+    p: Provider,
+    keys: std.jwt.PublicKeys,
+    nonce: String,
+    id_token: String,
+    now_ms: u64,
+) -> Result[Identity, Error] {
     let allow = std.jwt.Allow(first: Rs256, rest: [Es256, EdDsa])
     let rules = id_token_rules(p.issuer, p.client_id, take allow, now_ms, 0)
     let jwt = std.jwt.verify_jwt_public(id_token, rules, keys) ?=> |_| Rejected
-    Ok(Identity(issuer: clone(p.issuer), subject: id_token_subject(jwt.claims, p.client_id,
-        nonce)?))
+    Ok(Identity(
+        issuer: clone(p.issuer),
+        subject: id_token_subject(jwt.claims, p.client_id, nonce)?,
+    ))
 }
 
-pub fn finish_oidc(mut tx: store.Tx, t: Tables, state: String, browser: String, id_token: String,
-    jwks: ProviderJwks) -> Result[Identity, Error] {
+pub fn finish_oidc(
+    mut tx: store.Tx,
+    t: Tables,
+    state: String,
+    browser: String,
+    id_token: String,
+    jwks: ProviderJwks,
+) -> Result[Identity, Error] {
     let row = pending(mut tx, t, state, browser)?
     let Oidc(issuer, client_id) = view row.purpose else {
         return Error(Rejected)

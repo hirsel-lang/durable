@@ -4,11 +4,7 @@ pkg_v1.Package(
     min_hirsel: "0.4.4",
     description: Some("Durable effects and processed-message indexes for Hirsel Places."),
     charge: ChargeV1,
-    sources: [
-        ("effect.hirsel", "effect"),
-        ("index.hirsel", "index"),
-        ("place.hirsel", "place"),
-    ],
+    sources: [("effect.hirsel", "effect"), ("index.hirsel", "index"), ("place.hirsel", "place")],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("store", Toolchain(package: "store", major: 1, authority: [])),

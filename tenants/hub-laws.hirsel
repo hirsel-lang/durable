@@ -23,17 +23,21 @@ fn registered(p: places.Places) -> List[Bytes] waits {
     for held in page {
         list.push(mut out, clone(held.key))
     }
-    std.list.sort(mut out, fn(a: Bytes, b: Bytes) -> Order {
-        list.compare_bytes(a, b)
-    })
+    std.list.sort(
+        mut out,
+        fn(a: Bytes, b: Bytes) -> Order {
+            list.compare_bytes(a, b)
+        },
+    )
     take out
 }
 
 /// bug: A join without lengths makes tenant `ab`'s prefix a byte prefix of tenant `abc`'s keys, so a `Places` narrowed to `ab` registers or removes a child of `abc`.
 /// oracle: CAP-7 and launch.md "Place classes", by hand: a call the narrowing excludes answers `Denied` before any host effect; `ab`/`s` is under the prefix of `ab` and `abc`/`s` is not.
 @test
-fn a_places_narrowed_to_one_tenant_is_denied_the_keys_of_another(p: places.Places) -> Result[(),
-    String] waits {
+fn a_places_narrowed_to_one_tenant_is_denied_the_keys_of_another(
+    p: places.Places,
+) -> Result[(), String] waits {
     let mut lead: List[Bytes] = list.new()
     list.push(mut lead, b"ab")
     let own = places.within(p, keys.prefix(lead))
@@ -62,9 +66,12 @@ fn a_places_narrowed_to_one_tenant_is_denied_the_keys_of_another(p: places.Place
     let mut expected: List[Bytes] = list.new()
     list.push(mut expected, take mine)
     list.push(mut expected, take other)
-    std.list.sort(mut expected, fn(a: Bytes, b: Bytes) -> Order {
-        list.compare_bytes(a, b)
-    })
+    std.list.sort(
+        mut expected,
+        fn(a: Bytes, b: Bytes) -> Order {
+            list.compare_bytes(a, b)
+        },
+    )
     require(registered(p) == expected, "the class does not hold exactly the two children")
 }
 
@@ -150,9 +157,14 @@ fn hub_grant(class: places.Places, mac: Secret) -> effects.Grant {
 }
 
 fn hub_mint(link: HubLink, _h: Hub, ctx: runner.TriggerContext) -> Result[HubSeed, Capacity] {
-    Ok(HubSeed(context: runner.share_trigger_context(ctx), link: HubLink(
-        class: places.within(link.class, b""), hub: secret.share(link.hub),
-        finished: channel.sender(link.finished))))
+    Ok(HubSeed(
+        context: runner.share_trigger_context(ctx),
+        link: HubLink(
+            class: places.within(link.class, b""),
+            hub: secret.share(link.hub),
+            finished: channel.sender(link.finished),
+        ),
+    ))
 }
 
 fn hub_fold(mut tx: store.Tx, h: Hub, ack: effects.Ack) -> Result[(), ()] {
@@ -160,13 +172,18 @@ fn hub_fold(mut tx: store.Tx, h: Hub, ack: effects.Ack) -> Result[(), ()] {
     Ok(())
 }
 
-fn hub_body(mut ctx: runner.steps.Ctx[effects.Grant], take job: effects.Job) -> Result[(),
-    runner.steps.StepError[()]] waits {
+fn hub_body(
+    mut ctx: runner.steps.Ctx[effects.Grant],
+    take job: effects.Job,
+) -> Result[(), runner.steps.StepError[()]] waits {
     effects.drive(mut ctx, take job, code.describe(hub_fold))
 }
 
-fn hub_worker(g: HubSeed, _caller: runner.Caller, take job: effects.Job) -> Result[(),
-    Capacity] waits {
+fn hub_worker(
+    g: HubSeed,
+    _caller: runner.Caller,
+    take job: effects.Job,
+) -> Result[(), Capacity] waits {
     let done = effects.run(g.context, hub_grant(g.link.class, g.link.hub), take job, hub_body)
     let ok = match done {
         Ok(()) => true,
@@ -184,13 +201,22 @@ fn hub_jobs(steps: runner.steps.Tables) -> effects.Worker {
 }
 
 fn hub_register(mut reg: runner.Registry[HubSeed, Hub]) -> Result[(), runner.RegisterError] {
-    effects.register(mut reg, fn(h: Hub) -> runner.triggers.Tables {
-        clone(h.triggers)
-    }, fn(h: Hub) -> runner.steps.Tables {
-        clone(h.steps)
-    }, fn(h: Hub) -> Hub {
-        clone(h)
-    }, code.describe(hub_worker), code.describe(hub_fold), 262144, runner.DEFAULT_STEPS)
+    effects.register(
+        mut reg,
+        fn(h: Hub) -> runner.triggers.Tables {
+            clone(h.triggers)
+        },
+        fn(h: Hub) -> runner.steps.Tables {
+            clone(h.steps)
+        },
+        fn(h: Hub) -> Hub {
+            clone(h)
+        },
+        code.describe(hub_worker),
+        code.describe(hub_fold),
+        262144,
+        runner.DEFAULT_STEPS,
+    )
 }
 
 fn hub_settings() -> store.Opening {
@@ -211,8 +237,12 @@ type HubHost: send {
 }
 
 fn serve_hub(take hosted: HubHost) -> Result[runner.Ended, runner.StartError] waits {
-    let HubHost(config: take cfg, stop: take stop, status: take status, watch: take watch) =
-        take hosted
+    let HubHost(
+        config: take cfg,
+        stop: take stop,
+        status: take status,
+        watch: take watch,
+    ) = take hosted
     runner.operate(take cfg, take stop, status, Some(take watch))
 }
 
@@ -223,40 +253,95 @@ type HubRun {
 }
 
 // Runs the Hub's place under `runner.operate` and returns once it is Ready.
-fn start_hub(dir: Dir, c: Clock, random: Random, tasks: Tasks, n: Net, class: places.Places,
-    mac: Secret, steps: runner.steps.Tables, trace_sink: Telemetry) -> HubRun waits {
+fn start_hub(
+    dir: Dir,
+    c: Clock,
+    random: Random,
+    tasks: Tasks,
+    n: Net,
+    class: places.Places,
+    mac: Secret,
+    steps: runner.steps.Tables,
+    trace_sink: Telemetry,
+) -> HubRun waits {
     let (finished, seen): (Sender[bool], Receiver[bool]) = channel.new(4)
-    let auth = runner.Mint(seed: HubLink(class: places.within(class, b""), hub: secret.share(mac),
-        finished: take finished), mint: hub_mint, mint_bytes: 65536,
-        mint_steps: runner.DEFAULT_STEPS)
+    let auth = runner.Mint(
+        seed: HubLink(
+            class: places.within(class, b""),
+            hub: secret.share(mac),
+            finished: take finished,
+        ),
+        mint: hub_mint,
+        mint_bytes: 65536,
+        mint_steps: runner.DEFAULT_STEPS,
+    )
     let mut entries = runner.triggers.empty_entries()
     let Ok(()) = effects.allow(mut entries, hub_jobs(steps)) else {
         fail("the worker entry was not admitted")
     }
-    let drive = runner.TriggerConfig(entries: take entries,
-        author: store.Caller(issuer: 0, subject: b"hub"))
-    let grants: runner.Grants[HubSeed, Hub, HubLink] = runner.Grants(attempt: Some(take auth),
-        call: None, claim: None, bind: None)
+    let drive = runner.TriggerConfig(
+        entries: take entries,
+        author: store.Caller(issuer: 0, subject: b"hub"),
+    )
+    let grants: runner.Grants[
+        HubSeed,
+        Hub,
+        HubLink,
+    ] = runner.Grants(attempt: Some(take auth), call: None, claim: None, bind: None)
     let mut session = runner.wire_defaults(65536u64, std.http_origin.native_origin())
     session.n_pool = 4194304u64
-    let cfg: runner.PlaceConfig[HubSeed, Hub, HubLink, ()] = runner.PlaceConfig(startup: None,
-        backing: runner.disk_backing(dir), sizes: hub_settings().settings, selection: Reopen,
-        place: code.describe(hub_register), n_place: 4194304, schema: code.describe(hub_schema),
-        session: take session, max_sessions: 1u64, proxies: list.new(),
-        publisher_bytes: Some(8388608), listen: Network(std.net.localhost(0u16)), net: n, tasks,
-        clock: c, random, telemetry: trace_sink, stop: runner.Stop(lag_ms: 1u64, grace_ms: 2000u64),
-        wire: None, grants: Some(take grants), triggers: Some(take drive), idle: None, http: None,
-        members: None)
+    let cfg: runner.PlaceConfig[
+        HubSeed,
+        Hub,
+        HubLink,
+        (),
+    ] = runner.PlaceConfig(
+        startup: None,
+        backing: runner.disk_backing(dir),
+        sizes: hub_settings().settings,
+        selection: Reopen,
+        place: code.describe(hub_register),
+        n_place: 4194304,
+        schema: code.describe(hub_schema),
+        session: take session,
+        max_sessions: 1u64,
+        proxies: list.new(),
+        publisher_bytes: Some(8388608),
+        listen: Network(std.net.localhost(0u16)),
+        net: n,
+        tasks,
+        clock: c,
+        random,
+        telemetry: trace_sink,
+        stop: runner.Stop(lag_ms: 1u64, grace_ms: 2000u64),
+        wire: None,
+        grants: Some(take grants),
+        triggers: Some(take drive),
+        idle: None,
+        http: None,
+        members: None,
+    )
     let (stop, ending): (Sender[()], Receiver[()]) = channel.new(1)
-    let (watch, watching): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) =
-        channel.new(1)
+    let (
+        watch,
+        watching,
+    ): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) = channel.new(1)
     let status = result.unwrap(runner.status_root())
     let need = match runner.operate_task_bytes(cfg) {
         Ok(bytes_needed) => bytes_needed,
         Error(problem) => fail(runner.start_text(problem)),
     }
-    let run = task.spawn(tasks, bytes need, HubHost(config: take cfg, stop: take ending,
-        status: latest.handle(status), watch: take watch), serve_hub)
+    let run = task.spawn(
+        tasks,
+        bytes need,
+        HubHost(
+            config: take cfg,
+            stop: take ending,
+            status: latest.handle(status),
+            watch: take watch,
+        ),
+        serve_hub,
+    )
     let mut ready = false
     if let Ok(take phases) = channel.receive(watching) {
         while let Ok(phase) = channel.receive(phases) {
@@ -275,8 +360,10 @@ fn start_hub(dir: Dir, c: Clock, random: Random, tasks: Tasks, n: Net, class: pl
     HubRun(stop: take stop, finished: take seen, run: take run)
 }
 
-fn hub_committed[R, E](mut db: store.Db, take change: Result[store.Outcome[R, E], store.Error]) ->
-    R waits {
+fn hub_committed[R, E](
+    mut db: store.Db,
+    take change: Result[store.Outcome[R, E], store.Error],
+) -> R waits {
     let Ok(Committed(store.Done(value: take value, ticket, ..))) = take change else {
         fail("the transaction did not commit")
     }
@@ -287,9 +374,15 @@ fn hub_committed[R, E](mut db: store.Db, take change: Result[store.Outcome[R, E]
 /// bug: A repair round leaves a registered child the directory does not intend, or never registers one it does, or the answer of the driven step does not reach the entry: a lost job is then lost for good and an orphan keeps its Place.
 /// oracle: TEN-5 by hand. Rows A and B are wanted; the class holds B's child and an orphan C. After one census, one repair and the staged jobs run, the class holds exactly A's and B's keys, and A is `Active` with the `Reach` the class lists for its key.
 @test
-fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(p: places.Places,
-    root: Dir, c: Clock, r: Random, tasks: Tasks, n: Net, trace_sink: Telemetry) -> Result[(),
-    store.Error] waits {
+fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(
+    p: places.Places,
+    root: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), store.Error] waits {
     let mut name = string.with_capacity(64)
     string.push(mut name, "tenants-")
     let dir = result.unwrap(host.mkdtemp(root, mut name))
@@ -299,11 +392,16 @@ fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(p: p
     let orphan = child_key(b"abc", b"t", 1)
     let mut db = store.open(tasks, dir, c, r, hub_settings())?
     let h = store.bind_declaration(mut db, Migrate, hub_schema)?
-    let added = store.run(mut db, None, h, fn(mut tx, t) -> Result[(), directory.Error] {
-        let _ = directory.add(mut tx, t.sessions, session_id(b"ab", b"s"), b"seed", None)?
-        let _ = directory.add(mut tx, t.sessions, session_id(b"abc", b"s"), b"seed", None)?
-        Ok(())
-    })
+    let added = store.run(
+        mut db,
+        None,
+        h,
+        fn(mut tx, t) -> Result[(), directory.Error] {
+            let _ = directory.add(mut tx, t.sessions, session_id(b"ab", b"s"), b"seed", None)?
+            let _ = directory.add(mut tx, t.sessions, session_id(b"abc", b"s"), b"seed", None)?
+            Ok(())
+        },
+    )
     hub_committed(mut db, take added)
     let mut held_before: List[Bytes] = list.new()
     list.push(mut held_before, directory.key(b, 1))
@@ -318,10 +416,14 @@ fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(p: p
         fail("the census was refused")
     }
     let inputs: (Hub, List[Bytes]) = (clone(h), take children)
-    let staged = store.run(mut db, None, inputs, fn(mut tx, t) -> Result[List[reconcile.Drift],
-        directory.Error] {
-        reconcile.repair(mut tx, hub_jobs(t.0.steps), t.0.sessions, t.1)
-    })
+    let staged = store.run(
+        mut db,
+        None,
+        inputs,
+        fn(mut tx, t) -> Result[List[reconcile.Drift], directory.Error] {
+            reconcile.repair(mut tx, hub_jobs(t.0.steps), t.0.sessions, t.1)
+        },
+    )
     let drift = hub_committed(mut db, take staged)
     let mut expected: List[reconcile.Drift] = list.new()
     list.push(mut expected, Missing(clone(a), 1))
@@ -333,8 +435,10 @@ fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(p: p
     let hosted = start_hub(dir, c, r, tasks, n, p, mac, h.steps, trace_sink)
     let HubRun(stop: take stop, finished: take completed, run: take run) = take hosted
     for _ in 0u64 .. 2u64 {
-        match channel.receive_until(completed,
-            At(c, std.clock.deadline_after_ms(host.mono_ns(c), 8000))) {
+        match channel.receive_until(
+            completed,
+            At(c, std.clock.deadline_after_ms(host.mono_ns(c), 8000)),
+        ) {
             Ok(true) => {},
             Ok(false) => fail("a staged job did not finish its steps"),
             Error(_) => {
@@ -357,9 +461,12 @@ fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(p: p
     let mut wanted: List[Bytes] = list.new()
     list.push(mut wanted, directory.key(a, 1))
     list.push(mut wanted, directory.key(b, 1))
-    std.list.sort(mut wanted, fn(x: Bytes, y: Bytes) -> Order {
-        list.compare_bytes(x, y)
-    })
+    std.list.sort(
+        mut wanted,
+        fn(x: Bytes, y: Bytes) -> Order {
+            list.compare_bytes(x, y)
+        },
+    )
     if registered(p) != wanted {
         fail("the class does not hold exactly the wanted children after the round")
     }
@@ -374,17 +481,22 @@ fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(p: p
     }
     let mut inspected = store.open(tasks, dir, c, r, hub_settings())?
     let schema = store.bind_declaration(mut inspected, Open, hub_schema)?
-    let read = store.run(mut inspected, None, schema, fn(mut tx, t) -> Result[(lifecycle.State,
-        Option[places.Reach]), directory.Error] {
-        let held = option.unwrap(directory.row(tx, t.sessions, session_id(b"ab", b"s"))?)
-        Ok((clone(held.entry.state), directory.reach(tx, t.sessions, session_id(b"ab", b"s"))?))
-    })
+    let read = store.run(
+        mut inspected,
+        None,
+        schema,
+        fn(mut tx, t) -> Result[(lifecycle.State, Option[places.Reach]), directory.Error] {
+            let held = option.unwrap(directory.row(tx, t.sessions, session_id(b"ab", b"s"))?)
+            Ok((clone(held.entry.state), directory.reach(tx, t.sessions, session_id(b"ab", b"s"))?))
+        },
+    )
     let (state, known) = hub_committed(mut inspected, take read)
     let Some(recorded) = known else {
         fail("the missing entry holds no Reach after the round")
     }
-    if state != (Active : lifecycle.State) || recorded.place != listing.place || recorded.base !=
-        listing.base {
+    if state != (Active : lifecycle.State)
+        || recorded.place != listing.place
+        || recorded.base != listing.base {
         fail("the missing entry is not Active with the Reach the class lists")
     }
     store.close(take inspected)?
@@ -420,8 +532,12 @@ type OpenClass {
 }
 
 // `list(on(p, template), after, limit)`: the keys on `template` after `after`, ascending.
-fn listed_on(class: OpenClass, template: u8, after: Option[Bytes], limit: u64) -> (List[Bytes],
-    Option[Bytes]) {
+fn listed_on(
+    class: OpenClass,
+    template: u8,
+    after: Option[Bytes],
+    limit: u64,
+) -> (List[Bytes], Option[Bytes]) {
     let mut keys_on: List[Bytes] = list.new()
     for c in class.children {
         if c.on == template {
@@ -434,9 +550,12 @@ fn listed_on(class: OpenClass, template: u8, after: Option[Bytes], limit: u64) -
             }
         }
     }
-    std.list.sort(mut keys_on, fn(x: Bytes, y: Bytes) -> Order {
-        list.compare_bytes(x, y)
-    })
+    std.list.sort(
+        mut keys_on,
+        fn(x: Bytes, y: Bytes) -> Order {
+            list.compare_bytes(x, y)
+        },
+    )
     if list.len(keys_on) <= limit {
         return (take keys_on, None)
     }
@@ -482,34 +601,51 @@ fn move_job(key: Bytes, to: places.Template) -> effects.Job {
 
 fn settle_in(mut db: store.Db, h: Hub, ack: effects.Ack) waits {
     let inputs: (Hub, effects.Ack) = (clone(h), clone(ack))
-    let settled = store.run(mut db, None, inputs, fn(mut tx, t) -> Result[(), directory.Error] {
-        effects.settle(mut tx, t.0.sessions, t.1)
-    })
+    let settled = store.run(
+        mut db,
+        None,
+        inputs,
+        fn(mut tx, t) -> Result[(), directory.Error] {
+            effects.settle(mut tx, t.0.sessions, t.1)
+        },
+    )
     hub_committed(mut db, take settled)
 }
 
 fn row_in(mut db: store.Db, h: Hub, id: Bytes) -> directory.Row waits {
     let inputs: (Hub, Bytes) = (clone(h), clone(id))
-    let read = store.run(mut db, None, inputs, fn(mut tx, t) -> Result[directory.Row,
-        directory.Error] {
-        Ok(option.unwrap(directory.row(tx, t.0.sessions, t.1)?))
-    })
+    let read = store.run(
+        mut db,
+        None,
+        inputs,
+        fn(mut tx, t) -> Result[directory.Row, directory.Error] {
+            Ok(option.unwrap(directory.row(tx, t.0.sessions, t.1)?))
+        },
+    )
     hub_committed(mut db, take read)
 }
 
 fn step_in(mut db: store.Db, h: Hub, page: List[Bytes], to: places.Template) -> rollout.Step waits {
     let inputs: (Hub, List[Bytes], places.Template) = (clone(h), clone(page), clone(to))
-    let stepped = store.run(mut db, None, inputs, fn(mut tx, t) -> Result[rollout.Step,
-        directory.Error] {
-        rollout.step(mut tx, hub_jobs(t.0.steps), t.0.sessions, t.1, t.2, release())
-    })
+    let stepped = store.run(
+        mut db,
+        None,
+        inputs,
+        fn(mut tx, t) -> Result[rollout.Step, directory.Error] {
+            rollout.step(mut tx, hub_jobs(t.0.steps), t.0.sessions, t.1, t.2, release())
+        },
+    )
     hub_committed(mut db, take stepped)
 }
 
 fn memory_db(r: Random) -> store.Db {
     let (time, _) = provide.clock(0u64, 0u64)
-    result.unwrap(
-        store.memory(time, r, store.writer_opening(Memory, 268435456, store.default_settings())))
+    result
+        .unwrap(store.memory(
+        time,
+        r,
+        store.writer_opening(Memory, 268435456, store.default_settings()),
+    ))
 }
 
 // Binds the Hub's schema and adds each of `ids` on `on`.
@@ -518,12 +654,17 @@ fn hub_with(mut db: store.Db, ids: List[Bytes], on: places.Template) -> Hub wait
         fail("the Hub's schema was refused")
     }
     let inputs: (Hub, List[Bytes], places.Template) = (clone(h), clone(ids), clone(on))
-    let added = store.run(mut db, None, inputs, fn(mut tx, t) -> Result[(), directory.Error] {
-        for id in t.1 {
-            let _ = directory.add(mut tx, t.0.sessions, id, b"seed", Some(clone(t.2)))?
-        }
-        Ok(())
-    })
+    let added = store.run(
+        mut db,
+        None,
+        inputs,
+        fn(mut tx, t) -> Result[(), directory.Error] {
+            for id in t.1 {
+                let _ = directory.add(mut tx, t.0.sessions, id, b"seed", Some(clone(t.2)))?
+            }
+            Ok(())
+        },
+    )
     hub_committed(mut db, take added)
     take h
 }
@@ -549,8 +690,9 @@ fn unsettled(why: places.MoveRefused) -> bool {
 /// bug: A rollout leaves a moved child's row naming the template it left, so the Hub ensures or moves it on the wrong template, or it records a refused child as moved, or asks the refused child again on every step without returning why.
 /// oracle: launch.md "Open classes" (`upgrade`'s table) and TEN-8, on a hand-built class: A, B and C run `old`, C's held runs have no fate. After steps until one stages nothing, A's and B's rows name `new`, `list(on(p, old))` holds only C, C's row names `old` with the `Unsettled` refusal, and the last step returns it.
 @test
-fn a_rollout_moves_every_child_but_a_refused_one_and_returns_its_refusal(r: Random) -> Result[(),
-    String] waits {
+fn a_rollout_moves_every_child_but_a_refused_one_and_returns_its_refusal(
+    r: Random,
+) -> Result[(), String] waits {
     let old = template_named(1u8)
     let new = template_named(2u8)
     let a = session_id(b"t", b"a")
@@ -595,10 +737,14 @@ fn a_rollout_moves_every_child_but_a_refused_one_and_returns_its_refusal(r: Rand
             break
         }
     }
-    require(on_template(row_in(mut db, h, a), new) && on_template(row_in(mut db, h, b), new),
-        "a moved child's row does not name the new template")?
-    require(unrefused(row_in(mut db, h, a)) && unrefused(row_in(mut db, h, b)),
-        "a moved child's row holds a refusal")?
+    require(
+        on_template(row_in(mut db, h, a), new) && on_template(row_in(mut db, h, b), new),
+        "a moved child's row does not name the new template",
+    )?
+    require(
+        unrefused(row_in(mut db, h, a)) && unrefused(row_in(mut db, h, b)),
+        "a moved child's row holds a refusal",
+    )?
     let held = row_in(mut db, h, c)
     require(on_template(held, old), "the refused child's row does not keep the old template")?
     let recorded = match held.unmoved {
@@ -610,8 +756,10 @@ fn a_rollout_moves_every_child_but_a_refused_one_and_returns_its_refusal(r: Rand
     let mut only_c: List[Bytes] = list.new()
     list.push(mut only_c, directory.key(c, 1))
     require(remaining == only_c, "list(on(p, old)) holds a child other than the refused one")?
-    require(list.len(last) == 1 && last[0].0 == c && unsettled(last[0].1),
-        "the last step did not return the refused child's Unsettled refusal")
+    require(
+        list.len(last) == 1 && last[0].0 == c && unsettled(last[0].1),
+        "the last step did not return the refused child's Unsettled refusal",
+    )
 }
 
 /// bug: A move whose answer is lost between `upgrade` and the fold's row write is never recorded, is recorded twice with a different result, or is staged again after it settled, so the Hub sees the child on the template it left.
@@ -630,16 +778,25 @@ fn a_move_cut_before_its_row_write_settles_once_on_retry(r: Random) -> Result[()
     list.push(mut class.children, Running(key: clone(key), on: 1u8))
     let (page, _) = listed_on(class, 1u8, None, 64u64)
     let stepped = step_in(mut db, h, page, new)
-    require(list.len(stepped.staged) == 1 && stepped.staged[0] == key,
-        "the step did not stage the child's move")?
+    require(
+        list.len(stepped.staged) == 1 && stepped.staged[0] == key,
+        "the step did not stage the child's move",
+    )?
     let first = moved_on(mut class, key, 2u8)
     // The cut: the fold's transaction writes the row and never commits.
-    let inputs: (Hub, effects.Ack) = (clone(h), effects.Ack(job: move_job(key, new),
-        answer: clone(first)))
-    let cut = store.run(mut db, None, inputs, fn(mut tx, t) -> Result[(), ()] {
-        let _ = effects.settle(mut tx, t.0.sessions, t.1)
-        Error(())
-    })
+    let inputs: (
+        Hub,
+        effects.Ack,
+    ) = (clone(h), effects.Ack(job: move_job(key, new), answer: clone(first)))
+    let cut = store.run(
+        mut db,
+        None,
+        inputs,
+        fn(mut tx, t) -> Result[(), ()] {
+            let _ = effects.settle(mut tx, t.0.sessions, t.1)
+            Error(())
+        },
+    )
     let Ok(Aborted(_)) = take cut else {
         fail("the cut fold committed")
     }
@@ -654,12 +811,21 @@ fn a_move_cut_before_its_row_write_settles_once_on_retry(r: Random) -> Result[()
     let once = row_in(mut db, h, a)
     settle_in(mut db, h, effects.Ack(job: move_job(key, new), answer: take first))
     let twice = row_in(mut db, h, a)
-    require(on_template(once, new) && unrefused(once),
-        "the retried fold did not leave the row on the new template")?
-    require(on_template(twice, new) && unrefused(twice) && twice.entry.epoch == once.entry.epoch &&
-        twice.entry.state == once.entry.state, "the replayed answer changed the settled row")?
+    require(
+        on_template(once, new) && unrefused(once),
+        "the retried fold did not leave the row on the new template",
+    )?
+    require(
+        on_template(twice, new)
+            && unrefused(twice)
+            && twice.entry.epoch == once.entry.epoch
+            && twice.entry.state == once.entry.state,
+        "the replayed answer changed the settled row",
+    )?
     let later = step_in(mut db, h, page, new)
     let (left, _) = listed_on(class, 1u8, None, 64u64)
-    require(list.len(later.staged) == 0 && list.len(left) == 0,
-        "the settled child was staged again or still runs the old template")
+    require(
+        list.len(later.staged) == 0 && list.len(left) == 0,
+        "the settled child was staged again or still runs the old template",
+    )
 }

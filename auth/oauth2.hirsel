@@ -94,10 +94,17 @@ fn scope_text(scopes: List[String]) -> String {
 
 /// Opens a one-shot state with PKCE S256 and returns the authorization URL
 /// (RFC 6749 §4.1.1, RFC 7636 §4.3). The browser keeps the verifier.
-pub fn begin_oauth2(mut tx: store.Tx, t: Tables, client: Client, seed: ChallengeSeed,
-    ttl_ms: u64) -> Result[String, Error] {
-    if !https(client.authorize_endpoint) || !https(client.token_endpoint) || !https(
-        client.redirect_uri) || client.client_id == "" {
+pub fn begin_oauth2(
+    mut tx: store.Tx,
+    t: Tables,
+    client: Client,
+    seed: ChallengeSeed,
+    ttl_ms: u64,
+) -> Result[String, Error] {
+    if !https(client.authorize_endpoint)
+        || !https(client.token_endpoint)
+        || !https(client.redirect_uri)
+        || client.client_id == "" {
         return Error(Rejected)
     }
     for s in client.scopes {
@@ -115,8 +122,12 @@ pub fn begin_oauth2(mut tx: store.Tx, t: Tables, client: Client, seed: Challenge
     std.uri.write_form_pair(mut w, mut query, b"client_id", string.as_bytes(client.client_id))
     std.uri.write_form_pair(mut w, mut query, b"redirect_uri", string.as_bytes(client.redirect_uri))
     if list.len(client.scopes) != 0 {
-        std.uri.write_form_pair(mut w, mut query, b"scope",
-            string.as_bytes(scope_text(client.scopes)))
+        std.uri.write_form_pair(
+            mut w,
+            mut query,
+            b"scope",
+            string.as_bytes(scope_text(client.scopes)),
+        )
     }
     std.uri.write_form_pair(mut w, mut query, b"state", string.as_bytes(prompt.state))
     std.uri.write_form_pair(mut w, mut query, b"code_challenge", string.as_bytes(code_challenge))
@@ -135,8 +146,12 @@ pub fn begin_oauth2(mut tx: store.Tx, t: Tables, client: Client, seed: Challenge
 
 /// Consumes the state the redirect returned, bound to the initiating browser.
 /// A second claim of the same state is refused.
-pub fn claim_oauth2(mut tx: store.Tx, t: Tables, state: String, browser: String) -> Result[Claim,
-    Error] {
+pub fn claim_oauth2(
+    mut tx: store.Tx,
+    t: Tables,
+    state: String,
+    browser: String,
+) -> Result[Claim, Error] {
     let row = pending(mut tx, t, state, browser)?
     let OAuth2(client) = view row.purpose else {
         return Error(Rejected)
@@ -145,10 +160,20 @@ pub fn claim_oauth2(mut tx: store.Tx, t: Tables, state: String, browser: String)
     Ok(Claim(client: clone(client), verifier: clone(browser)))
 }
 
-fn grant_of(take reply: Reply, scope: String, take previous: Option[Secret], now_ms: u64) -> Result[
-    Grant, OAuth2Error] {
-    let Reply(access_token: take access, token_type: take kind, expires_in: expires,
-        refresh_token: take refresh, scope: take granted, ..) = take reply
+fn grant_of(
+    take reply: Reply,
+    scope: String,
+    take previous: Option[Secret],
+    now_ms: u64,
+) -> Result[Grant, OAuth2Error] {
+    let Reply(
+        access_token: take access,
+        token_type: take kind,
+        expires_in: expires,
+        refresh_token: take refresh,
+        scope: take granted,
+        ..,
+    ) = take reply
     let Some(take access_token) = take access else {
         return Error(Local(Rejected))
     }
@@ -178,17 +203,36 @@ fn grant_of(take reply: Reply, scope: String, take previous: Option[Secret], now
         Some(take text) => take text,
         None => clone(scope),
     }
-    Ok(Grant(access_token: take access_token, token_type: take token_type, expires_at_ms: expiry,
-        refresh_token: take refresh_token, scope: take granted_scope))
+    Ok(Grant(
+        access_token: take access_token,
+        token_type: take token_type,
+        expires_at_ms: expiry,
+        refresh_token: take refresh_token,
+        scope: take granted_scope,
+    ))
 }
 
 /// RFC 6749 §4.1.3. `client_secret` is None for a public client.
-pub fn exchange_oauth2(x: Exchanger, take claim: Claim, code_text: String, client_secret: Option[
-    Secret], deadline_ns: u64) -> Result[Grant, OAuth2Error] waits {
+pub fn exchange_oauth2(
+    x: Exchanger,
+    take claim: Claim,
+    code_text: String,
+    client_secret: Option[Secret],
+    deadline_ns: u64,
+) -> Result[Grant, OAuth2Error] waits {
     let Claim(client: take client, verifier: take verifier) = take claim
     let access = access_uses(client) ?=> |e| Local(e)
-    let reply = code_grant(x, client.token_endpoint, client.client_id, client.redirect_uri,
-        code_text, verifier, client_secret, Some(take access), deadline_ns)?
+    let reply = code_grant(
+        x,
+        client.token_endpoint,
+        client.client_id,
+        client.redirect_uri,
+        code_text,
+        verifier,
+        client_secret,
+        Some(take access),
+        deadline_ns,
+    )?
     let none: Option[Secret] = None
     grant_of(take reply, scope_text(client.scopes), take none, host.wall_ms(x.clock))
 }
@@ -197,14 +241,23 @@ pub fn exchange_oauth2(x: Exchanger, take claim: Claim, code_text: String, clien
 /// name, and travels only as a sealed segment. The returned Grant holds the
 /// provider's rotated refresh token, or a share of `refresh_token` when the
 /// provider kept it.
-pub fn refresh_oauth2(x: Exchanger, client: Client, refresh_token: Secret, client_secret: Option[
-    Secret], deadline_ns: u64) -> Result[Grant, OAuth2Error] waits {
+pub fn refresh_oauth2(
+    x: Exchanger,
+    client: Client,
+    refresh_token: Secret,
+    client_secret: Option[Secret],
+    deadline_ns: u64,
+) -> Result[Grant, OAuth2Error] waits {
     let access = access_uses(client) ?=> |e| Local(e)
-    let mut f = token_form(client.token_endpoint, b"refresh_token", client.client_id) ?=> |e| Local(
-        e)
+    let mut f = token_form(client.token_endpoint, b"refresh_token", client.client_id)
+        ?=> |e| Local(e)
     form_sealed(mut f, b"refresh_token", refresh_token) ?=> |e| Local(e)
     form_client(mut f, client_secret) ?=> |e| Local(e)
     let reply = token_call(x, client.token_endpoint, take f, Some(take access), deadline_ns)?
-    grant_of(take reply, scope_text(client.scopes), Some(secret.share(refresh_token)),
-        host.wall_ms(x.clock))
+    grant_of(
+        take reply,
+        scope_text(client.scopes),
+        Some(secret.share(refresh_token)),
+        host.wall_ms(x.clock),
+    )
 }

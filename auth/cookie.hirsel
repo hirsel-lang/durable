@@ -19,21 +19,32 @@ pub fn preauth_cookie(take name: String, secure: bool) -> CookieSpec {
     CookieSpec(name: take name, path: "/auth", secure: secure, same_site: Lax, prefix: Auto)
 }
 
-pub fn exact_cookie(take name: String, take path: String, secure: bool,
-    same_site: std.http_cookie.SameSite) -> CookieSpec {
-    CookieSpec(name: take name, path: take path, secure: secure, same_site: same_site,
-        prefix: Exact)
+pub fn exact_cookie(
+    take name: String,
+    take path: String,
+    secure: bool,
+    same_site: std.http_cookie.SameSite,
+) -> CookieSpec {
+    CookieSpec(
+        name: take name,
+        path: take path,
+        secure: secure,
+        same_site: same_site,
+        prefix: Exact,
+    )
 }
 
 pub fn wire_name(spec: CookieSpec) -> String {
     if spec.prefix == Exact || !spec.secure {
         return clone(spec.name)
     }
-    let mut name = string.from(if spec.path == "/" {
-        "__Host-"
-    } else {
-        "__Secure-"
-    })
+    let mut name = string.from(
+        if spec.path == "/" {
+            "__Host-"
+        } else {
+            "__Secure-"
+        },
+    )
     string.push(mut name, spec.name)
     take name
 }
@@ -80,24 +91,48 @@ pub fn cookie_value(req: std.http.Request, spec: CookieSpec) -> Option[String] {
     }
 }
 
-fn format_cookie(spec: CookieSpec, value: String, max_age_s: i64, expires: Option[
-    std.time.Timestamp]) -> Result[Bytes, auth.Error] {
+fn format_cookie(
+    spec: CookieSpec,
+    value: String,
+    max_age_s: i64,
+    expires: Option[std.time.Timestamp],
+) -> Result[Bytes, auth.Error] {
     let name = wire_name(spec)
-    if spec.name == "" || !std.string.starts_with(spec.path, "/") || (!spec.secure &&
-        (spec.same_site == SameSiteNone || std.string.starts_with(name, "__Secure-") ||
-        std.string.starts_with(name, "__Host-"))) || (std.string.starts_with(name, "__Host-") &&
-        spec.path != "/") {
+    if spec.name == ""
+        || !std.string.starts_with(spec.path, "/")
+        || (
+            !spec.secure
+                && (
+                    spec.same_site == SameSiteNone
+                        || std.string.starts_with(name, "__Secure-")
+                        || std.string.starts_with(name, "__Host-")
+                )
+        )
+        || (std.string.starts_with(name, "__Host-") && spec.path != "/") {
         return Error(Rejected)
     }
     let mut out: Bytes = list.new()
-    std.http_cookie.write_set_cookie(mut out, string.as_bytes(name), string.as_bytes(value), None,
-        Some(clone(string.as_bytes(spec.path))), expires, Some(max_age_s), spec.secure, true,
-        Some(spec.same_site)) ?=> |_| Rejected
+    std.http_cookie.write_set_cookie(
+        mut out,
+        string.as_bytes(name),
+        string.as_bytes(value),
+        None,
+        Some(clone(string.as_bytes(spec.path))),
+        expires,
+        Some(max_age_s),
+        spec.secure,
+        true,
+        Some(spec.same_site),
+    )
+        ?=> |_| Rejected
     Ok(take out)
 }
 
-pub fn format_set_cookie(spec: CookieSpec, value: String, max_age_s: i64) -> Result[Bytes,
-    auth.Error] {
+pub fn format_set_cookie(
+    spec: CookieSpec,
+    value: String,
+    max_age_s: i64,
+) -> Result[Bytes, auth.Error] {
     if max_age_s <= 0 {
         return Error(Rejected)
     }
@@ -114,8 +149,12 @@ pub fn no_store(mut resp: std.http.Response) -> Result[(), auth.Error] {
     Ok(())
 }
 
-pub fn set_cookie(mut resp: std.http.Response, spec: CookieSpec, value: String, max_age_s: i64) ->
-    Result[(), auth.Error] {
+pub fn set_cookie(
+    mut resp: std.http.Response,
+    spec: CookieSpec,
+    value: String,
+    max_age_s: i64,
+) -> Result[(), auth.Error] {
     let wire = format_set_cookie(spec, value, max_age_s)?
     std.http.header(mut resp, b"Set-Cookie", take wire) ?=> |_| Rejected
     no_store(mut resp)
@@ -128,8 +167,10 @@ pub fn clear_cookie(mut resp: std.http.Response, spec: CookieSpec) -> Result[(),
 }
 
 /// 302 and 303 let the browser navigate without replaying a credential-bearing POST.
-pub fn redirect_no_store(status: u16, take location: String) -> Result[std.http.Response,
-    auth.Error] {
+pub fn redirect_no_store(
+    status: u16,
+    take location: String,
+) -> Result[std.http.Response, auth.Error] {
     if status != 302 && status != 303 || location == "" {
         return Error(Rejected)
     }

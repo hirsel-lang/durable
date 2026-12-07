@@ -17,8 +17,12 @@ const PAGE: u32 = 256
 
 /// One page of the children of the directory's class that run `old`, after `after`, and
 /// where the next page starts, or `None` after the last.
-pub fn page(grant: effects.Grant, take directory: String, old: places.Template, after: Option[
-    places.PlaceKey]) -> Result[Page, places.Refused] waits {
+pub fn page(
+    grant: effects.Grant,
+    take directory: String,
+    old: places.Template,
+    after: Option[places.PlaceKey],
+) -> Result[Page, places.Refused] waits {
     let Some(class) = map.get(grant.classes, directory) else {
         return Error(Denied)
     }
@@ -39,8 +43,14 @@ pub fn page(grant: effects.Grant, take directory: String, old: places.Template, 
 /// Stages a move to `template` of each child of `children` whose entry is wanted at the
 /// key's epoch and names another template. An entry whose child refused a move to
 /// `template` is not staged again: it is answered in `refused`.
-pub fn step(mut tx: store.Tx, w: effects.Worker, dir: directory.Directory, children: List[Bytes],
-    template: places.Template, fates: places.Fates) -> Result[Step, directory.Error] {
+pub fn step(
+    mut tx: store.Tx,
+    w: effects.Worker,
+    dir: directory.Directory,
+    children: List[Bytes],
+    template: places.Template,
+    fates: places.Fates,
+) -> Result[Step, directory.Error] {
     let mut staged: List[Bytes] = list.new()
     let mut refused: List[(Bytes, places.MoveRefused)] = list.new()
     for key in children {
@@ -50,8 +60,9 @@ pub fn step(mut tx: store.Tx, w: effects.Worker, dir: directory.Directory, child
         let Some(saved) = directory.row(tx, dir, id)? else {
             continue
         }
-        if saved.entry.epoch != epoch || !lifecycle.wanted(saved.entry) || saved.template == Some(
-            clone(template)) {
+        if saved.entry.epoch != epoch
+            || !lifecycle.wanted(saved.entry)
+            || saved.template == Some(clone(template)) {
             continue
         }
         if let Some(held) = saved.unmoved {
@@ -68,8 +79,14 @@ pub fn step(mut tx: store.Tx, w: effects.Worker, dir: directory.Directory, child
 
 /// Stages a move of entry `id`'s child to `template`, whatever its row records: the Hub's
 /// call to move one child, or to ask again after a refusal.
-pub fn upgrade(mut tx: store.Tx, w: effects.Worker, dir: directory.Directory, id: Bytes,
-    template: places.Template, fates: places.Fates) -> Result[(), directory.Error] {
+pub fn upgrade(
+    mut tx: store.Tx,
+    w: effects.Worker,
+    dir: directory.Directory,
+    id: Bytes,
+    template: places.Template,
+    fates: places.Fates,
+) -> Result[(), directory.Error] {
     let Some(saved) = directory.row(tx, dir, id)? else {
         return Error(Lifecycle(Unknown))
     }

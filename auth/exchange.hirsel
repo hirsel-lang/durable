@@ -47,8 +47,10 @@ pub fn transport_url(endpoint: String, transport: Transport) -> Result[String, E
                 if name == "localhost" {
                     let mut url = string.from(string.slice(endpoint, 0, host.start))
                     string.push(mut url, "127.0.0.1")
-                    string.push(mut url,
-                        string.slice(endpoint, host.end, string.byte_len(endpoint)))
+                    string.push(
+                        mut url,
+                        string.slice(endpoint, host.end, string.byte_len(endpoint)),
+                    )
                     return Ok(take url)
                 }
             }
@@ -94,23 +96,42 @@ fn read_text(s: String, mut c: std.json.Cursor) -> Result[String, std.json.Error
 /// rather than silently last-wins, so two readers can never disagree about one
 /// document.
 pub fn json_members(text: String) -> Result[Map[String, String], Error] {
-    Ok(std.json.decode(text, fn(s: String, mut cursor: std.json.Cursor) -> Result[Map[String,
-        String], std.json.Error] {
-        std.json.record_of(s, mut cursor, map.new(), fn(key: String, input: String,
-            mut value: std.json.Cursor, mut out: Map[String, String]) -> Result[(),
-            std.json.Error] {
-            if map.contains(out, key) {
-                return Error(Syntax(0))
-            }
-            let raw = std.json.read_raw(input, mut value)?
-            map.insert(mut out, clone(key), clone(raw))
-            Ok(())
-        })
-    }) ?=> |_| Rejected)
+    Ok(
+        std.json.decode(
+            text,
+            fn(
+                s: String,
+                mut cursor: std.json.Cursor,
+            ) -> Result[Map[String, String], std.json.Error] {
+                std.json.record_of(
+                    s,
+                    mut cursor,
+                    map.new(),
+                    fn(
+                        key: String,
+                        input: String,
+                        mut value: std.json.Cursor,
+                        mut out: Map[String, String],
+                    ) -> Result[(), std.json.Error] {
+                        if map.contains(out, key) {
+                            return Error(Syntax(0))
+                        }
+                        let raw = std.json.read_raw(input, mut value)?
+                        map.insert(mut out, clone(key), clone(raw))
+                        Ok(())
+                    },
+                )
+            },
+        )
+            ?=> |_| Rejected,
+    )
 }
 
-fn token_field[T](fields: Map[String, String], key: String, read: scoped fn(String,
-    mut std.json.Cursor) -> Result[T, std.json.Error]) -> Result[Option[T], Error] {
+fn token_field[T](
+    fields: Map[String, String],
+    key: String,
+    read: scoped fn(String, mut std.json.Cursor) -> Result[T, std.json.Error],
+) -> Result[Option[T], Error] {
     let Some(raw) = map.get(fields, key) else {
         return Ok(None)
     }
@@ -120,8 +141,11 @@ fn token_field[T](fields: Map[String, String], key: String, read: scoped fn(Stri
     Ok(Some(std.json.decode(raw, read) ?=> |_| Rejected))
 }
 
-fn seal_token(fields: Map[String, String], field: String, uses: String) -> Result[Option[Secret],
-    Error] {
+fn seal_token(
+    fields: Map[String, String],
+    field: String,
+    uses: String,
+) -> Result[Option[Secret], Error] {
     let Some(take text) = token_field(fields, field, read_text)? else {
         return Ok(None)
     }
@@ -133,14 +157,22 @@ fn seal_token(fields: Map[String, String], field: String, uses: String) -> Resul
 
 fn token_response(fields: Map[String, String], sealing: Option[Sealing]) -> Result[Reply, Error] {
     let (take access, take refresh) = match sealing {
-        Some(p) => (seal_token(fields, "access_token", p.access)?, seal_token(fields,
-            "refresh_token", p.refresh)?),
+        Some(
+            p,
+        ) => (
+            seal_token(fields, "access_token", p.access)?,
+            seal_token(fields, "refresh_token", p.refresh)?,
+        ),
         None => (None, None),
     }
-    Ok(Reply(access_token: take access, token_type: token_field(fields, "token_type", read_text)?,
+    Ok(Reply(
+        access_token: take access,
+        token_type: token_field(fields, "token_type", read_text)?,
         expires_in: token_field(fields, "expires_in", std.json.read_u64)?,
-        refresh_token: take refresh, scope: token_field(fields, "scope", read_text)?,
-        id_token: token_field(fields, "id_token", read_text)?))
+        refresh_token: take refresh,
+        scope: token_field(fields, "scope", read_text)?,
+        id_token: token_field(fields, "id_token", read_text)?,
+    ))
 }
 
 fn error_code(word: String) -> ErrorCode {
@@ -224,8 +256,12 @@ fn token_form(endpoint: String, grant_type: Bytes, client_id: String) -> Result[
     if !https(endpoint) || client_id == "" {
         return Error(Rejected)
     }
-    let mut f = Form(writer: std.uri.form_writer(), open: list.new(), segments: list.new(),
-        uses: tls_send_use(endpoint)?)
+    let mut f = Form(
+        writer: std.uri.form_writer(),
+        open: list.new(),
+        segments: list.new(),
+        uses: tls_send_use(endpoint)?,
+    )
     form_pair(mut f, b"grant_type", grant_type)
     form_pair(mut f, b"client_id", string.as_bytes(client_id))
     Ok(take f)
@@ -238,13 +274,23 @@ pub opaque type Exchanger {
     clock: Clock
 }
 
-pub fn exchanger(n: Net, tasks: Tasks, clock: Clock, take trust: Trust) -> Result[Exchanger,
-    Error] {
+pub fn exchanger(
+    n: Net,
+    tasks: Tasks,
+    clock: Clock,
+    take trust: Trust,
+) -> Result[Exchanger, Error] {
     exchanger_with_limits(n, tasks, clock, take trust, 8, 32)
 }
 
-pub fn exchanger_with_limits(n: Net, tasks: Tasks, clock: Clock, take trust: Trust, conns_max: u16,
-    waiters_max: u16) -> Result[Exchanger, Error] {
+pub fn exchanger_with_limits(
+    n: Net,
+    tasks: Tasks,
+    clock: Clock,
+    take trust: Trust,
+    conns_max: u16,
+    waiters_max: u16,
+) -> Result[Exchanger, Error] {
     let mut limits = std.http_client.limits(std.jwt.MAX_TOKEN * 2)
     limits.redirects = Return
     limits.conns_max = conns_max
@@ -257,8 +303,13 @@ pub fn exchanger_with_limits(n: Net, tasks: Tasks, clock: Clock, take trust: Tru
 /// with a §5.2 body is the provider's typed error. With `access`, the reply's
 /// access token is sealed to it and its refresh token to the endpoint's name;
 /// without it both are skipped.
-fn token_call(x: Exchanger, endpoint: String, take form: Form, take access: Option[String],
-    deadline_ns: u64) -> Result[Reply, OAuth2Error] waits {
+fn token_call(
+    x: Exchanger,
+    endpoint: String,
+    take form: Form,
+    take access: Option[String],
+    deadline_ns: u64,
+) -> Result[Reply, OAuth2Error] waits {
     let refresh: String = clone(form.uses)
     let sealing = match take access {
         Some(take a) => Some(Sealing(access: take a, refresh: take refresh)),
@@ -266,42 +317,75 @@ fn token_call(x: Exchanger, endpoint: String, take form: Form, take access: Opti
     }
     let request = token_request(endpoint, take form, None)
     let mut body: Bytes = list.new()
-    let head = std.http_client.fetch_all(std.http_client.handle(x.pool), mut body, request,
-        deadline_ns) ?=> |_| Local(Unavailable)
+    let head = std.http_client.fetch_all(
+        std.http_client.handle(x.pool),
+        mut body,
+        request,
+        deadline_ns,
+    )
+        ?=> |_| Local(Unavailable)
     let fields = token_fields(std.http_client.status(head), take body)?
     Ok(token_response(fields, sealing) ?=> Local)
 }
 
-fn token_request(endpoint: String, take form: Form, basic: Option[Secret]) ->
-    std.http_client.Fetch {
+fn token_request(
+    endpoint: String,
+    take form: Form,
+    basic: Option[Secret],
+) -> std.http_client.Fetch {
     let Form(open: take open, segments: take segments, ..) = take form
     let mut body = take segments
     if list.len(open) != 0 {
         list.push(mut body, Plain(take open))
     }
-    let mut headers: List[std.http_client.Header] = [std.http_client.Header(name: "Content-Type",
-        value: Public(b"application/x-www-form-urlencoded")), std.http_client.Header(name: "Accept",
-        value: Public(b"application/json"))]
+    let mut headers: List[
+        std.http_client.Header,
+    ] = [
+        std.http_client.Header(
+            name: "Content-Type",
+            value: Public(b"application/x-www-form-urlencoded"),
+        ),
+        std.http_client.Header(name: "Accept", value: Public(b"application/json")),
+    ]
     if let Some(s) = basic {
-        list.push(mut headers, std.http_client.Header(name: "Authorization",
-            value: Protected(b"Basic ", secret.share(s))))
+        list.push(
+            mut headers,
+            std.http_client.Header(
+                name: "Authorization",
+                value: Protected(b"Basic ", secret.share(s)),
+            ),
+        )
     }
-    std.http_client.Fetch(method: "POST", url: clone(endpoint), headers: take headers,
-        body: take body)
+    std.http_client.Fetch(
+        method: "POST",
+        url: clone(endpoint),
+        headers: take headers,
+        body: take body,
+    )
 }
 
 /// Prepares a PKCE exchange. The TLS form never contains plaintext credentials.
 /// ClientSecretBasic takes a Secret whose bytes already hold the encoded Basic credentials.
-pub fn oidc_token_request(endpoint: String, client_id: String, redirect_uri: String, code: String,
-    verifier: String, mode: ClientAuthMode, credential: Option[Secret], transport: Transport) ->
-    Result[std.http_client.Fetch, Error] {
+pub fn oidc_token_request(
+    endpoint: String,
+    client_id: String,
+    redirect_uri: String,
+    code: String,
+    verifier: String,
+    mode: ClientAuthMode,
+    credential: Option[Secret],
+    transport: Transport,
+) -> Result[std.http_client.Fetch, Error] {
     let dial = transport_url(endpoint, transport)?
     let confidential = match credential {
         Some(_) => true,
         None => false
     }
-    if client_id == "" || redirect_uri == "" || code == "" || string.byte_len(verifier) != 43 ||
-        (mode == PublicPkceOnly) == confidential {
+    if client_id == ""
+        || redirect_uri == ""
+        || code == ""
+        || string.byte_len(verifier) != 43
+        || (mode == PublicPkceOnly) == confidential {
         return Error(Rejected)
     }
     let mut f = match transport {
@@ -310,8 +394,12 @@ pub fn oidc_token_request(endpoint: String, client_id: String, redirect_uri: Str
             if mode != PublicPkceOnly {
                 return Error(Rejected)
             }
-            let mut plain = Form(writer: std.uri.form_writer(), open: list.new(),
-                segments: list.new(), uses: "")
+            let mut plain = Form(
+                writer: std.uri.form_writer(),
+                open: list.new(),
+                segments: list.new(),
+                uses: "",
+            )
             form_pair(mut plain, b"grant_type", b"authorization_code")
             form_pair(mut plain, b"client_id", string.as_bytes(client_id))
             take plain
@@ -366,9 +454,17 @@ pub fn token_fields(status: u16, take body: Bytes) -> Result[Map[String, String]
 
 /// RFC 6749 §4.1.3 with the RFC 7636 verifier. The code and verifier travel
 /// only as sealed segments.
-fn code_grant(x: Exchanger, endpoint: String, client_id: String, redirect_uri: String,
-    code_text: String, verifier: String, client_secret: Option[Secret], take access: Option[String],
-    deadline_ns: u64) -> Result[Reply, OAuth2Error] waits {
+fn code_grant(
+    x: Exchanger,
+    endpoint: String,
+    client_id: String,
+    redirect_uri: String,
+    code_text: String,
+    verifier: String,
+    client_secret: Option[Secret],
+    take access: Option[String],
+    deadline_ns: u64,
+) -> Result[Reply, OAuth2Error] waits {
     if code_text == "" {
         return Error(Local(Rejected))
     }
@@ -383,9 +479,17 @@ fn code_grant(x: Exchanger, endpoint: String, client_id: String, redirect_uri: S
 /// Reads the issuing Store before disclosing the code. `finish_oidc` consumes
 /// the state once the ID token verifies. For confidential clients this uses
 /// OpenID Connect Core §9's client_secret_post authentication.
-pub fn exchange_oidc(x: Exchanger, reader: store.Reader, snap: store.Snapshot, t: Tables,
-    state: String, browser: String, code_text: String, client_secret: Option[Secret],
-    deadline_ns: u64) -> Result[String, Error] waits {
+pub fn exchange_oidc(
+    x: Exchanger,
+    reader: store.Reader,
+    snap: store.Snapshot,
+    t: Tables,
+    state: String,
+    browser: String,
+    code_text: String,
+    client_secret: Option[Secret],
+    deadline_ns: u64,
+) -> Result[String, Error] waits {
     let now = host.wall_ms(x.clock)
     let found = store.get(reader, snap, t.ceremonies, state) ?=> |_| Unavailable
     let row = bound_ceremony(found, store.snapshot_identity(snap), now, browser)?
@@ -400,11 +504,21 @@ pub fn exchange_oidc(x: Exchanger, reader: store.Reader, snap: store.Snapshot, t
         return Error(Rejected)
     }
     let unsealed: Option[String] = None
-    let reply = code_grant(x, p.config.token_endpoint, client, p.config.redirect_uri, code_text,
-        browser, client_secret, take unsealed, deadline_ns) ?=> |e| match e {
-        Local(inner) => inner,
-        Provider(_) => Rejected,
-    }
+    let reply = code_grant(
+        x,
+        p.config.token_endpoint,
+        client,
+        p.config.redirect_uri,
+        code_text,
+        browser,
+        client_secret,
+        take unsealed,
+        deadline_ns,
+    )
+        ?=> |e| match e {
+            Local(inner) => inner,
+            Provider(_) => Rejected,
+        }
     let Reply(id_token: take id_token, ..) = take reply
     let Some(take token) = take id_token else {
         return Error(Rejected)

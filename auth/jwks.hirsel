@@ -18,9 +18,14 @@ pub type JwksRemoteConfig: send {
 pub type JwksSource: send = Static(String) | Remote(JwksRemoteConfig)
 
 fn defaults(take url: String, take transport: auth.Transport) -> JwksRemoteConfig {
-    JwksRemoteConfig(url: take url, every_ms: DEFAULT_REFRESH_EVERY_MS, stale_ms: DEFAULT_STALE_MS,
-        fetch_ms: DEFAULT_FETCH_TIMEOUT_MS, min_forced_interval_ms: DEFAULT_MIN_FORCED_INTERVAL_MS,
-        transport: take transport)
+    JwksRemoteConfig(
+        url: take url,
+        every_ms: DEFAULT_REFRESH_EVERY_MS,
+        stale_ms: DEFAULT_STALE_MS,
+        fetch_ms: DEFAULT_FETCH_TIMEOUT_MS,
+        min_forced_interval_ms: DEFAULT_MIN_FORCED_INTERVAL_MS,
+        transport: take transport,
+    )
 }
 
 pub fn remote_defaults(take url: String, take trust: Trust) -> JwksRemoteConfig {
@@ -85,22 +90,36 @@ type Refresher: send {
     initial: Sender[bool]
 }
 
-pub fn start(take source: JwksSource, net: Net, clock: Clock, random: Random, tasks: Tasks) ->
-    Result[JwksCache, auth.Error] waits {
+pub fn start(
+    take source: JwksSource,
+    net: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[JwksCache, auth.Error] waits {
     match take source {
         Static(take text) => {
             let keys = auth.parse_provider_jwks(text)?
-            let snapshot = latest.new(arc.new(
-                Snapshot(keys: Some(take keys), good_until_ns: 18446744073709551615,
-                generation: 1)))
-            Ok(JwksCache(handle: JwksHandle(snapshot: take snapshot, refresh: None, clock: clock),
-                refresher: None, pool: None))
+            let snapshot = latest
+                .new(arc
+                .new(Snapshot(
+                keys: Some(take keys),
+                good_until_ns: 18446744073709551615,
+                generation: 1,
+            )))
+            Ok(JwksCache(
+                handle: JwksHandle(snapshot: take snapshot, refresh: None, clock: clock),
+                refresher: None,
+                pool: None,
+            ))
         },
         Remote(take config) => {
             let mut cfg = take config
             cfg.url = auth.transport_url(cfg.url, cfg.transport)?
-            if cfg.fetch_ms == 0 || cfg.every_ms == 0 || cfg.stale_ms == 0 ||
-                cfg.min_forced_interval_ms == 0 {
+            if cfg.fetch_ms == 0
+                || cfg.every_ms == 0
+                || cfg.stale_ms == 0
+                || cfg.min_forced_interval_ms == 0 {
                 return Error(Rejected)
             }
             let mut limits = std.http_client.limits(std.jwt.MAX_JWKS)
@@ -108,28 +127,40 @@ pub fn start(take source: JwksSource, net: Net, clock: Clock, random: Random, ta
             limits.conns_max = 2
             limits.waiters_max = 2
             let trust = auth.transport_trust(cfg.transport)
-            let pool = std.http_client.pool(net, clock, tasks, take trust,
-                limits) ?=> |_| Unavailable
-            let snapshot = latest.new(
-                arc.new(Snapshot(keys: None, good_until_ns: 0, generation: 0)))
+            let pool = std.http_client.pool(net, clock, tasks, take trust, limits)
+                ?=> |_| Unavailable
+            let snapshot = latest
+                .new(arc.new(Snapshot(keys: None, good_until_ns: 0, generation: 0)))
             let (send, receive): (Sender[Refresh], Receiver[Refresh]) = channel.new(16)
             let (ready, wait): (Sender[bool], Receiver[bool]) = channel.new(1)
             let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), cfg.fetch_ms)
-            let job = Refresher(cfg: take cfg, client: std.http_client.handle(pool), clock: clock,
-                random: random, snapshot: latest.handle(snapshot), asks: take receive,
-                initial: take ready)
-            let task = task.try_spawn(tasks, bytes 16777216, take job,
-                refresh_loop) ?=> |_| Unavailable
+            let job = Refresher(
+                cfg: take cfg,
+                client: std.http_client.handle(pool),
+                clock: clock,
+                random: random,
+                snapshot: latest.handle(snapshot),
+                asks: take receive,
+                initial: take ready,
+            )
+            let task = task.try_spawn(tasks, bytes 16777216, take job, refresh_loop)
+                ?=> |_| Unavailable
             let _ = channel.receive_until(wait, At(clock, deadline))
             Ok(JwksCache(
                 handle: JwksHandle(snapshot: take snapshot, refresh: Some(take send), clock: clock),
-                refresher: Some(take task), pool: Some(take pool)))
+                refresher: Some(take task),
+                pool: Some(take pool),
+            ))
         },
     }
 }
 
-fn fetch_keys(client: std.http_client.Client, cfg: JwksRemoteConfig, clock: Clock, root: Latest[
-    Snapshot]) -> bool waits {
+fn fetch_keys(
+    client: std.http_client.Client,
+    cfg: JwksRemoteConfig,
+    clock: Clock,
+    root: Latest[Snapshot],
+) -> bool waits {
     let mut body: Bytes = list.new()
     let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), cfg.fetch_ms)
     let Ok(200u16) = std.http_client.get(client, mut body, cfg.url, deadline) else {
@@ -143,8 +174,10 @@ fn fetch_keys(client: std.http_client.Client, cfg: JwksRemoteConfig, clock: Cloc
     }
     let until = std.clock.deadline_after_ms(host.mono_ns(clock), cfg.stale_ms)
     let generation = latest.read(root).generation + 1
-    latest.publish(root,
-        arc.new(Snapshot(keys: Some(take keys), good_until_ns: until, generation: generation)))
+    latest.publish(
+        root,
+        arc.new(Snapshot(keys: Some(take keys), good_until_ns: until, generation: generation)),
+    )
     true
 }
 
@@ -173,19 +206,30 @@ fn poll_after(ok: bool, every_ms: u64, random: Random, mut misses: u64) -> u64 {
 }
 
 fn refresh_loop(take job: Refresher) waits {
-    let Refresher(cfg: take cfg, client: take client, clock: clock, random: random,
-        snapshot: take root, asks: take asks, initial: take initial) = take job
+    let Refresher(
+        cfg: take cfg,
+        client: take client,
+        clock: clock,
+        random: random,
+        snapshot: take root,
+        asks: take asks,
+        initial: take initial,
+    ) = take job
     let mut misses = 0u64
     let first = fetch_keys(client, cfg, clock, root)
     let _ = channel.try_send(initial, first)
-    let mut next = std.clock.deadline_after_ms(host.mono_ns(clock),
-        poll_after(first, cfg.every_ms, random, mut misses))
+    let mut next = std.clock.deadline_after_ms(
+        host.mono_ns(clock),
+        poll_after(first, cfg.every_ms, random, mut misses),
+    )
     let mut forced_after = 0u64
     loop {
         if host.mono_ns(clock) >= next {
             let ok = fetch_keys(client, cfg, clock, root)
-            next = std.clock.deadline_after_ms(host.mono_ns(clock),
-                poll_after(ok, cfg.every_ms, random, mut misses))
+            next = std.clock.deadline_after_ms(
+                host.mono_ns(clock),
+                poll_after(ok, cfg.every_ms, random, mut misses),
+            )
         }
         match channel.receive_until(asks, At(clock, next)) {
             Error(Closed) => return,
@@ -197,8 +241,10 @@ fn refresh_loop(take job: Refresher) waits {
                     forced_after = std.clock.deadline_after_ms(now, cfg.min_forced_interval_ms)
                     let ok = fetch_keys(client, cfg, clock, root)
                     generation = latest.read(root).generation
-                    next = std.clock.deadline_after_ms(host.mono_ns(clock),
-                        poll_after(ok, cfg.every_ms, random, mut misses))
+                    next = std.clock.deadline_after_ms(
+                        host.mono_ns(clock),
+                        poll_after(ok, cfg.every_ms, random, mut misses),
+                    )
                 }
                 let _ = channel.try_send(ask.answer, generation != ask.seen)
             },
@@ -223,8 +269,12 @@ pub fn current_provider_jwks(h: JwksHandle) -> Result[auth.ProviderJwks, auth.Er
 }
 
 /// Verification hits read one snapshot. A miss can request one bounded refresh and retry.
-pub fn verify_jwt(h: JwksHandle, token: String, rules: std.jwt.Rules, deadline_ns: u64) -> Result[
-    std.jwt.Jwt, auth.Error] waits {
+pub fn verify_jwt(
+    h: JwksHandle,
+    token: String,
+    rules: std.jwt.Rules,
+    deadline_ns: u64,
+) -> Result[std.jwt.Jwt, auth.Error] waits {
     let now = latest.read(h.snapshot)
     fresh(now, h.clock)?
     let Some(keys) = view now.keys else {

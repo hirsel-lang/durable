@@ -18,15 +18,45 @@ pkg_v1.Package(
         ("store", Toolchain(package: "store", major: 1, authority: [])),
         ("runner", Toolchain(package: "runner", major: 1, authority: [])),
         ("jwtbind", Toolchain(package: "jwtbind", major: 1, authority: [])),
-        ("effect", Path(package: "hirsel.ai/effect", major: 1, path: "../effect", authority: [Dir,
-            Net, Clock, Random, Stderr, Process, Tasks, Args, Secret, Cred])),
-        ("inbox", Path(package: "hirsel.ai/inbox", major: 1, path: "../inbox", authority: [Dir, Net,
-            Clock, Random, Telemetry, Stderr, Process, Tasks, Args, Secret, Cred])),
+        (
+            "effect",
+            Path(
+                package: "hirsel.ai/effect",
+                major: 1,
+                path: "../effect",
+                authority: [Dir, Net, Clock, Random, Stderr, Process, Tasks, Args, Secret, Cred],
+            ),
+        ),
+        (
+            "inbox",
+            Path(
+                package: "hirsel.ai/inbox",
+                major: 1,
+                path: "../inbox",
+                authority: [
+                    Dir,
+                    Net,
+                    Clock,
+                    Random,
+                    Telemetry,
+                    Stderr,
+                    Process,
+                    Tasks,
+                    Args,
+                    Secret,
+                    Cred,
+                ],
+            ),
+        ),
     ],
     tests: Some(Tests(
-        sources: [("laws.hirsel", "laws"), ("receiver-laws.hirsel", "laws"), (
-            "producer-laws.hirsel", "laws"), ("checkout-laws.hirsel", "laws"), (
-            "worker-laws.hirsel", "laws")],
+        sources: [
+            ("laws.hirsel", "laws"),
+            ("receiver-laws.hirsel", "laws"),
+            ("producer-laws.hirsel", "laws"),
+            ("checkout-laws.hirsel", "laws"),
+            ("worker-laws.hirsel", "laws"),
+        ],
         root_limit: Some(268435456),
         grants: [
             Dir("."),
@@ -38,12 +68,18 @@ pkg_v1.Package(
             Net(Connect(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535)),
         ],
         runs: [
-            ("hirsel.ai/coordination@1/laws/participant_persistence", TestRun(
-                root_limit: Some(1342177280))),
-            ("hirsel.ai/coordination@1/laws/checkout_persistence", TestRun(
-                root_limit: Some(1342177280))),
-            ("hirsel.ai/coordination@1/laws/fanout_publication", TestRun(
-                root_limit: Some(1342177280))),
+            (
+                "hirsel.ai/coordination@1/laws/participant_persistence",
+                TestRun(root_limit: Some(1342177280)),
+            ),
+            (
+                "hirsel.ai/coordination@1/laws/checkout_persistence",
+                TestRun(root_limit: Some(1342177280)),
+            ),
+            (
+                "hirsel.ai/coordination@1/laws/fanout_publication",
+                TestRun(root_limit: Some(1342177280)),
+            ),
         ],
     )),
 )

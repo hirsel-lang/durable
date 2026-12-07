@@ -39,29 +39,32 @@ fn show(part: Bytes, mut out: String) {
 }
 
 fn narrowing_gen() -> std.prop.Gen[Narrowing] {
-    std.prop.make(fn(mut src: std.prop.Source) -> Narrowing {
-        let held = components(mut src)
-        // Half the cases ask for a key under the held components, so both answers occur.
-        let mut asked: List[Bytes] = if std.prop.below(mut src, 2) == 0 {
-            clone(held)
-        } else {
-            list.new()
-        }
-        for part in components(mut src) {
-            list.push(mut asked, clone(part))
-        }
-        Narrowing(held: take held, asked: take asked)
-    }, fn(n: Narrowing, mut out: String) {
-        for part in n.held {
-            show(part, mut out)
-            string.push(mut out, "/")
-        }
-        string.push(mut out, " vs ")
-        for part in n.asked {
-            show(part, mut out)
-            string.push(mut out, "/")
-        }
-    })
+    std.prop.make(
+        fn(mut src: std.prop.Source) -> Narrowing {
+            let held = components(mut src)
+            // Half the cases ask for a key under the held components, so both answers occur.
+            let mut asked: List[Bytes] = if std.prop.below(mut src, 2) == 0 {
+                clone(held)
+            } else {
+                list.new()
+            }
+            for part in components(mut src) {
+                list.push(mut asked, clone(part))
+            }
+            Narrowing(held: take held, asked: take asked)
+        },
+        fn(n: Narrowing, mut out: String) {
+            for part in n.held {
+                show(part, mut out)
+                string.push(mut out, "/")
+            }
+            string.push(mut out, " vs ")
+            for part in n.asked {
+                show(part, mut out)
+                string.push(mut out, "/")
+            }
+        },
+    )
 }
 
 // The oracle: `held` leads `asked` component by component.
@@ -110,10 +113,14 @@ fn a_late_answer_for_an_old_epoch_changes_nothing() -> Result[(), ()] {
     if again.entry.epoch == first.entry.epoch {
         fail("an entry added again keeps its epoch, so it would name a tombstoned key")
     }
-    let late = result.unwrap(lifecycle.step(Some(clone(again.entry)),
-        (Refused(first.entry.epoch, Gone) : lifecycle.Event)))
-    if late.entry.state != (Creating : lifecycle.State) || late.entry.epoch != again.entry.epoch ||
-        late.effect != (Nothing : lifecycle.Effect) {
+    let late = result
+        .unwrap(lifecycle.step(
+        Some(clone(again.entry)),
+        (Refused(first.entry.epoch, Gone) : lifecycle.Event),
+    ))
+    if late.entry.state != (Creating : lifecycle.State)
+        || late.entry.epoch != again.entry.epoch
+        || late.effect != (Nothing : lifecycle.Effect) {
         fail("a refusal for the removed epoch changed the entry added after it")
     }
     Ok(())
@@ -159,16 +166,22 @@ fn without(xs: List[Bytes], x: Bytes) -> List[Bytes] {
 
 fn tenant(which: u64) -> Bytes {
     let mut parts: List[Bytes] = list.new()
-    list.push(mut parts, if which % 2 == 0 {
-        b"ab"
-    } else {
-        b"abc"
-    })
-    list.push(mut parts, if which / 2 == 0 {
-        b"s"
-    } else {
-        b"t"
-    })
+    list.push(
+        mut parts,
+        if which % 2 == 0 {
+            b"ab"
+        } else {
+            b"abc"
+        },
+    )
+    list.push(
+        mut parts,
+        if which / 2 == 0 {
+            b"s"
+        } else {
+            b"t"
+        },
+    )
     keys.join(parts)
 }
 
@@ -270,9 +283,12 @@ fn round(mut w: World) {
 
 fn sorted(xs: List[Bytes]) -> List[Bytes] {
     let mut out: List[Bytes] = clone(xs)
-    std.list.sort(mut out, fn(a: Bytes, b: Bytes) -> Order {
-        list.compare_bytes(a, b)
-    })
+    std.list.sort(
+        mut out,
+        fn(a: Bytes, b: Bytes) -> Order {
+            list.compare_bytes(a, b)
+        },
+    )
     take out
 }
 
@@ -289,8 +305,10 @@ fn reconciliation_law(ops: List[Op]) -> Result[(), String] {
             list.push(mut intent, directory.key(row.id, row.entry.epoch))
         }
     }
-    require(sorted(w.live) == sorted(intent),
-        "the class does not hold exactly the intended children")?
+    require(
+        sorted(w.live) == sorted(intent),
+        "the class does not hold exactly the intended children",
+    )?
     for key in before {
         if has(intent, key) && !has(w.live, key) {
             return Error("an intended child was removed")
@@ -300,26 +318,38 @@ fn reconciliation_law(ops: List[Op]) -> Result[(), String] {
 }
 
 fn ops_gen() -> std.prop.Gen[List[Op]] {
-    std.prop.make(fn(mut src: std.prop.Source) -> List[Op] {
-        let n = std.prop.below(mut src, 14)
-        let mut out: List[Op] = list.with_capacity(n)
-        for _ in 0u64 .. n {
-            list.push(mut out, Op(kind: std.prop.below(mut src, 4),
-                which: std.prop.below(mut src, 4), delivered: std.prop.below(mut src, 3) != 0))
-        }
-        take out
-    }, fn(ops: List[Op], mut out: String) {
-        for op in ops {
-            string.push_u64(mut out, op.kind)
-            string.push(mut out, ":")
-            string.push_u64(mut out, op.which)
-            string.push(mut out, if op.delivered {
-                "+ "
-            } else {
-                "- "
-            })
-        }
-    })
+    std.prop.make(
+        fn(mut src: std.prop.Source) -> List[Op] {
+            let n = std.prop.below(mut src, 14)
+            let mut out: List[Op] = list.with_capacity(n)
+            for _ in 0u64 .. n {
+                list.push(
+                    mut out,
+                    Op(
+                        kind: std.prop.below(mut src, 4),
+                        which: std.prop.below(mut src, 4),
+                        delivered: std.prop.below(mut src, 3) != 0,
+                    ),
+                )
+            }
+            take out
+        },
+        fn(ops: List[Op], mut out: String) {
+            for op in ops {
+                string.push_u64(mut out, op.kind)
+                string.push(mut out, ":")
+                string.push_u64(mut out, op.which)
+                string.push(
+                    mut out,
+                    if op.delivered {
+                        "+ "
+                    } else {
+                        "- "
+                    },
+                )
+            }
+        },
+    )
 }
 
 /// bug: A lost `ensure` leaves an entry with no child forever, a lost `remove` or a child no row names stays registered, or the repair removes a child the directory still intends.
@@ -346,8 +376,8 @@ fn a_credential_binds_only_its_own_directory_and_key() -> Result[(), ()] {
     if me.body != b"body" {
         fail("the seed does not carry the application's bytes")
     }
-    if child.verify(h, child.credential(me, mine, 100), 50) != Ok(
-        child.Bound(directory: "sessions", key: clone(mine), expires_ms: 100)) {
+    if child.verify(h, child.credential(me, mine, 100), 50)
+        != Ok(child.Bound(directory: "sessions", key: clone(mine), expires_ms: 100)) {
         fail("the child's own credential was not bound to its directory and key")
     }
     if child.verify(h, child.credential(me, theirs, 100), 50) != Error(Mac) {
@@ -375,11 +405,15 @@ fn sessions(mut d: store.Declare) -> Result[directory.Directory, store.Error] {
 fn refused_gone(key: Bytes) -> effects.Ack {
     effects.Ack(
         job: effects.Job(directory: "sessions", key: clone(key), call: Ensure(b"seed", None)),
-        answer: Refused(Gone))
+        answer: Refused(Gone),
+    )
 }
 
-fn state_of(tx: store.Tx, dir: directory.Directory, id: Bytes) -> Result[(u32, lifecycle.State),
-    directory.Error] {
+fn state_of(
+    tx: store.Tx,
+    dir: directory.Directory,
+    id: Bytes,
+) -> Result[(u32, lifecycle.State), directory.Error] {
     let held = option.unwrap(directory.row(tx, dir, id)?)
     Ok((held.entry.epoch, clone(held.entry.state)))
 }
@@ -389,40 +423,49 @@ fn state_of(tx: store.Tx, dir: directory.Directory, id: Bytes) -> Result[(u32, l
 @test
 fn an_answer_settles_the_entry_and_epoch_its_key_names(r: Random) -> Result[(), store.Error] waits {
     let (time, _) = provide.clock(0u64, 0u64)
-    let mut db = result.unwrap(
-        store.memory(time, r, store.writer_opening(Memory, 268435456, store.default_settings())))
+    let mut db = result
+        .unwrap(store.memory(
+        time,
+        r,
+        store.writer_opening(Memory, 268435456, store.default_settings()),
+    ))
     let dir = store.bind_declaration(mut db, Migrate, sessions)?
-    let done = store.run(mut db, None, dir, fn(mut tx, d) -> Result[(), directory.Error] {
-        let a = tenant(0)
-        let b = tenant(1)
-        if directory.add(mut tx, d, a, b"seed", None)? != (Ensure(1) : lifecycle.Effect) ||
-            directory.add(mut tx, d, b, b"seed", None)? != (Ensure(1) : lifecycle.Effect) {
-            fail("a new entry does not ask for its first child")
-        }
-        let first = directory.key(a, 1)
-        effects.settle(mut tx, d, refused_gone(first))?
-        if state_of(tx, d, a)? != (1u32, (Removed : lifecycle.State)) || state_of(tx, d, b)? != (
-            1u32, (Creating : lifecycle.State)) {
-            fail("Gone for A's key did not remove A alone")
-        }
-        if directory.add(mut tx, d, a, b"seed", None)? != (Ensure(2) : lifecycle.Effect) ||
-            directory.key(a, 2) == first {
-            fail("A added again does not take a new epoch and key")
-        }
-        effects.settle(mut tx, d, refused_gone(first))?
-        if state_of(tx, d, a)? != (2u32, (Creating : lifecycle.State)) {
-            fail("a late Gone for A's first key changed the entry added after it")
-        }
-        directory.alias(mut tx, d, "x", a)?
-        match directory.alias(mut tx, d, "x", b) {
-            Error(SlugTaken) => {},
-            _ => fail("a slug was repointed at another id"),
-        }
-        if directory.resolve(tx, d, "x")? != Some(clone(a)) {
-            fail("the slug does not resolve to its id")
-        }
-        Ok(())
-    })?
+    let done = store.run(
+        mut db,
+        None,
+        dir,
+        fn(mut tx, d) -> Result[(), directory.Error] {
+            let a = tenant(0)
+            let b = tenant(1)
+            if directory.add(mut tx, d, a, b"seed", None)? != (Ensure(1) : lifecycle.Effect)
+                || directory.add(mut tx, d, b, b"seed", None)? != (Ensure(1) : lifecycle.Effect) {
+                fail("a new entry does not ask for its first child")
+            }
+            let first = directory.key(a, 1)
+            effects.settle(mut tx, d, refused_gone(first))?
+            if state_of(tx, d, a)? != (1u32, (Removed : lifecycle.State))
+                || state_of(tx, d, b)? != (1u32, (Creating : lifecycle.State)) {
+                fail("Gone for A's key did not remove A alone")
+            }
+            if directory.add(mut tx, d, a, b"seed", None)? != (Ensure(2) : lifecycle.Effect)
+                || directory.key(a, 2) == first {
+                fail("A added again does not take a new epoch and key")
+            }
+            effects.settle(mut tx, d, refused_gone(first))?
+            if state_of(tx, d, a)? != (2u32, (Creating : lifecycle.State)) {
+                fail("a late Gone for A's first key changed the entry added after it")
+            }
+            directory.alias(mut tx, d, "x", a)?
+            match directory.alias(mut tx, d, "x", b) {
+                Error(SlugTaken) => {},
+                _ => fail("a slug was repointed at another id"),
+            }
+            if directory.resolve(tx, d, "x")? != Some(clone(a)) {
+                fail("the slug does not resolve to its id")
+            }
+            Ok(())
+        },
+    )?
     let Committed(_) = done else {
         fail("the directory transaction did not commit")
     }

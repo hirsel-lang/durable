@@ -61,13 +61,39 @@ fn handle_text(handle: Bytes) -> String {
 fn app_tx(mut tx: store.Tx, args: TxArgs) -> Result[Answer, auth.Error] {
     let (tables, rp, action) = view args
     match action {
-        Open(seed, target, redirect, issuer, client_id) => Ok(Opened(auth.begin_oidc_flow(mut tx,
-            tables, issuer, client_id, redirect, target, b"", seed, CEREMONY_TTL)?)),
-        Claim(state, proof, callback_iss) => Ok(
-            Spent(auth.claim_oidc_flow(mut tx, tables, state, proof, callback_iss)?)),
+        Open(
+            seed,
+            target,
+            redirect,
+            issuer,
+            client_id,
+        ) => Ok(Opened(
+            auth.begin_oidc_flow(
+                mut tx,
+                tables,
+                issuer,
+                client_id,
+                redirect,
+                target,
+                b"",
+                seed,
+                CEREMONY_TTL,
+            )?,
+        )),
+        Claim(
+            state,
+            proof,
+            callback_iss,
+        ) => Ok(Spent(auth.claim_oidc_flow(mut tx, tables, state, proof, callback_iss)?)),
         Complete(subject, reg, hint) => {
-            let session = auth.create(mut tx, tables, reg, string.as_bytes(subject), SESSION_TTL,
-                SESSION_LIFETIME)?
+            let session = auth.create(
+                mut tx,
+                tables,
+                reg,
+                string.as_bytes(subject),
+                SESSION_TTL,
+                SESSION_LIFETIME,
+            )?
             Ok(Created(clone(session.id), clone(hint)))
         },
         Inspect(cookie) => {
@@ -96,23 +122,61 @@ fn app_tx(mut tx: store.Tx, args: TxArgs) -> Result[Answer, auth.Error] {
             }
             Ok(Revoked(None))
         },
-        EnrollBegin(cookie, seed) => auth.with_session(mut tx, tables, cookie, scoped fn(
-            mut inner: store.Tx, proof: auth.Proof) -> Result[Answer, auth.Error] {
-            let challenge = auth.begin_registration(mut inner, tables, rp, proof, seed,
-                CEREMONY_TTL)?
-            Ok(Challenged(take challenge, handle_text(auth.subject(proof))))
-        }),
-        EnrollFinish(cookie, e) => auth.with_session(mut tx, tables, cookie, scoped fn(
-            mut inner: store.Tx, proof: auth.Proof) -> Result[Answer, auth.Error] {
-            auth.finish_registration(mut inner, tables, e.state, e.browser, proof, e.raw_id,
-                e.client_data, e.attestation)?
-            Ok(Enrolled)
-        }),
-        AssertBegin(seed) => Ok(
-            Challenged(auth.begin_assertion(mut tx, tables, rp, seed, CEREMONY_TTL)?, "")),
+        EnrollBegin(
+            cookie,
+            seed,
+        ) => auth.with_session(
+            mut tx,
+            tables,
+            cookie,
+            scoped fn(mut inner: store.Tx, proof: auth.Proof) -> Result[Answer, auth.Error] {
+                let challenge = auth.begin_registration(
+                    mut inner,
+                    tables,
+                    rp,
+                    proof,
+                    seed,
+                    CEREMONY_TTL,
+                )?
+                Ok(Challenged(take challenge, handle_text(auth.subject(proof))))
+            },
+        ),
+        EnrollFinish(
+            cookie,
+            e,
+        ) => auth.with_session(
+            mut tx,
+            tables,
+            cookie,
+            scoped fn(mut inner: store.Tx, proof: auth.Proof) -> Result[Answer, auth.Error] {
+                auth.finish_registration(
+                    mut inner,
+                    tables,
+                    e.state,
+                    e.browser,
+                    proof,
+                    e.raw_id,
+                    e.client_data,
+                    e.attestation,
+                )?
+                Ok(Enrolled)
+            },
+        ),
+        AssertBegin(
+            seed,
+        ) => Ok(Challenged(auth.begin_assertion(mut tx, tables, rp, seed, CEREMONY_TTL)?, "")),
         AssertFinish(a, reg) => {
-            let handle = auth.finish_assertion(mut tx, tables, a.state, a.browser, a.raw_id,
-                a.user_handle, a.client_data, a.authenticator_data, a.signature)?
+            let handle = auth.finish_assertion(
+                mut tx,
+                tables,
+                a.state,
+                a.browser,
+                a.raw_id,
+                a.user_handle,
+                a.client_data,
+                a.authenticator_data,
+                a.signature,
+            )?
             let _ = auth.create(mut tx, tables, reg, handle, SESSION_TTL, SESSION_LIFETIME)?
             Ok(Asserted(string.from_utf8(take handle) ?=> |_| Rejected))
         },
@@ -128,8 +192,12 @@ type StoreEnv: send {
 
 fn serve_store(take env: StoreEnv) waits {
     let StoreEnv(calls: take calls, clock: clock, random: random, rp: take rp) = take env
-    let mut db = result.unwrap(store.memory(clock, random,
-        store.writer_opening(Memory, 268435456, store.default_settings())))
+    let mut db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 268435456, store.default_settings()),
+    ))
     let tables = result.unwrap(store.bind_declaration(mut db, Migrate, auth.declare))
     // Each session's provider logout hint, keyed on the id auth.create returned.
     let mut hints: Map[String, String] = map.new()
@@ -174,8 +242,10 @@ type App: send {
 }
 
 fn ask(state: App, take action: Action) -> Result[Answer, auth.Error] waits {
-    let (answer, replies): (Sender[Result[Answer, auth.Error]], Receiver[Result[Answer,
-        auth.Error]]) = channel.new(1)
+    let (
+        answer,
+        replies,
+    ): (Sender[Result[Answer, auth.Error]], Receiver[Result[Answer, auth.Error]]) = channel.new(1)
     channel.try_send(state.calls, (take action, take answer)) ?=> |_| Unavailable
     channel.receive(replies) ?=> |_| Unavailable
 }
@@ -238,15 +308,21 @@ fn challenge_json(challenge: auth.Challenge, user: String) -> String {
     take text
 }
 
-fn begin_ceremony(state: App, take ask_for: scoped fn(take auth.ChallengeSeed) -> Action) -> Result[
-    std.http.Response, auth.Error] waits {
+fn begin_ceremony(
+    state: App,
+    take ask_for: scoped fn(take auth.ChallengeSeed) -> Action,
+) -> Result[std.http.Response, auth.Error] waits {
     let (take verifier, take seed) = auth.fresh_challenge(state.random)
     let Challenged(take challenge, take user) = ask(state, ask_for(take seed))? else {
         return Error(Rejected)
     }
     let mut res = json_reply(200, challenge_json(challenge, user))?
-    auth.cookie.set_cookie(mut res, state.passkey_cookie, verifier, int.narrow(CEREMONY_TTL /
-        1000))?
+    auth.cookie.set_cookie(
+        mut res,
+        state.passkey_cookie,
+        verifier,
+        int.narrow(CEREMONY_TTL / 1000),
+    )?
     Ok(take res)
 }
 
@@ -267,9 +343,13 @@ fn session_cookie_value(req: std.http.Request, state: App) -> Result[String, aut
 fn enroll_finish(req: std.http.Request, state: App) -> Result[std.http.Response, auth.Error] waits {
     let session = session_cookie_value(req, state)?
     let browser = auth.cookie.read_cookie(req, state.passkey_cookie) ?=> |_| Rejected
-    let e = Enrollment(state: form_text(req, b"state")?, browser: take browser,
-        raw_id: form_binary(req, b"id")?, client_data: form_binary(req, b"client")?,
-        attestation: form_binary(req, b"attestation")?)
+    let e = Enrollment(
+        state: form_text(req, b"state")?,
+        browser: take browser,
+        raw_id: form_binary(req, b"id")?,
+        client_data: form_binary(req, b"client")?,
+        attestation: form_binary(req, b"attestation")?,
+    )
     let Enrolled = ask(state, EnrollFinish(take session, take e))? else {
         return Error(Rejected)
     }
@@ -280,11 +360,15 @@ fn enroll_finish(req: std.http.Request, state: App) -> Result[std.http.Response,
 
 fn assert_finish(req: std.http.Request, state: App) -> Result[std.http.Response, auth.Error] waits {
     let browser = auth.cookie.read_cookie(req, state.passkey_cookie) ?=> |_| Rejected
-    let a = Assertion(state: form_text(req, b"state")?, browser: take browser,
-        raw_id: form_binary(req, b"id")?, user_handle: form_binary(req, b"user")?,
+    let a = Assertion(
+        state: form_text(req, b"state")?,
+        browser: take browser,
+        raw_id: form_binary(req, b"id")?,
+        user_handle: form_binary(req, b"user")?,
         client_data: form_binary(req, b"client")?,
         authenticator_data: form_binary(req, b"authenticator")?,
-        signature: form_binary(req, b"signature")?)
+        signature: form_binary(req, b"signature")?,
+    )
     let (take value, take reg) = auth.fresh(state.random)
     let Asserted(take subject) = ask(state, AssertFinish(take a, take reg))? else {
         return Error(Rejected)
@@ -293,16 +377,20 @@ fn assert_finish(req: std.http.Request, state: App) -> Result[std.http.Response,
     std.json.push_quoted(mut body, subject)
     string.push(mut body, "}")
     let mut res = json_reply(200, take body)?
-    auth.cookie.set_cookie(mut res, state.cfg.session_cookie, value, int.narrow(SESSION_TTL /
-        1000))?
+    auth.cookie.set_cookie(
+        mut res,
+        state.cfg.session_cookie,
+        value,
+        int.narrow(SESSION_TTL / 1000),
+    )?
     auth.cookie.clear_cookie(mut res, state.passkey_cookie)?
     Ok(take res)
 }
 
 fn passkey_route(req: std.http.Request, state: App) -> Result[std.http.Response, auth.Error] waits {
     let path = std.http.path(req)
-    let checked = if path == b"/auth/passkey/assert/begin" || path ==
-        b"/auth/passkey/assert/finish" {
+    let checked = if path == b"/auth/passkey/assert/begin"
+        || path == b"/auth/passkey/assert/finish" {
         auth.check_login_csrf(req, state.cfg.origin)
     } else {
         auth.check_csrf(req, state.cfg.origin)
@@ -313,15 +401,20 @@ fn passkey_route(req: std.http.Request, state: App) -> Result[std.http.Response,
     let outcome = match path {
         b"/auth/passkey/register/begin" => {
             let session = session_cookie_value(req, state)?
-            begin_ceremony(state, scoped fn(take seed: auth.ChallengeSeed) -> Action {
-                EnrollBegin(clone(session), take seed)
-            })
+            begin_ceremony(
+                state,
+                scoped fn(take seed: auth.ChallengeSeed) -> Action {
+                    EnrollBegin(clone(session), take seed)
+                },
+            )
         },
         b"/auth/passkey/register/finish" => enroll_finish(req, state),
-        b"/auth/passkey/assert/begin" => begin_ceremony(state, scoped fn(
-            take seed: auth.ChallengeSeed) -> Action {
-            AssertBegin(take seed)
-        }),
+        b"/auth/passkey/assert/begin" => begin_ceremony(
+            state,
+            scoped fn(take seed: auth.ChallengeSeed) -> Action {
+                AssertBegin(take seed)
+            },
+        ),
         b"/auth/passkey/assert/finish" => assert_finish(req, state),
         _ => text_reply(404, ""),
     }
@@ -355,77 +448,138 @@ fn callback_status(e: auth.edge.CallbackError) -> (u16, String) {
     }
 }
 
-fn app_route(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder, state: App) ->
-    Result[std.http.Outcome, std.http.HandlerError] waits {
+fn app_route(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    state: App,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let path = std.http.path(req)
-    let reply = if std.string.starts_with(result.unwrap(string.from_utf8(clone(path))),
-        "/auth/passkey/") {
+    let reply = if std.string.starts_with(
+        result.unwrap(string.from_utf8(clone(path))),
+        "/auth/passkey/",
+    ) {
         result.unwrap(passkey_route(req, state))
     } else {
         match path {
-            b"/" => result.unwrap(
-                html_reply("<!doctype html><title>auth interop</title><p>ready</p>")),
-            b"/signed-out" => result.unwrap(
-                html_reply("<!doctype html><title>signed out</title><p>signed out</p>")),
-            b"/auth/login" => match auth.edge.handle_login(req, state.cfg, state.oidc, state.random,
-                None, scoped fn(take seed: auth.ChallengeSeed, target: String, uri: String) ->
-                Result[auth.OidcRequest, auth.Error] waits {
-                let Opened(take grant) = ask(state, Open(take seed, clone(target), clone(uri),
-                    clone(auth.oidc_client.provider_issuer(state.oidc)),
-                    clone(auth.oidc_client.provider_client_id(state.oidc))))? else {
-                    return Error(Rejected)
-                }
-                Ok(take grant)
-            }) {
+            b"/" => result
+                .unwrap(html_reply("<!doctype html><title>auth interop</title><p>ready</p>")),
+            b"/signed-out" => result
+                .unwrap(html_reply("<!doctype html><title>signed out</title><p>signed out</p>")),
+            b"/auth/login" => match auth.edge.handle_login(
+                req,
+                state.cfg,
+                state.oidc,
+                state.random,
+                None,
+                scoped fn(
+                    take seed: auth.ChallengeSeed,
+                    target: String,
+                    uri: String,
+                ) -> Result[auth.OidcRequest, auth.Error] waits {
+                    let Opened(
+                        take grant,
+                    ) = ask(
+                        state,
+                        Open(
+                            take seed,
+                            clone(target),
+                            clone(uri),
+                            clone(auth.oidc_client.provider_issuer(state.oidc)),
+                            clone(auth.oidc_client.provider_client_id(state.oidc)),
+                        ),
+                    )? else {
+                        return Error(Rejected)
+                    }
+                    Ok(take grant)
+                },
+            ) {
                 Ok(take res) => take res,
                 Error(_) => result.unwrap(text_reply(400, "login refused")),
             },
-            b"/auth/callback" => result.unwrap(auth.edge.handle_callback(req, state.cfg, state.oidc,
-                state.random, state.clock, scoped fn(s: String, take proof: auth.ChallengeProof,
-                iss: Option[String]) -> Result[auth.ClaimedOidc, auth.edge.CallbackError] waits {
-                let Spent(take row) = ask(state, Claim(clone(s), take proof, clone(
-                    iss))) ?=> |_| ExpiredOrReplayed else {
-                    return Error(Internal)
-                }
-                Ok(take row)
-            }, scoped fn(client: auth.oidc_client.OidcClient, row: auth.ClaimedOidc,
-                tokens: auth.oidc_client.TokenReply, deadline: u64) -> Result[
-                auth.oidc_client.VerifiedIdentity, auth.Error] waits {
-                auth.oidc_client.verify(client, row, tokens, deadline)
-            }, scoped fn(_row: auth.ClaimedOidc, who: auth.oidc_client.VerifiedIdentity,
-                take reg: auth.Registration) -> Result[auth.edge.CallbackCommit,
-                auth.edge.CallbackError] waits {
-                let Created(_, _) = ask(state,
-                    Complete(clone(who.subject), take reg, clone(who.logout_hint))) ?=> |_| Internal else {
-                    return Error(Internal)
-                }
-                Ok(Committed(None))
-            }, scoped fn(e: auth.edge.CallbackError) -> Result[std.http.Response, auth.Error] {
-                let (status, take body) = callback_status(e)
-                text_reply(status, take body)
-            })),
-            b"/auth/session" => result.unwrap(auth.edge.handle_session(req, state.cfg, scoped fn(
-                value: Option[String]) -> Result[(Option[auth.Session], Option[String]),
-                auth.Error] waits {
-                let Inspected(take session, take renewed) = ask(state, Inspect(clone(
-                    value)))? else {
-                    return Error(Rejected)
-                }
-                Ok((take session, take renewed))
-            }, scoped fn(take session: Option[auth.Session]) -> Result[std.http.Response,
-                auth.Error] {
-                let (status, take body) = session_json(session)
-                json_reply(status, take body)
-            })),
-            b"/auth/logout" => result.unwrap(auth.edge.handle_logout(req, state.cfg,
-                Some(auth.oidc_client.share_client(state.oidc)), Redirect("/signed-out", true),
-                state.signed_out, scoped fn(value: Option[String]) -> Result[Option[String],
-                auth.Error] waits {
-                let Revoked(take hint) = ask(state, Revoke(clone(value)))? else {
-                    return Error(Rejected)
-                }
-                Ok(take hint)
-            })),
+            b"/auth/callback" => result
+                .unwrap(auth.edge.handle_callback(
+                req,
+                state.cfg,
+                state.oidc,
+                state.random,
+                state.clock,
+                scoped fn(
+                    s: String,
+                    take proof: auth.ChallengeProof,
+                    iss: Option[String],
+                ) -> Result[auth.ClaimedOidc, auth.edge.CallbackError] waits {
+                    let Spent(
+                        take row,
+                    ) = ask(state, Claim(clone(s), take proof, clone(iss)))
+                        ?=> |_| ExpiredOrReplayed else {
+                        return Error(Internal)
+                    }
+                    Ok(take row)
+                },
+                scoped fn(
+                    client: auth.oidc_client.OidcClient,
+                    row: auth.ClaimedOidc,
+                    tokens: auth.oidc_client.TokenReply,
+                    deadline: u64,
+                ) -> Result[auth.oidc_client.VerifiedIdentity, auth.Error] waits {
+                    auth.oidc_client.verify(client, row, tokens, deadline)
+                },
+                scoped fn(
+                    _row: auth.ClaimedOidc,
+                    who: auth.oidc_client.VerifiedIdentity,
+                    take reg: auth.Registration,
+                ) -> Result[auth.edge.CallbackCommit, auth.edge.CallbackError] waits {
+                    let Created(
+                        _,
+                        _,
+                    ) = ask(state, Complete(clone(who.subject), take reg, clone(who.logout_hint)))
+                        ?=> |_| Internal else {
+                        return Error(Internal)
+                    }
+                    Ok(Committed(None))
+                },
+                scoped fn(e: auth.edge.CallbackError) -> Result[std.http.Response, auth.Error] {
+                    let (status, take body) = callback_status(e)
+                    text_reply(status, take body)
+                },
+            )),
+            b"/auth/session" => result
+                .unwrap(auth.edge.handle_session(
+                req,
+                state.cfg,
+                scoped fn(
+                    value: Option[String],
+                ) -> Result[(Option[auth.Session], Option[String]), auth.Error] waits {
+                    let Inspected(
+                        take session,
+                        take renewed,
+                    ) = ask(state, Inspect(clone(value)))? else {
+                        return Error(Rejected)
+                    }
+                    Ok((take session, take renewed))
+                },
+                scoped fn(
+                    take session: Option[auth.Session],
+                ) -> Result[std.http.Response, auth.Error] {
+                    let (status, take body) = session_json(session)
+                    json_reply(status, take body)
+                },
+            )),
+            b"/auth/logout" => result
+                .unwrap(auth.edge.handle_logout(
+                req,
+                state.cfg,
+                Some(auth.oidc_client.share_client(state.oidc)),
+                Redirect("/signed-out", true),
+                state.signed_out,
+                scoped fn(value: Option[String]) -> Result[Option[String], auth.Error] waits {
+                    let Revoked(take hint) = ask(state, Revoke(clone(value)))? else {
+                        return Error(Rejected)
+                    }
+                    Ok(take hint)
+                },
+            )),
             _ => result.unwrap(text_reply(404, "")),
         }
     }
@@ -458,8 +612,15 @@ fn port_of(text: String) -> u16 {
     int.narrow(value)
 }
 
-pub fn main(d: Dir, n: Net, c: Clock, r: Random, tasks: Tasks, e: Env, out: Stdout) -> Result[(),
-    ()] waits {
+pub fn main(
+    d: Dir,
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    e: Env,
+    out: Stdout,
+) -> Result[(), ()] waits {
     let issuer = required(e, "INTEROP_ISSUER")
     let origin_text = required(e, "INTEROP_ORIGIN")
     let port = port_of(required(e, "INTEROP_PORT"))
@@ -471,22 +632,51 @@ pub fn main(d: Dir, n: Net, c: Clock, r: Random, tasks: Tasks, e: Env, out: Stdo
     let mut signed_out = string.from(origin_text)
     string.push(mut signed_out, "/signed-out")
     let discovery_deadline = std.clock.deadline_after_ms(host.mono_ns(c), 10000)
-    let mut spec = result.unwrap(auth.oidc_client.discover_provider(issuer, client_id, redirect, [
-        "openid", "email", "profile"], n, c, tasks, Tls(Roots(clone(roots))), discovery_deadline))
+    let mut spec = result
+        .unwrap(auth.oidc_client.discover_provider(
+        issuer,
+        client_id,
+        redirect,
+        ["openid", "email", "profile"],
+        n,
+        c,
+        tasks,
+        Tls(Roots(clone(roots))),
+        discovery_deadline,
+    ))
     spec.client_auth = PublicPkceOnly
-    let runtime = result.unwrap(
-        auth.oidc_client.start(take spec, None, None, Tls(Roots(take roots)), n, c, r, tasks))
+    let runtime = result
+        .unwrap(auth.oidc_client.start(
+        take spec,
+        None,
+        None,
+        Tls(Roots(take roots)),
+        n,
+        c,
+        r,
+        tasks,
+    ))
     let origin = result.unwrap(auth.browser_origin(origin_text))
     let rp = result.unwrap(auth.relying_party("localhost", origin))
-    let cfg = auth.edge.EdgeConfig(origin: auth.origin_policy(clone(origin)),
+    let cfg = auth.edge.EdgeConfig(
+        origin: auth.origin_policy(clone(origin)),
         return_to: auth.return_to_with_origins([clone(origin)]),
         session_cookie: auth.cookie.session_cookie("session", true),
-        preauth_cookie: auth.cookie.preauth_cookie("preauth", true), session_ttl_ms: SESSION_TTL,
-        session_max_lifetime_ms: SESSION_LIFETIME, renew_after_ms: RENEW_AFTER,
-        challenge_ttl_ms: CEREMONY_TTL, callback_timeout_ms: 10000, return_to_param: "next")
+        preauth_cookie: auth.cookie.preauth_cookie("preauth", true),
+        session_ttl_ms: SESSION_TTL,
+        session_max_lifetime_ms: SESSION_LIFETIME,
+        renew_after_ms: RENEW_AFTER,
+        challenge_ttl_ms: CEREMONY_TTL,
+        callback_timeout_ms: 10000,
+        return_to_param: "next",
+    )
     let (calls, take incoming): (Sender[Call], Receiver[Call]) = channel.new(16)
-    let db = task.spawn(tasks, bytes 67108864,
-        StoreEnv(calls: take incoming, clock: c, random: r, rp: take rp), serve_store)
+    let db = task.spawn(
+        tasks,
+        bytes 67108864,
+        StoreEnv(calls: take incoming, clock: c, random: r, rp: take rp),
+        serve_store,
+    )
     let now = option.unwrap(std.time.from_unix_ms((host.wall_ms(c) / 1000 - 3600) * 1000))
     let until = option.unwrap(std.time.from_unix_ms((host.wall_ms(c) / 1000 + 86400) * 1000))
     let mut ca = result.unwrap(std.https.run_ca(r, "auth-interop app CA", now, until))
@@ -498,14 +688,31 @@ pub fn main(d: Dir, n: Net, c: Clock, r: Random, tasks: Tasks, e: Env, out: Stdo
     result.unwrap(std.file.write(d, "app-ca.pem", take ca_pem))
     let server = option.unwrap(std.https.server([take identity]))
     let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(port), 64))
-    let state = App(cfg: take cfg, oidc: auth.oidc_client.client(runtime),
-        passkey_cookie: auth.cookie.preauth_cookie("passkey", true), signed_out: take signed_out,
-        calls: take calls, random: r, clock: c)
+    let state = App(
+        cfg: take cfg,
+        oidc: auth.oidc_client.client(runtime),
+        passkey_cookie: auth.cookie.preauth_cookie("passkey", true),
+        signed_out: take signed_out,
+        calls: take calls,
+        random: r,
+        clock: c,
+    )
     let mut routes: std.router.Builder[App] = std.router.builder()
-    for (method, path) in [("GET", "/"), ("GET", "/signed-out"), ("GET", "/auth/login"), ("GET",
-        "/auth/callback"), ("GET", "/auth/session"), ("POST", "/auth/logout"), ("POST",
-        "/auth/passkey/register/begin"), ("POST", "/auth/passkey/register/finish"), ("POST",
-        "/auth/passkey/assert/begin"), ("POST", "/auth/passkey/assert/finish")] {
+    for (
+        method,
+        path,
+    ) in [
+        ("GET", "/"),
+        ("GET", "/signed-out"),
+        ("GET", "/auth/login"),
+        ("GET", "/auth/callback"),
+        ("GET", "/auth/session"),
+        ("POST", "/auth/logout"),
+        ("POST", "/auth/passkey/register/begin"),
+        ("POST", "/auth/passkey/register/finish"),
+        ("POST", "/auth/passkey/assert/begin"),
+        ("POST", "/auth/passkey/assert/finish"),
+    ] {
         result.unwrap(std.router.add(mut routes, method, path, std.router.raw(app_route)))
     }
     let mut sockets: List[Listener] = list.with_capacity(1)
@@ -515,25 +722,50 @@ pub fn main(d: Dir, n: Net, c: Clock, r: Random, tasks: Tasks, e: Env, out: Stdo
     string.push_uint(mut ready, int.widen(addr.port), 10, 0, '0')
     string.push(mut ready, "\n")
     result.unwrap(stdout.write(out, ready))
-    let plan: scoped[view] fn() -> std.http.ConnectionPlan[App, ()] = fn() ->
-        std.http.ConnectionPlan[App, ()] {
-        std.http.ConnectionPlan(state: App(cfg: clone(state.cfg),
-            oidc: auth.oidc_client.share_client(state.oidc),
-            passkey_cookie: clone(state.passkey_cookie), signed_out: clone(state.signed_out),
-            calls: channel.sender(state.calls), random: state.random, clock: state.clock),
-            retire: None)
+    let plan: scoped[view] fn() -> std.http.ConnectionPlan[
+        App,
+        (),
+    ] = fn() -> std.http.ConnectionPlan[App, ()] {
+        std.http.ConnectionPlan(
+            state: App(
+                cfg: clone(state.cfg),
+                oidc: auth.oidc_client.share_client(state.oidc),
+                passkey_cookie: clone(state.passkey_cookie),
+                signed_out: clone(state.signed_out),
+                calls: channel.sender(state.calls),
+                random: state.random,
+                clock: state.clock,
+            ),
+            retire: None,
+        )
     }
-    let no_session: scoped[view] fn(u64, Option[()]) -> Option[std.upgrade.Session[()]] = fn(
-        _key: u64, _context: Option[()]) -> Option[std.upgrade.Session[()]] {
+    let no_session: scoped[view] fn(
+        u64,
+        Option[()],
+    ) -> Option[
+        std.upgrade.Session[()],
+    ] = fn(_key: u64, _context: Option[()]) -> Option[std.upgrade.Session[()]] {
         None
     }
     // A TLS ingress closes a socket over its cap with no response, so it refuses none.
     let mut http_cfg = std.http.defaults()
     http_cfg.refuse_max = 0
-    result.unwrap(std.http.serve_connection_ingress(
-        TlsListeners(take sockets, std.https.terminator(take server), None), c, tasks, errors,
-        take http_cfg, result.unwrap(std.router.build(take routes)), 4096, plan, request_done,
-        never_retire, retire_nothing, no_session, None))
+    result
+        .unwrap(std.http.serve_connection_ingress(
+        TlsListeners(take sockets, std.https.terminator(take server), None),
+        c,
+        tasks,
+        errors,
+        take http_cfg,
+        result.unwrap(std.router.build(take routes)),
+        4096,
+        plan,
+        request_done,
+        never_retire,
+        retire_nothing,
+        no_session,
+        None,
+    ))
     result.unwrap(task.join(take db))
     auth.oidc_client.stop(take runtime)
     Ok(())

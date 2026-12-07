@@ -26,33 +26,55 @@ pub opaque type Tables: shareable + send {
 }
 
 pub fn declare_tables(mut d: store.Declare) -> Result[Tables, store.Error] {
-    let messages = store.declare_table(mut d, "fanout_messages",
-        (std.codec.key_of() : std.codec.Key[(Bytes, Bytes)]), (std.codec.of() : std.codec.Codec[
-        Message]))?
+    let messages = store.declare_table(
+        mut d,
+        "fanout_messages",
+        (std.codec.key_of() : std.codec.Key[(Bytes, Bytes)]),
+        (std.codec.of() : std.codec.Codec[Message]),
+    )?
     let frozen = store.finish(mut d, take messages)?
-    let receipts = store.declare_table(mut d, "fanout_receipts",
+    let receipts = store.declare_table(
+        mut d,
+        "fanout_receipts",
         (std.codec.key_of() : std.codec.Key[(Bytes, Bytes, Bytes)]),
-        (std.codec.of() : std.codec.Codec[delivery.Proof]))?
+        (std.codec.of() : std.codec.Codec[delivery.Proof]),
+    )?
     Ok(Tables(messages: take frozen, receipts: store.finish(mut d, take receipts)?))
 }
 
 fn slot(producer: Bytes, message: Bytes, target: Bytes) -> Result[Bytes, store.Error] {
-    let id: (Bytes, Bytes, Bytes, Bytes) = (b"fanout", clone(producer), clone(message), clone(
-        target))
+    let id: (
+        Bytes,
+        Bytes,
+        Bytes,
+        Bytes,
+    ) = (b"fanout", clone(producer), clone(message), clone(target))
     delivery.encode_key(id)
 }
 
-pub fn stage(mut tx: store.Tx, tables: Tables, workers: delivery.Tables, entries: delivery.Targets,
-    message: Message, max_targets: u64) -> Result[(), delivery.Error] {
-    if list.len(message.id) == 0 || list.len(message.producer) == 0 || message.budget.attempts ==
-        0 || message.budget.elapsed_ms == 0 || message.budget.backoff_ms == 0 {
+pub fn stage(
+    mut tx: store.Tx,
+    tables: Tables,
+    workers: delivery.Tables,
+    entries: delivery.Targets,
+    message: Message,
+    max_targets: u64,
+) -> Result[(), delivery.Error] {
+    if list.len(message.id) == 0
+        || list.len(message.producer) == 0
+        || message.budget.attempts == 0
+        || message.budget.elapsed_ms == 0
+        || message.budget.backoff_ms == 0 {
         return Error(Invalid)
     }
     delivery.owning_writer(mut tx, workers, message.producer)?
     let mut sorted: List[Target] = clone(message.targets)
-    list.sort(mut sorted, fn(a, b) -> Order {
-        order.compare(a.id, b.id)
-    })
+    list.sort(
+        mut sorted,
+        fn(a, b) -> Order {
+            order.compare(a.id, b.id)
+        },
+    )
     let mut distinct: List[Target] = list.new()
     for item in sorted {
         let n = list.len(distinct)
@@ -70,8 +92,13 @@ pub fn stage(mut tx: store.Tx, tables: Tables, workers: delivery.Tables, entries
             list.push(mut distinct, clone(item))
         }
     }
-    let frozen = Message(producer: clone(message.producer), id: clone(message.id),
-        targets: take distinct, payload: clone(message.payload), budget: clone(message.budget))
+    let frozen = Message(
+        producer: clone(message.producer),
+        id: clone(message.id),
+        targets: take distinct,
+        payload: clone(message.payload),
+        budget: clone(message.budget),
+    )
     let id: (Bytes, Bytes) = (clone(frozen.producer), clone(frozen.id))
     if let Some(prior) = store.fetch(tx, tables.messages, id) ?=> Store {
         if prior != frozen {
@@ -81,17 +108,34 @@ pub fn stage(mut tx: store.Tx, tables: Tables, workers: delivery.Tables, entries
     }
     store.put(mut tx, tables.messages, id, frozen) ?=> Store
     for item in frozen.targets {
-        let notice = delivery.Notice(producer: clone(frozen.producer), message: clone(frozen.id),
-            target: clone(item.id), payload: clone(frozen.payload))
+        let notice = delivery.Notice(
+            producer: clone(frozen.producer),
+            message: clone(frozen.id),
+            target: clone(item.id),
+            payload: clone(frozen.payload),
+        )
         let key = slot(notice.producer, notice.message, notice.target) ?=> Store
-        let _ = delivery.stage(mut tx, workers, entries, key, item.send_to, item.lookup,
-            Notify(take notice), frozen.budget.backoff_ms)?
+        let _ = delivery.stage(
+            mut tx,
+            workers,
+            entries,
+            key,
+            item.send_to,
+            item.lookup,
+            Notify(take notice),
+            frozen.budget.backoff_ms,
+        )?
     }
     Ok(())
 }
 
-pub fn status(tx: store.Tx, tables: Tables, workers: delivery.Tables, producer: Bytes,
-    message: Bytes) -> Result[Status, store.Error] {
+pub fn status(
+    tx: store.Tx,
+    tables: Tables,
+    workers: delivery.Tables,
+    producer: Bytes,
+    message: Bytes,
+) -> Result[Status, store.Error] {
     let Some(frozen) = store.fetch(tx, tables.messages, (clone(producer), clone(message)))? else {
         return Error(NotFound)
     }
@@ -109,17 +153,23 @@ pub fn status(tx: store.Tx, tables: Tables, workers: delivery.Tables, producer: 
             Superseded => return Error(MigrationFault)
         }
     }
-    Ok(if dead {
-        DeadLetters
-    } else {
-        AllAcknowledged
-    })
+    Ok(
+        if dead {
+            DeadLetters
+        } else {
+            AllAcknowledged
+        },
+    )
 }
 
 /// A terminal row is the DLQ record. Its proof distinguishes unknown delivery
 /// from a receiver's permanent refusal.
-pub fn acknowledge(mut tx: store.Tx, tables: Tables, workers: delivery.Tables, ack: delivery.Ack) ->
-    Result[(), delivery.Error] {
+pub fn acknowledge(
+    mut tx: store.Tx,
+    tables: Tables,
+    workers: delivery.Tables,
+    ack: delivery.Ack,
+) -> Result[(), delivery.Error] {
     let Some(saved) = delivery.current(mut tx, workers, ack) ?=> Store else {
         return Ok(())
     }
@@ -127,10 +177,16 @@ pub fn acknowledge(mut tx: store.Tx, tables: Tables, workers: delivery.Tables, a
         return Error(Invalid)
     }
     match ack.proof {
-        Delivered(receipt) if receipt == notice => delivery.finish(mut tx, workers, saved,
-            Confirmed(clone(ack.proof))) ?=> Store,
-        Refused(receipt, _) if receipt == notice => delivery.finish(mut tx, workers, saved,
-            Dead(clone(ack.proof))) ?=> Store,
+        Delivered(
+            receipt,
+        ) if receipt
+            == notice => delivery.finish(mut tx, workers, saved, Confirmed(clone(ack.proof)))
+            ?=> Store,
+        Refused(
+            receipt,
+            _,
+        ) if receipt
+            == notice => delivery.finish(mut tx, workers, saved, Dead(clone(ack.proof))) ?=> Store,
         NoProof => {
             let now = store.info(mut tx).at
             if exhausted(tx, tables, saved, now) ?=> Store {
@@ -142,9 +198,17 @@ pub fn acknowledge(mut tx: store.Tx, tables: Tables, workers: delivery.Tables, a
     Ok(())
 }
 
-pub fn redrive(mut tx: store.Tx, workers: delivery.Tables, entries: delivery.Targets,
-    producer: Bytes, message: Bytes, target: Bytes, expected_generation: u64, caller: runner.Caller,
-    authorize: scoped fn(runner.Caller, Bytes) -> bool) -> Result[delivery.Row, delivery.Error] {
+pub fn redrive(
+    mut tx: store.Tx,
+    workers: delivery.Tables,
+    entries: delivery.Targets,
+    producer: Bytes,
+    message: Bytes,
+    target: Bytes,
+    expected_generation: u64,
+    caller: runner.Caller,
+    authorize: scoped fn(runner.Caller, Bytes) -> bool,
+) -> Result[delivery.Row, delivery.Error] {
     if !authorize(caller, producer) {
         return Error(Invalid)
     }
@@ -166,14 +230,22 @@ pub fn redrive(mut tx: store.Tx, workers: delivery.Tables, entries: delivery.Tar
 }
 
 /// A business refusal is committed with the same identity as a delivery.
-pub fn receive(mut tx: store.Tx, tables: Tables, proof: inbox.Verified, local: Bytes,
-    notice: delivery.Notice, consume: scoped fn(mut store.Tx, delivery.Notice) -> Result[Option[
-    Bytes], store.Error]) -> Result[delivery.Proof, delivery.Error] {
+pub fn receive(
+    mut tx: store.Tx,
+    tables: Tables,
+    proof: inbox.Verified,
+    local: Bytes,
+    notice: delivery.Notice,
+    consume: scoped fn(mut store.Tx, delivery.Notice) -> Result[Option[Bytes], store.Error],
+) -> Result[delivery.Proof, delivery.Error] {
     if inbox.subject(proof) != notice.producer || local != notice.target {
         return Error(Invalid)
     }
-    let id: (Bytes, Bytes, Bytes) = (clone(notice.producer), clone(notice.message), clone(
-        notice.target))
+    let id: (
+        Bytes,
+        Bytes,
+        Bytes,
+    ) = (clone(notice.producer), clone(notice.message), clone(notice.target))
     if let Some(saved) = store.fetch(tx, tables.receipts, id) ?=> Store {
         match saved {
             Delivered(original) if original == notice => return Ok(clone(saved)),
@@ -189,31 +261,50 @@ pub fn receive(mut tx: store.Tx, tables: Tables, proof: inbox.Verified, local: B
     Ok(take receipt)
 }
 
-pub fn lookup(tx: store.Tx, tables: Tables, proof: inbox.Verified, local: Bytes,
-    notice: delivery.Notice) -> Result[delivery.Proof, delivery.Error] {
+pub fn lookup(
+    tx: store.Tx,
+    tables: Tables,
+    proof: inbox.Verified,
+    local: Bytes,
+    notice: delivery.Notice,
+) -> Result[delivery.Proof, delivery.Error] {
     if inbox.subject(proof) != notice.producer || local != notice.target {
         return Error(Invalid)
     }
-    match store.fetch(tx, tables.receipts,
-        (clone(notice.producer), clone(notice.message), clone(local))) ?=> Store {
+    match store.fetch(
+        tx,
+        tables.receipts,
+        (clone(notice.producer), clone(notice.message), clone(local)),
+    )
+        ?=> Store {
         Some(take receipt) => Ok(take receipt),
         None => Ok(NoProof),
     }
 }
 
-pub fn exhausted(tx: store.Tx, tables: Tables, saved: delivery.Row, now: u64) -> Result[bool,
-    store.Error] {
+pub fn exhausted(
+    tx: store.Tx,
+    tables: Tables,
+    saved: delivery.Row,
+    now: u64,
+) -> Result[bool, store.Error] {
     let Notify(notice) = view saved.job.op else {
         return Error(MigrationFault)
     }
-    let Some(frozen) = store.fetch(tx, tables.messages,
-        (clone(notice.producer), clone(notice.message)))? else {
+    let Some(
+        frozen,
+    ) = store.fetch(tx, tables.messages, (clone(notice.producer), clone(notice.message)))? else {
         return Error(NotFound)
     }
     Ok(saved.attempts >= frozen.budget.attempts || now - saved.first_ms >= frozen.budget.elapsed_ms)
 }
 
-pub fn target_status(tx: store.Tx, workers: delivery.Tables, producer: Bytes, message: Bytes,
-    target: Bytes) -> Result[Option[delivery.Row], store.Error] {
+pub fn target_status(
+    tx: store.Tx,
+    workers: delivery.Tables,
+    producer: Bytes,
+    message: Bytes,
+    target: Bytes,
+) -> Result[Option[delivery.Row], store.Error] {
     delivery.row(tx, workers, slot(producer, message, target)?)
 }

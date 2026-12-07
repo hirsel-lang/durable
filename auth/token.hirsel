@@ -20,17 +20,30 @@ fn permitted_lifetime(issued: u64, end: u64) -> bool {
     end > issued && end - issued <= 300000
 }
 
-pub fn mint_scoped(signer: std.jwt.Signer, alg: std.jwt.Alg, scope: Scope, session: Session,
-    now_ms: u64, ttl_ms: u64) -> Result[String, Error] {
+pub fn mint_scoped(
+    signer: std.jwt.Signer,
+    alg: std.jwt.Alg,
+    scope: Scope,
+    session: Session,
+    now_ms: u64,
+    ttl_ms: u64,
+) -> Result[String, Error] {
     let Some(end) = int.checked_add(now_ms, ttl_ms) else {
         return Error(Rejected)
     }
-    if !permitted_lifetime(now_ms, end) || session.expires_at_ms < end || !scope_valid(scope) ||
-        session.id == "" || list.len(session.subject) == 0 {
+    if !permitted_lifetime(now_ms, end)
+        || session.expires_at_ms < end
+        || !scope_valid(scope)
+        || session.id == ""
+        || list.len(session.subject) == 0 {
         return Error(Rejected)
     }
-    let grant = ScopedGrant(scope: clone(scope), issued_at_ms: now_ms, expires_at_ms: end,
-        session: clone(session))
+    let grant = ScopedGrant(
+        scope: clone(scope),
+        issued_at_ms: now_ms,
+        expires_at_ms: end,
+        session: clone(session),
+    )
     let codec: std.codec.Codec[ScopedGrant] = std.codec.of()
     let mut payload: Bytes = list.new()
     std.codec.encode(codec, mut payload, grant) ?=> |_| Rejected
@@ -59,8 +72,13 @@ pub fn scoped_expiry(access: Scoped) -> u64 {
     access.expires_at_ms
 }
 
-pub fn verify_scoped(token: String, key: std.jwt.PublicKey, alg: std.jwt.Alg, scope: Scope,
-    now_ms: u64) -> Result[Scoped, Error] {
+pub fn verify_scoped(
+    token: String,
+    key: std.jwt.PublicKey,
+    alg: std.jwt.Alg,
+    scope: Scope,
+    now_ms: u64,
+) -> Result[Scoped, Error] {
     let verified = std.jwt.verify_jws_public(token, std.jwt.allow(alg), key) ?=> |_| Rejected
     if verified.header.typ != Some("hirsel-scope-v1") || !scope_valid(scope) {
         return Error(Rejected)
@@ -68,9 +86,13 @@ pub fn verify_scoped(token: String, key: std.jwt.PublicKey, alg: std.jwt.Alg, sc
     let codec: std.codec.Codec[ScopedGrant] = std.codec.of()
     let grant = std.codec.decode(codec, verified.payload) ?=> |_| Rejected
     let end = grant.expires_at_ms
-    if grant.scope != scope || !permitted_lifetime(grant.issued_at_ms, end) || now_ms <
-        grant.issued_at_ms || now_ms >= end || grant.session.expires_at_ms < end ||
-        grant.session.id == "" || list.len(grant.session.subject) == 0 {
+    if grant.scope != scope
+        || !permitted_lifetime(grant.issued_at_ms, end)
+        || now_ms < grant.issued_at_ms
+        || now_ms >= end
+        || grant.session.expires_at_ms < end
+        || grant.session.id == ""
+        || list.len(grant.session.subject) == 0 {
         return Error(Rejected)
     }
     let ScopedGrant(scope: _, issued_at_ms: _, expires_at_ms: _, session: take active) = take grant
@@ -93,17 +115,26 @@ pub type ScopedCredential: send {
 /// The app passes the current wall time in milliseconds and receives either
 /// the verified Session or `Rejected` (J5, WebSocket Close 1008). The token's end bounds
 /// only admission; the returned Session keeps its own expiry for the bound wire.
-pub fn scoped_credential(take key: std.jwt.PublicKey, alg: std.jwt.Alg, take scope: Scope) ->
-    ScopedCredential {
-    ScopedCredential(verifier: ScopedVerifier(key: take key, alg: alg, scope: take scope),
-        bind: code.describe(scoped_session))
+pub fn scoped_credential(
+    take key: std.jwt.PublicKey,
+    alg: std.jwt.Alg,
+    take scope: Scope,
+) -> ScopedCredential {
+    ScopedCredential(
+        verifier: ScopedVerifier(key: take key, alg: alg, scope: take scope),
+        bind: code.describe(scoped_session),
+    )
 }
 
-fn scoped_session(v: ScopedVerifier, credential: Bytes, now_ms: u64) -> Result[Session,
-    runner.BindRefusal] {
+fn scoped_session(
+    v: ScopedVerifier,
+    credential: Bytes,
+    now_ms: u64,
+) -> Result[Session, runner.BindRefusal] {
     let width = list.len(credential)
-    if width <= 7 || width - 7 > std.jwt.MAX_TOKEN || !std.http1.equal_ascii(
-        list.slice(credential, 0, 7), b"Bearer ") {
+    if width <= 7
+        || width - 7 > std.jwt.MAX_TOKEN
+        || !std.http1.equal_ascii(list.slice(credential, 0, 7), b"Bearer ") {
         return Error(Rejected)
     }
     let token = string.from_utf8(clone(list.slice(credential, 7, width))) ?=> |_| Rejected
@@ -115,8 +146,12 @@ fn scoped_session(v: ScopedVerifier, credential: Bytes, now_ms: u64) -> Result[S
 /// Caller identity includes the scope and source Store. Its 32-byte digest
 /// cannot fit the full-session adapter's 22-byte lookup key. Binding refuses at
 /// or after the token's end; the bound wire then lives until the Session's expiry.
-pub fn bind_scoped(access: Scoped, issuer: u8, service: Sender[std.stream_watch.Probe],
-    clock: Clock) -> Result[runner.LiveBinding, runner.BindRefusal] waits {
+pub fn bind_scoped(
+    access: Scoped,
+    issuer: u8,
+    service: Sender[std.stream_watch.Probe],
+    clock: Clock,
+) -> Result[runner.LiveBinding, runner.BindRefusal] waits {
     if issuer < 2 || host.wall_ms(clock) >= access.expires_at_ms {
         return Error(Rejected)
     }
@@ -129,7 +164,9 @@ pub fn bind_scoped(access: Scoped, issuer: u8, service: Sender[std.stream_watch.
     for i in 0u64 .. 32u64 {
         list.push(mut identity, digest[i])
     }
-    let caller = runner.BoundCaller(caller: store.Caller(issuer, subject: take identity),
-        expires_at_ms: Some(access.session.expires_at_ms))
+    let caller = runner.BoundCaller(
+        caller: store.Caller(issuer, subject: take identity),
+        expires_at_ms: Some(access.session.expires_at_ms),
+    )
     watched(service, ScopedAccess(take notice), take caller, clock)
 }

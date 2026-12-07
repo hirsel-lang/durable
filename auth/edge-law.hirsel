@@ -25,10 +25,30 @@ type LawCall = (LawAction, Sender[Result[LawAnswer, auth.Error]])
 fn law_tx(mut tx: store.Tx, args: (auth.Tables, LawAction)) -> Result[LawAnswer, auth.Error] {
     let (tables, action) = view args
     match action {
-        Open(seed, target, redirect, issuer, client_id) => Ok(Opened(auth.begin_oidc_flow(mut tx,
-            tables, issuer, client_id, redirect, target, b"", seed, EDGE_CHALLENGE)?)),
-        Claim(state, proof, callback_iss) => Ok(
-            Spent(auth.claim_oidc_flow(mut tx, tables, state, proof, callback_iss)?)),
+        Open(
+            seed,
+            target,
+            redirect,
+            issuer,
+            client_id,
+        ) => Ok(Opened(
+            auth.begin_oidc_flow(
+                mut tx,
+                tables,
+                issuer,
+                client_id,
+                redirect,
+                target,
+                b"",
+                seed,
+                EDGE_CHALLENGE,
+            )?,
+        )),
+        Claim(
+            state,
+            proof,
+            callback_iss,
+        ) => Ok(Spent(auth.claim_oidc_flow(mut tx, tables, state, proof, callback_iss)?)),
         Complete(target, who, reg) => {
             assert(who == "viewer")
             if target == "/deny" {
@@ -66,8 +86,12 @@ fn law_tx(mut tx: store.Tx, args: (auth.Tables, LawAction)) -> Result[LawAnswer,
 
 fn serve_law_store(take env: (Receiver[LawCall], Clock, Random)) waits {
     let (take calls, clock, random) = take env
-    let mut db = result.unwrap(store.memory(clock, random,
-        store.writer_opening(Memory, 268435456, store.default_settings())))
+    let mut db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 268435456, store.default_settings()),
+    ))
     let tables = result.unwrap(store.bind_declaration(mut db, Migrate, auth.declare))
     while let Ok((take action, take reply)) = channel.receive(calls) {
         let args: (auth.Tables, LawAction) = (clone(tables), take action)
@@ -98,97 +122,173 @@ type LawEdge: send {
 }
 
 fn law_store(state: LawEdge, take action: LawAction) -> Result[LawAnswer, auth.Error] waits {
-    let (answer, replies): (Sender[Result[LawAnswer, auth.Error]], Receiver[Result[LawAnswer,
-        auth.Error]]) = channel.new(1)
+    let (
+        answer,
+        replies,
+    ): (
+        Sender[Result[LawAnswer, auth.Error]],
+        Receiver[Result[LawAnswer, auth.Error]],
+    ) = channel.new(1)
     channel.try_send(state.calls, (take action, take answer)) ?=> |_| Unavailable
     channel.receive(replies) ?=> |_| Unavailable
 }
 
-fn law_edge_route(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
-    state: LawEdge) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+fn law_edge_route(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    state: LawEdge,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let reply = match std.http.path(req) {
-        b"/auth/login" => result.unwrap(edge.handle_login(req, state.cfg, state.oidc, state.random,
-            None, scoped fn(take seed: auth.ChallengeSeed, target: String, uri: String) -> Result[
-            auth.OidcRequest, auth.Error] waits {
-            // The provider identity begin_tx reads is the configured one.
-            assert(oidc_client.provider_issuer(state.oidc) == state.issuer)
-            assert(oidc_client.provider_client_id(state.oidc) == CLIENT)
-            let Opened(take grant) = law_store(state, Open(take seed, clone(target), clone(uri),
-                clone(oidc_client.provider_issuer(state.oidc)),
-                clone(oidc_client.provider_client_id(state.oidc))))? else {
-                fail("begin returned the wrong outcome")
-            }
-            Ok(take grant)
-        })),
-        b"/auth/callback" => result.unwrap(edge.handle_callback(req, state.cfg, state.oidc,
-            state.random, state.clock, scoped fn(s: String, take proof: auth.ChallengeProof,
-            iss: Option[String]) -> Result[auth.ClaimedOidc, edge.CallbackError] waits {
-            let Spent(take row) = law_store(state, Claim(clone(s), take proof, clone(
-                iss))) ?=> |_| ExpiredOrReplayed else {
-                fail("claim returned the wrong outcome")
-            }
-            latest.publish(state.claimed_flow, arc.new(ClaimNotice(committed: true)))
-            Ok(take row)
-        }, scoped fn(client: oidc_client.OidcClient, row: auth.ClaimedOidc,
-            tokens: oidc_client.TokenReply, deadline: u64) -> Result[oidc_client.VerifiedIdentity,
-            auth.Error] waits {
-            assert(!latest.read(state.claimed_flow).committed)
-            assert(deadline > host.mono_ns(state.clock))
-            let mut who = oidc_client.verify_id_token(client, row, tokens, deadline)?
-            who.name = Some("verified by callback")
-            Ok(take who)
-        }, scoped fn(row: auth.ClaimedOidc, who: oidc_client.VerifiedIdentity,
-            take reg: auth.Registration) -> Result[edge.CallbackCommit, edge.CallbackError] waits {
-            assert(who.name == Some("verified by callback"))
-            let Completed(take made) = law_store(state,
-                Complete(clone(row.return_to), clone(who.subject),
-                take reg)) ?=> |_| Internal else {
-                fail("completion returned the wrong outcome")
-            }
-            Ok(take made)
-        }, scoped fn(e: edge.CallbackError) -> Result[std.http.Response, auth.Error] {
-            let status: u16 = match e {
-                IdpCancelled => 400,
-                AccessDenied(_) => 403,
-                ExpiredOrReplayed => 410,
-                ExchangeFailed => 502,
-                _ => 500,
-            }
-            Ok(std.http.response(status, b"", true) ?=> |_| Unavailable)
-        })),
-        b"/auth/session" => result.unwrap(edge.handle_session(req, state.cfg, scoped fn(
-            value: Option[String]) -> Result[(u64, Option[String]), auth.Error] waits {
-            let Inspected(expiry, take renewed) = law_store(state, Inspect(clone(value)))? else {
-                fail("inspection returned the wrong outcome")
-            }
-            Ok((expiry, take renewed))
-        }, scoped fn(take expiry: u64) -> Result[std.http.Response, auth.Error] {
-            let mut stamp = string.new()
-            string.push_uint(mut stamp, expiry, 10, 0, '0')
-            let mut res = std.http.response(if expiry == 0 {
-                401
-            } else {
-                200
-            }, b"", true) ?=> |_| Unavailable
-            std.http.header(mut res, b"X-Expiry", string.into_bytes(take stamp)) ?=> |_| Unavailable
-            Ok(take res)
-        })),
-        b"/auth/logout" => result.unwrap(edge.handle_logout(req, state.cfg, None,
-            Redirect("/bye", false), "/bye", scoped fn(value: Option[String]) -> Result[Option[
-            String], auth.Error] waits {
-            let Revoked = law_store(state, Revoke(clone(value)))? else {
-                fail("revocation returned the wrong outcome")
-            }
-            Ok(None)
-        })),
-        b"/auth/logout-empty" => result.unwrap(edge.handle_logout(req, state.cfg,
-            Some(oidc_client.share_client(state.oidc)), Json, "", scoped fn(value: Option[
-            String]) -> Result[Option[String], auth.Error] waits {
-            let Revoked = law_store(state, Revoke(clone(value)))? else {
-                fail("revocation returned the wrong outcome")
-            }
-            Ok(Some("sid"))
-        })),
+        b"/auth/login" => result
+            .unwrap(edge.handle_login(
+            req,
+            state.cfg,
+            state.oidc,
+            state.random,
+            None,
+            scoped fn(
+                take seed: auth.ChallengeSeed,
+                target: String,
+                uri: String,
+            ) -> Result[auth.OidcRequest, auth.Error] waits {
+                // The provider identity begin_tx reads is the configured one.
+                assert(oidc_client.provider_issuer(state.oidc) == state.issuer)
+                assert(oidc_client.provider_client_id(state.oidc) == CLIENT)
+                let Opened(
+                    take grant,
+                ) = law_store(
+                    state,
+                    Open(
+                        take seed,
+                        clone(target),
+                        clone(uri),
+                        clone(oidc_client.provider_issuer(state.oidc)),
+                        clone(oidc_client.provider_client_id(state.oidc)),
+                    ),
+                )? else {
+                    fail("begin returned the wrong outcome")
+                }
+                Ok(take grant)
+            },
+        )),
+        b"/auth/callback" => result
+            .unwrap(edge.handle_callback(
+            req,
+            state.cfg,
+            state.oidc,
+            state.random,
+            state.clock,
+            scoped fn(
+                s: String,
+                take proof: auth.ChallengeProof,
+                iss: Option[String],
+            ) -> Result[auth.ClaimedOidc, edge.CallbackError] waits {
+                let Spent(
+                    take row,
+                ) = law_store(state, Claim(clone(s), take proof, clone(iss)))
+                    ?=> |_| ExpiredOrReplayed else {
+                    fail("claim returned the wrong outcome")
+                }
+                latest.publish(state.claimed_flow, arc.new(ClaimNotice(committed: true)))
+                Ok(take row)
+            },
+            scoped fn(
+                client: oidc_client.OidcClient,
+                row: auth.ClaimedOidc,
+                tokens: oidc_client.TokenReply,
+                deadline: u64,
+            ) -> Result[oidc_client.VerifiedIdentity, auth.Error] waits {
+                assert(!latest.read(state.claimed_flow).committed)
+                assert(deadline > host.mono_ns(state.clock))
+                let mut who = oidc_client.verify_id_token(client, row, tokens, deadline)?
+                who.name = Some("verified by callback")
+                Ok(take who)
+            },
+            scoped fn(
+                row: auth.ClaimedOidc,
+                who: oidc_client.VerifiedIdentity,
+                take reg: auth.Registration,
+            ) -> Result[edge.CallbackCommit, edge.CallbackError] waits {
+                assert(who.name == Some("verified by callback"))
+                let Completed(
+                    take made,
+                ) = law_store(state, Complete(clone(row.return_to), clone(who.subject), take reg))
+                    ?=> |_| Internal else {
+                    fail("completion returned the wrong outcome")
+                }
+                Ok(take made)
+            },
+            scoped fn(e: edge.CallbackError) -> Result[std.http.Response, auth.Error] {
+                let status: u16 = match e {
+                    IdpCancelled => 400,
+                    AccessDenied(_) => 403,
+                    ExpiredOrReplayed => 410,
+                    ExchangeFailed => 502,
+                    _ => 500,
+                }
+                Ok(std.http.response(status, b"", true) ?=> |_| Unavailable)
+            },
+        )),
+        b"/auth/session" => result
+            .unwrap(edge.handle_session(
+            req,
+            state.cfg,
+            scoped fn(value: Option[String]) -> Result[(u64, Option[String]), auth.Error] waits {
+                let Inspected(
+                    expiry,
+                    take renewed,
+                ) = law_store(state, Inspect(clone(value)))? else {
+                    fail("inspection returned the wrong outcome")
+                }
+                Ok((expiry, take renewed))
+            },
+            scoped fn(take expiry: u64) -> Result[std.http.Response, auth.Error] {
+                let mut stamp = string.new()
+                string.push_uint(mut stamp, expiry, 10, 0, '0')
+                let mut res = std.http.response(
+                    if expiry == 0 {
+                        401
+                    } else {
+                        200
+                    },
+                    b"",
+                    true,
+                )
+                    ?=> |_| Unavailable
+                std.http.header(mut res, b"X-Expiry", string.into_bytes(take stamp))
+                    ?=> |_| Unavailable
+                Ok(take res)
+            },
+        )),
+        b"/auth/logout" => result
+            .unwrap(edge.handle_logout(
+            req,
+            state.cfg,
+            None,
+            Redirect("/bye", false),
+            "/bye",
+            scoped fn(value: Option[String]) -> Result[Option[String], auth.Error] waits {
+                let Revoked = law_store(state, Revoke(clone(value)))? else {
+                    fail("revocation returned the wrong outcome")
+                }
+                Ok(None)
+            },
+        )),
+        b"/auth/logout-empty" => result
+            .unwrap(edge.handle_logout(
+            req,
+            state.cfg,
+            Some(oidc_client.share_client(state.oidc)),
+            Json,
+            "",
+            scoped fn(value: Option[String]) -> Result[Option[String], auth.Error] waits {
+                let Revoked = law_store(state, Revoke(clone(value)))? else {
+                    fail("revocation returned the wrong outcome")
+                }
+                Ok(Some("sid"))
+            },
+        )),
         _ => std.http.response(404, b"", true)?,
     }
     Ok(Reply(take reply))
@@ -198,54 +298,113 @@ fn serve_law_edge(take args: (Listener, Clock, Tasks, LawEdge, Receiver[u64])) w
     let (take listener, c, tasks, take state, take stop) = take args
     let mut routes: std.router.Builder[LawEdge] = std.router.builder()
     result.unwrap(std.router.add(mut routes, "GET", "/auth/login", std.router.raw(law_edge_route)))
-    result.unwrap(
-        std.router.add(mut routes, "GET", "/auth/callback", std.router.raw(law_edge_route)))
-    result.unwrap(
-        std.router.add(mut routes, "GET", "/auth/session", std.router.raw(law_edge_route)))
-    result.unwrap(
-        std.router.add(mut routes, "POST", "/auth/logout", std.router.raw(law_edge_route)))
-    result.unwrap(
-        std.router.add(mut routes, "POST", "/auth/logout-empty", std.router.raw(law_edge_route)))
+    result
+        .unwrap(std.router.add(mut routes, "GET", "/auth/callback", std.router.raw(law_edge_route)))
+    result
+        .unwrap(std.router.add(mut routes, "GET", "/auth/session", std.router.raw(law_edge_route)))
+    result
+        .unwrap(std.router.add(mut routes, "POST", "/auth/logout", std.router.raw(law_edge_route)))
+    result
+        .unwrap(std.router.add(
+        mut routes,
+        "POST",
+        "/auth/logout-empty",
+        std.router.raw(law_edge_route),
+    ))
     let mut sockets: List[Listener] = list.with_capacity(1)
     list.push(mut sockets, take listener)
     let (errors, _) = provide.stderr(bytes 0, None)
     let make: scoped[view] fn() -> LawEdge = fn() -> LawEdge {
-        LawEdge(cfg: clone(state.cfg), oidc: oidc_client.share_client(state.oidc),
-            issuer: clone(state.issuer), calls: channel.sender(state.calls),
-            claimed_flow: latest.handle(state.claimed_flow), random: state.random,
-            clock: state.clock)
+        LawEdge(
+            cfg: clone(state.cfg),
+            oidc: oidc_client.share_client(state.oidc),
+            issuer: clone(state.issuer),
+            calls: channel.sender(state.calls),
+            claimed_flow: latest.handle(state.claimed_flow),
+            random: state.random,
+            clock: state.clock,
+        )
     }
-    result.unwrap(std.http.serve_with_factory(take sockets, c, tasks, errors, std.http.defaults(),
-        result.unwrap(std.router.build(take routes)), 4096, make, Some(take stop)))
+    result
+        .unwrap(std.http.serve_with_factory(
+        take sockets,
+        c,
+        tasks,
+        errors,
+        std.http.defaults(),
+        result.unwrap(std.router.build(take routes)),
+        4096,
+        make,
+        Some(take stop),
+    ))
 }
 
-fn edge_dial(n: Net, c: Clock, addr: Addr, method: String, path: String, value: Option[String],
-    fetch_site: Option[String]) -> std.http_client.Connection waits {
+fn edge_dial(
+    n: Net,
+    c: Clock,
+    addr: Addr,
+    method: String,
+    path: String,
+    value: Option[String],
+    fetch_site: Option[String],
+) -> std.http_client.Connection waits {
     let mut headers: List[std.http_client.Header] = list.new()
     if let Some(text) = value {
-        list.push(mut headers,
-            std.http_client.Header(name: "Cookie", value: Public(clone(string.as_bytes(text)))))
+        list.push(
+            mut headers,
+            std.http_client.Header(name: "Cookie", value: Public(clone(string.as_bytes(text)))),
+        )
     }
     if let Some(text) = fetch_site {
-        list.push(mut headers, std.http_client.Header(name: "Sec-Fetch-Site",
-            value: Public(clone(string.as_bytes(text)))))
+        list.push(
+            mut headers,
+            std.http_client.Header(
+                name: "Sec-Fetch-Site",
+                value: Public(clone(string.as_bytes(text))),
+            ),
+        )
     }
-    let request = std.http_client.Request(method: clone(method), target: clone(path),
-        headers: take headers, body: Fixed(0))
-    let mut client = result.unwrap(std.http_client.dial(n, addr, "localhost", c, request,
-        std.clock.deadline_after_ms(host.mono_ns(c), 4000)))
+    let request = std.http_client.Request(
+        method: clone(method),
+        target: clone(path),
+        headers: take headers,
+        body: Fixed(0),
+    )
+    let mut client = result
+        .unwrap(std.http_client.dial(
+        n,
+        addr,
+        "localhost",
+        c,
+        request,
+        std.clock.deadline_after_ms(host.mono_ns(c), 4000),
+    ))
     result.unwrap(std.http_client.finish_request(mut client, 4096))
     take client
 }
 
-fn edge_http(n: Net, c: Clock, addr: Addr, method: String, path: String, value: Option[String],
-    fetch_site: Option[String]) -> std.http_client.ResponseHead waits {
+fn edge_http(
+    n: Net,
+    c: Clock,
+    addr: Addr,
+    method: String,
+    path: String,
+    value: Option[String],
+    fetch_site: Option[String],
+) -> std.http_client.ResponseHead waits {
     std.http_client.close_response(edge_dial(n, c, addr, method, path, value, fetch_site))
 }
 
 /// The response head and its whole body text.
-fn edge_http_text(n: Net, c: Clock, addr: Addr, method: String, path: String, value: Option[String],
-    fetch_site: Option[String]) -> (std.http_client.ResponseHead, String) waits {
+fn edge_http_text(
+    n: Net,
+    c: Clock,
+    addr: Addr,
+    method: String,
+    path: String,
+    value: Option[String],
+    fetch_site: Option[String],
+) -> (std.http_client.ResponseHead, String) waits {
     let mut client = edge_dial(n, c, addr, method, path, value, fetch_site)
     let mut body: Bytes = list.with_capacity(4096)
     while result.unwrap(std.http_client.read(mut client, mut body)) != 0 {}
@@ -282,8 +441,9 @@ fn authorize_pair(head: std.http_client.ResponseHead, name: Bytes) -> String {
         let mut at = 0u64
         let mut field: Bytes = list.new()
         let mut value: Bytes = list.new()
-        while let Some(next) = result.unwrap(
-            std.uri.read_form_pair(fields, at, mut field, mut value)) {
+        while let Some(
+            next,
+        ) = result.unwrap(std.uri.read_form_pair(fields, at, mut field, mut value)) {
             if field == name {
                 return result.unwrap(string.from_utf8(take value))
             }
@@ -302,12 +462,20 @@ fn callback_path(login: std.http_client.ResponseHead) -> String {
 fn publish_login_token(r: Random, issuer: String, nonce: String, remote: Latest[JsonPeerReply]) {
     let mut claims = string.from("{\"iss\":")
     std.json.push_quoted(mut claims, issuer)
-    string.push(mut claims,
-        ",\"sub\":\"viewer\",\"aud\":\"client +~\",\"iat\":900,\"exp\":1100,\"nonce\":")
+    string.push(
+        mut claims,
+        ",\"sub\":\"viewer\",\"aud\":\"client +~\",\"iat\":900,\"exp\":1100,\"nonce\":",
+    )
     std.json.push_quoted(mut claims, nonce)
     string.push(mut claims, "}")
-    latest.publish(remote, arc.new(
-        JsonPeerReply(status: 200, text: test_grant("id_token", law_sign(r, claims, None), ""))))
+    latest.publish(
+        remote,
+        arc
+            .new(JsonPeerReply(
+            status: 200,
+            text: test_grant("id_token", law_sign(r, claims, None), ""),
+        )),
+    )
 }
 
 const CLEARED_PREAUTH: String =
@@ -321,13 +489,22 @@ fn preauth_cleared(head: std.http_client.ResponseHead) -> bool {
 }
 
 @test
-fn law_edge_full_lifecycle_headers_csrf_and_error_cookie_clear(n: Net, real: Clock, tasks: Tasks,
-    r: Random) -> Result[(), ()] waits {
+fn law_edge_full_lifecycle_headers_csrf_and_error_cookie_clear(
+    n: Net,
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), ()] waits {
     let (c, take wall) = provide.clock(0, 1000000)
     let mut hand = take wall
     let claimed_flow = latest.new(arc.new(ClaimNotice(committed: false)))
-    let (take issuer, take remote, take seen, take stop_peer, take provider) = json_peer_with_claim(
-        n, real, tasks, "{}", Some(latest.handle(claimed_flow)))
+    let (
+        take issuer,
+        take remote,
+        take seen,
+        take stop_peer,
+        take provider,
+    ) = json_peer_with_claim(n, real, tasks, "{}", Some(latest.handle(claimed_flow)))
     let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 16))
     let mut app = string.from("http://127.0.0.1:")
     std.string.push_uint(mut app, int.widen(addr.port), 10, 0, '0')
@@ -340,29 +517,68 @@ fn law_edge_full_lifecycle_headers_csrf_and_error_cookie_clear(n: Net, real: Clo
     spec.logout = FrontChannel(test_url(issuer, "/logout"), "sid", "next")
     spec.redirect_uri = test_url(app, "/auth/callback")
     let redirect: String = clone(spec.redirect_uri)
-    let runtime = result.unwrap(
-        oidc_client.start(take spec, None, Some(JWKS), LoopbackHttpTestOnly, n, c, r, tasks))
+    let runtime = result
+        .unwrap(oidc_client.start(
+        take spec,
+        None,
+        Some(JWKS),
+        LoopbackHttpTestOnly,
+        n,
+        c,
+        r,
+        tasks,
+    ))
     let (tx, take incoming): (Sender[LawCall], Receiver[LawCall]) = channel.new(8)
     let db = task.spawn(tasks, bytes 33554432, (take incoming, c, r), serve_law_store)
     let cfg = edge.EdgeConfig(
         origin: auth.origin_policy(result.unwrap(auth.browser_origin_loopback(app))),
         return_to: auth.return_to_relative_only(),
         session_cookie: cookie.session_cookie("session", false),
-        preauth_cookie: cookie.preauth_cookie("preauth", false), session_ttl_ms: EDGE_TTL,
-        session_max_lifetime_ms: EDGE_LIFETIME, renew_after_ms: EDGE_RENEW,
-        challenge_ttl_ms: EDGE_CHALLENGE, callback_timeout_ms: 8000, return_to_param: "next")
-    let state = LawEdge(cfg: take cfg, oidc: oidc_client.client(runtime), issuer: clone(issuer),
-        calls: take tx, claimed_flow: take claimed_flow, random: r, clock: c)
+        preauth_cookie: cookie.preauth_cookie("preauth", false),
+        session_ttl_ms: EDGE_TTL,
+        session_max_lifetime_ms: EDGE_LIFETIME,
+        renew_after_ms: EDGE_RENEW,
+        challenge_ttl_ms: EDGE_CHALLENGE,
+        callback_timeout_ms: 8000,
+        return_to_param: "next",
+    )
+    let state = LawEdge(
+        cfg: take cfg,
+        oidc: oidc_client.client(runtime),
+        issuer: clone(issuer),
+        calls: take tx,
+        claimed_flow: take claimed_flow,
+        random: r,
+        clock: c,
+    )
     let (stop_edge, ending): (Sender[u64], Receiver[u64]) = channel.new(1)
-    let server = task.spawn(tasks, bytes 33554432, (take listener, real, tasks, take state,
-        take ending), serve_law_edge)
-    let cancelled = edge_http(n, real, addr, "GET", "/auth/callback?error=access_denied", None,
-        None)
+    let server = task.spawn(
+        tasks,
+        bytes 33554432,
+        (take listener, real, tasks, take state, take ending),
+        serve_law_edge,
+    )
+    let cancelled = edge_http(
+        n,
+        real,
+        addr,
+        "GET",
+        "/auth/callback?error=access_denied",
+        None,
+        None,
+    )
     assert(std.http_client.status(cancelled) == 400 && preauth_cleared(cancelled))
     let expired = edge_http(n, real, addr, "GET", "/auth/login?next=/app", None, None)
     clock.set_wall(mut hand, 1003000)
-    let late = edge_http(n, real, addr, "GET", callback_path(expired),
-        delivered_cookie(expired, "preauth="), None)
+    let late = edge_http(
+        n,
+        real,
+        addr,
+        "GET",
+        callback_path(expired),
+        delivered_cookie(expired, "preauth="),
+        None,
+    )
     assert(std.http_client.status(late) == 410 && preauth_cleared(late))
     no_json_fetch(seen)
     let bad = edge_http(n, real, addr, "GET", "/auth/login?next=/app", None, None)
@@ -377,8 +593,15 @@ fn law_edge_full_lifecycle_headers_csrf_and_error_cookie_clear(n: Net, real: Clo
     no_json_fetch(seen)
     let denied = edge_http(n, real, addr, "GET", "/auth/login?next=/deny", None, None)
     publish_login_token(r, issuer, authorize_pair(denied, b"nonce"), remote)
-    let refused = edge_http(n, real, addr, "GET", callback_path(denied),
-        delivered_cookie(denied, "preauth="), None)
+    let refused = edge_http(
+        n,
+        real,
+        addr,
+        "GET",
+        callback_path(denied),
+        delivered_cookie(denied, "preauth="),
+        None,
+    )
     assert(std.http_client.status(refused) == 403 && preauth_cleared(refused))
     assert(delivered_cookie(refused, "session=") == None)
     json_seen(seen, b"/token")
@@ -408,13 +631,27 @@ fn law_edge_full_lifecycle_headers_csrf_and_error_cookie_clear(n: Net, real: Clo
     let slid = edge_http(n, real, addr, "GET", "/auth/session", Some(clone(session)), None)
     assert(cookie_reply_count(slid, b"X-Expiry", b"1012000") == 1)
     assert(delivered_cookie(slid, "session=") == Some(clone(session)))
-    let cross = edge_http(n, real, addr, "POST", "/auth/logout", Some(clone(session)),
-        Some("cross-site"))
+    let cross = edge_http(
+        n,
+        real,
+        addr,
+        "POST",
+        "/auth/logout",
+        Some(clone(session)),
+        Some("cross-site"),
+    )
     assert(std.http_client.status(cross) == 403)
     let live = edge_http(n, real, addr, "GET", "/auth/session", Some(clone(session)), None)
     assert(std.http_client.status(live) == 200)
-    let logout = edge_http(n, real, addr, "POST", "/auth/logout", Some(clone(session)),
-        Some("same-origin"))
+    let logout = edge_http(
+        n,
+        real,
+        addr,
+        "POST",
+        "/auth/logout",
+        Some(clone(session)),
+        Some("same-origin"),
+    )
     assert(std.http_client.status(logout) == 303)
     assert(cookie_reply_count(logout, b"Location", b"/bye") == 1)
     assert(cookie_reply_count(logout, b"Set-Cookie", string.as_bytes(CLEARED_SESSION)) == 1)
@@ -430,8 +667,18 @@ fn law_edge_full_lifecycle_headers_csrf_and_error_cookie_clear(n: Net, real: Clo
     }
     json_seen(seen, b"/token")
     // A FrontChannel client with a provider sid but no logout target still ends locally.
-    let (quiet, quiet_body) = edge_http_text(n, real, addr, "POST", "/auth/logout-empty",
-        Some(clone(fresh)), Some("same-origin"))
+    let (
+        quiet,
+        quiet_body,
+    ) = edge_http_text(
+        n,
+        real,
+        addr,
+        "POST",
+        "/auth/logout-empty",
+        Some(clone(fresh)),
+        Some("same-origin"),
+    )
     assert(std.http_client.status(quiet) == 200)
     assert(quiet_body == "{\"ok\":true,\"logout_url\":null}")
     assert(cookie_reply_count(quiet, b"Set-Cookie", string.as_bytes(CLEARED_SESSION)) == 1)

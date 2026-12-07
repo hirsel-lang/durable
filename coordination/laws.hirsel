@@ -20,8 +20,10 @@ fn settings() -> store.Opening {
     store.writer_opening(Directory, 67108864, options)
 }
 
-fn committed[R, E](mut db: store.Db, take change: Result[store.Outcome[R, E], store.Error]) ->
-    R waits {
+fn committed[R, E](
+    mut db: store.Db,
+    take change: Result[store.Outcome[R, E], store.Error],
+) -> R waits {
     let Ok(Committed(store.Done(value: take value, ticket, ..))) = take change else {
         fail("transaction did not commit")
     }
@@ -30,23 +32,36 @@ fn committed[R, E](mut db: store.Db, take change: Result[store.Outcome[R, E], st
 }
 
 fn rows(mut d: store.Declare) -> Result[store.Table[Bytes, u64], store.Error] {
-    let declared = store.declare_table(mut d, "statement", std.codec.key_bytes(),
-        std.codec.of_u64())?
+    let declared = store.declare_table(
+        mut d,
+        "statement",
+        std.codec.key_bytes(),
+        std.codec.of_u64(),
+    )?
     store.finish(mut d, take declared)
 }
 
-fn write(mut db: store.Db, table: store.Table[Bytes, u64], key: Bytes, value: Option[u64]) ->
-    u64 waits {
+fn write(
+    mut db: store.Db,
+    table: store.Table[Bytes, u64],
+    key: Bytes,
+    value: Option[u64],
+) -> u64 waits {
     let data: (store.Table[Bytes, u64], Bytes, Option[u64]) = (clone(table), clone(key), value)
-    let edit = store.run(mut db, None, data, fn(mut tx, input) -> Result[(), store.Error] {
-        match input.2 {
-            Some(n) => store.put(mut tx, input.0, input.1, n)?,
-            None => {
-                let _ = store.delete(mut tx, input.0, input.1)?
-            },
-        }
-        Ok(())
-    })
+    let edit = store.run(
+        mut db,
+        None,
+        data,
+        fn(mut tx, input) -> Result[(), store.Error] {
+            match input.2 {
+                Some(n) => store.put(mut tx, input.0, input.1, n)?,
+                None => {
+                    let _ = store.delete(mut tx, input.0, input.1)?
+                },
+            }
+            Ok(())
+        },
+    )
     committed(mut db, take edit)
     store.version(store.snapshot(db))
 }
@@ -57,22 +72,42 @@ type Upstream {
     directory: Dir
 }
 
-fn derived(mut db: store.Db, mode: store.Mode, sources: List[Upstream],
-    followers: store.FollowerOwner, c: Clock) -> Result[List[rollup.Source[u64]],
-    store.Error] waits {
+fn derived(
+    mut db: store.Db,
+    mode: store.Mode,
+    sources: List[Upstream],
+    followers: store.FollowerOwner,
+    c: Clock,
+) -> Result[List[rollup.Source[u64]], store.Error] waits {
     let mut d = store.declare(db, mode)?
     let tables: rollup.Tables[u64] = rollup.declare_tables(mut d, "image")?
     let mut ids = store.followers()
     let mut handles: List[rollup.Source[u64]] = list.new()
     for source in sources {
         let plan = result.unwrap(store.follower_plan(Directory, settings()))
-        let f = store.follower(mut ids, store.follower_slot(followers, plan)?,
-            store.log_authority(source.directory), c, Some(source.id))?
+        let f = store.follower(
+            mut ids,
+            store.follower_slot(followers, plan)?,
+            store.log_authority(source.directory),
+            c,
+            Some(source.id),
+        )?
         let mut schema = store.declare_follower(f)
         let table = rows(mut schema)?
         store.seal_follower(f, take schema)?
-        list.push(mut handles, rollup.register(mut d, tables, source.name, source.id, table, take f,
-            store.cadence(), 16777216)?)
+        list.push(
+            mut handles,
+            rollup.register(
+                mut d,
+                tables,
+                source.name,
+                source.id,
+                table,
+                take f,
+                store.cadence(),
+                16777216,
+            )?,
+        )
     }
     let _ = store.seal(mut db, take d)?
     Ok(take handles)
@@ -82,8 +117,8 @@ fn derived(mut db: store.Db, mode: store.Mode, sources: List[Upstream],
 // would be Idle).
 fn step(mut db: store.Db, name: String) -> store.Stepped waits {
     loop {
-        let debt = result.unwrap(store.tend(mut db, store.Limits(rows: 1, byte_limit: 4096,
-            postings: 4096)))
+        let debt = result
+            .unwrap(store.tend(mut db, store.Limits(rows: 1, byte_limit: 4096, postings: 4096)))
         let done = store.idle(debt)
         let store.Debt(did: take did, ..) = take debt
         if let Projected(stepped, take s) = take did {
@@ -100,11 +135,19 @@ fn step(mut db: store.Db, name: String) -> store.Stepped waits {
 fn idle(mut db: store.Db, c: Clock, name: String, h: rollup.Source[u64], target: u64) waits {
     loop {
         if let Idle = step(mut db, name) {
-            let seen = result.unwrap(store.look(result.unwrap(store.reader(db)),
-                store.snapshot(db), None, h, fn(tx: store.Tx, source: rollup.Source[u64]) -> Result[
-                Option[rollup.Position], store.Error] {
-                rollup.position(tx, source)
-            }))
+            let seen = result
+                .unwrap(store.look(
+                result.unwrap(store.reader(db)),
+                store.snapshot(db),
+                None,
+                h,
+                fn(
+                    tx: store.Tx,
+                    source: rollup.Source[u64],
+                ) -> Result[Option[rollup.Position], store.Error] {
+                    rollup.position(tx, source)
+                },
+            ))
             if let Seen(store.Seen(value: Ok(Some(current)), ..)) = seen {
                 if current.position == target {
                     break
@@ -116,11 +159,19 @@ fn idle(mut db: store.Db, c: Clock, name: String, h: rollup.Source[u64], target:
 }
 
 fn published(db: store.Db, h: rollup.Source[u64]) -> Option[u64] waits {
-    let seen = result.unwrap(store.look(result.unwrap(store.reader(db)), store.snapshot(db), None,
-        h, fn(tx: store.Tx, source: rollup.Source[u64]) -> Result[Option[rollup.Position],
-        store.Error] {
-        rollup.position(tx, source)
-    }))
+    let seen = result
+        .unwrap(store.look(
+        result.unwrap(store.reader(db)),
+        store.snapshot(db),
+        None,
+        h,
+        fn(
+            tx: store.Tx,
+            source: rollup.Source[u64],
+        ) -> Result[Option[rollup.Position], store.Error] {
+            rollup.position(tx, source)
+        },
+    ))
     let Seen(store.Seen(value: Ok(take at), ..)) = take seen else {
         fail("rollup position snapshot")
     }
@@ -134,12 +185,17 @@ fn published(db: store.Db, h: rollup.Source[u64]) -> Option[u64] waits {
 // every quantum, while either source has no image the read is CatchingUp.
 // `tend` serves one projector per quantum, so whichever publishes first leaves
 // a read with one source published and the other not.
-fn publish_both(mut db: store.Db, c: Clock, h: List[rollup.Source[u64]], left: u64,
-    right: u64) waits {
+fn publish_both(
+    mut db: store.Db,
+    c: Clock,
+    h: List[rollup.Source[u64]],
+    left: u64,
+    right: u64,
+) waits {
     let mut split = false
     loop {
-        let debt = result.unwrap(store.tend(mut db, store.Limits(rows: 1, byte_limit: 4096,
-            postings: 4096)))
+        let debt = result
+            .unwrap(store.tend(mut db, store.Limits(rows: 1, byte_limit: 4096, postings: 4096)))
         let first = published(db, h[0])
         let second = published(db, h[1])
         if first == None || second == None {
@@ -161,10 +217,16 @@ fn publish_both(mut db: store.Db, c: Clock, h: List[rollup.Source[u64]], left: u
 }
 
 fn read(db: store.Db, handles: List[rollup.Source[u64]]) -> rollup.Read[u64] waits {
-    let observed = result.unwrap(store.look(result.unwrap(store.reader(db)), store.snapshot(db),
-        None, store.copy_env(handles), fn(tx, h) -> Result[rollup.Read[u64], store.Error] {
-        rollup.read(tx, h)
-    }))
+    let observed = result
+        .unwrap(store.look(
+        result.unwrap(store.reader(db)),
+        store.snapshot(db),
+        None,
+        store.copy_env(handles),
+        fn(tx, h) -> Result[rollup.Read[u64], store.Error] {
+            rollup.read(tx, h)
+        },
+    ))
     let Seen(store.Seen(value: take value, ..)) = take observed else {
         fail("rollup destination snapshot")
     }
@@ -181,9 +243,12 @@ type Direct {
 fn snapshot(db: store.Db, table: store.Table[Bytes, u64]) -> Direct waits {
     let s = store.snapshot(db)
     let r = result.unwrap(store.reader(db))
-    Direct(id: store.snapshot_identity(s), pos: store.version(s),
+    Direct(
+        id: store.snapshot_identity(s),
+        pos: store.version(s),
         cash: option.unwrap(result.unwrap(store.get(r, s, table, b"cash"))),
-        held: result.unwrap(store.get(r, s, table, b"held")))
+        held: result.unwrap(store.get(r, s, table, b"held")),
+    )
 }
 
 fn check_image(image: rollup.Image[u64], direct: Direct) {
@@ -195,14 +260,21 @@ fn check_image(image: rollup.Image[u64], direct: Direct) {
         string.push_u64(mut msg, direct.pos)
         fail(take msg)
     }
-    require(image.at.binding.store == direct.id && option.copied(map.get(image.rows, b"cash")) ==
-        Some(direct.cash) && option.copied(map.get(image.rows, b"held")) == direct.held,
-        "published image differs from source cut")
-    require(map.len(image.rows) == if direct.held == None {
-        1u64
-    } else {
-        2u64
-    }, "unexpected source key")
+    require(
+        image.at.binding.store == direct.id
+            && option.copied(map.get(image.rows, b"cash")) == Some(direct.cash)
+            && option.copied(map.get(image.rows, b"held")) == direct.held,
+        "published image differs from source cut",
+    )
+    require(
+        map.len(image.rows)
+            == if direct.held == None {
+                1u64
+            } else {
+                2u64
+            },
+        "unexpected source key",
+    )
 }
 
 fn compare(db: store.Db, h: List[rollup.Source[u64]], a: Direct, b: Direct) waits {
@@ -265,18 +337,26 @@ fn derived_reads(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), sto
     idle(mut resumed, c, "left", active[0], newer.pos)
     idle(mut resumed, c, "right", active[1], final_b.pos)
     compare(resumed, active, newer, final_b)
-    require(newer.cash + final_b.cash + option.unwrap(final_b.held) == 20,
-        "independent conserved balance")
+    require(
+        newer.cash + final_b.cash + option.unwrap(final_b.held) == 20,
+        "independent conserved balance",
+    )
     // A separate destination transaction requests a rebuild while the
     // projector still holds its last observed row.
-    let cursors: store.Table[String, store.Projection] = store.table(mut resumed,
-        "hirsel.projections", std.codec.key_string(), std.codec.of())?
-    let changed = store.run(mut resumed, None, cursors, fn(mut tx, table) -> Result[(),
-        store.Error] {
-        let mut cursor = option.unwrap(store.fetch(tx, table, "left")?)
-        cursor.again = true
-        store.put(mut tx, table, "left", cursor)
-    })
+    let cursors: store.Table[
+        String,
+        store.Projection,
+    ] = store.table(mut resumed, "hirsel.projections", std.codec.key_string(), std.codec.of())?
+    let changed = store.run(
+        mut resumed,
+        None,
+        cursors,
+        fn(mut tx, table) -> Result[(), store.Error] {
+            let mut cursor = option.unwrap(store.fetch(tx, table, "left")?)
+            cursor.again = true
+            store.put(mut tx, table, "left", cursor)
+        },
+    )
     committed(mut resumed, take changed)
     if let Reloaded = step(mut resumed, "left") {} else {
         fail("projector accepted stale destination row")
@@ -300,8 +380,10 @@ fn derived_reads(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), sto
     let _ = write(mut other, other_rows, b"cash", Some(8))
     let _ = write(mut other, other_rows, b"held", Some(2))
     let replaced = snapshot(other, other_rows)
-    require(replaced.pos == newer.pos && replaced.id != newer.id,
-        "equal-position foreign source fixture")
+    require(
+        replaced.pos == newer.pos && replaced.id != newer.id,
+        "equal-position foreign source fixture",
+    )
     sources[0] = Upstream(name: "left", id: replaced.id, directory: replacement)
     let mut rerouted = store.open(tasks, destination, c, r, settings())?
     let rebound = derived(mut rerouted, Open, sources, owner, c)?

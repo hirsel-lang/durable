@@ -5,17 +5,29 @@ pub opaque type Tables: shareable + send {
 
 pub fn declare_tables(mut d: store.Declare) -> Result[Tables, store.Error] {
     let key: std.codec.Key[(Bytes, Bytes, Bytes)] = std.codec.key_of()
-    let pools = store.declare_table(mut d, "quota_pools", key, (std.codec.of() : std.codec.Codec[
-        reservation.quota.Pool]))?
+    let pools = store.declare_table(
+        mut d,
+        "quota_pools",
+        key,
+        (std.codec.of() : std.codec.Codec[reservation.quota.Pool]),
+    )?
     let handles = store.finish(mut d, take pools)?
-    let rows = store.declare_table(mut d, "quota_reservations", std.codec.key_bytes(),
-        (std.codec.of() : std.codec.Codec[reservation.quota.Row]))?
+    let rows = store.declare_table(
+        mut d,
+        "quota_reservations",
+        std.codec.key_bytes(),
+        (std.codec.of() : std.codec.Codec[reservation.quota.Row]),
+    )?
     Ok(Tables(pools: take handles, reservations: store.finish(mut d, take rows)?))
 }
 
 /// The owning writer serializes configuration with holds and active work.
-pub fn capacity(mut tx: store.Tx, tables: Tables, key: (Bytes, Bytes, Bytes), size: u64) -> Result[
-    (), coordination.reservation.Error] {
+pub fn capacity(
+    mut tx: store.Tx,
+    tables: Tables,
+    key: (Bytes, Bytes, Bytes),
+    size: u64,
+) -> Result[(), coordination.reservation.Error] {
     let pool: reservation.quota.Pool = match store.fetch(tx, tables.pools, key) ?=> Store {
         Some(p) => clone(p),
         None => reservation.quota.Pool(free: 0, held: 0, active: 0, capacity: 0),
@@ -25,17 +37,25 @@ pub fn capacity(mut tx: store.Tx, tables: Tables, key: (Bytes, Bytes, Bytes), si
     Ok(())
 }
 
-pub fn accept(mut tx: store.Tx, tables: Tables, proof: inbox.Verified, participant: Bytes,
-    terms: reservation.Terms, command: reservation.quota.Command, completed: scoped fn(store.Tx,
-    reservation.Terms) -> Result[bool, store.Error]) -> Result[reservation.quota.Reply,
-    coordination.reservation.Error] {
+pub fn accept(
+    mut tx: store.Tx,
+    tables: Tables,
+    proof: inbox.Verified,
+    participant: Bytes,
+    terms: reservation.Terms,
+    command: reservation.quota.Command,
+    completed: scoped fn(store.Tx, reservation.Terms) -> Result[bool, store.Error],
+) -> Result[reservation.quota.Reply, coordination.reservation.Error] {
     if inbox.subject(proof) != terms.id.coordinator || participant != terms.participant {
         return Error(Unauthorized)
     }
     let key = coordination.reservation.row_key(terms.id) ?=> Store
     let prior = store.fetch(tx, tables.reservations, key) ?=> Store
-    let pool_key: (Bytes, Bytes, Bytes) = (clone(terms.participant), clone(terms.resource_key),
-        clone(terms.unit))
+    let pool_key: (
+        Bytes,
+        Bytes,
+        Bytes,
+    ) = (clone(terms.participant), clone(terms.resource_key), clone(terms.unit))
     let Some(pool) = store.fetch(tx, tables.pools, pool_key) ?=> Store else {
         return Error(Store(NotFound))
     }

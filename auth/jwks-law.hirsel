@@ -18,8 +18,12 @@ type JsonPeer: send {
     claimed_flow: Option[Latest[ClaimNotice]]
 }
 
-fn serve_json(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
-    peer: JsonPeer) -> Result[std.http.Outcome, std.http.HandlerError] {
+fn serve_json(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    peer: JsonPeer,
+) -> Result[std.http.Outcome, std.http.HandlerError] {
     if let Some(claimed_flow) = view peer.claimed_flow {
         assert(std.http.path(req) == b"/token" && latest.read(claimed_flow).committed)
         latest.publish(claimed_flow, arc.new(ClaimNotice(committed: false)))
@@ -40,8 +44,13 @@ fn serve_json_peer(take job: (Listener, Clock, Tasks, JsonPeer, Receiver[u64])) 
     let (take listener, clock, tasks, take state, take stop) = take job
     let mut routes: std.router.Builder[JsonPeer] = std.router.builder()
     result.unwrap(std.router.add(mut routes, "GET", "/jwks", std.router.raw(serve_json)))
-    result.unwrap(std.router.add(mut routes, "GET", "/.well-known/openid-configuration",
-        std.router.raw(serve_json)))
+    result
+        .unwrap(std.router.add(
+        mut routes,
+        "GET",
+        "/.well-known/openid-configuration",
+        std.router.raw(serve_json),
+    ))
     result.unwrap(std.router.add(mut routes, "POST", "/token", std.router.raw(serve_json)))
     let mut sockets: List[Listener] = list.with_capacity(1)
     list.push(mut sockets, take listener)
@@ -51,12 +60,24 @@ fn serve_json_peer(take job: (Listener, Clock, Tasks, JsonPeer, Receiver[u64])) 
             Some(commit) => Some(latest.handle(commit)),
             None => None,
         }
-        JsonPeer(reply: latest.handle(state.reply), seen: channel.sender(state.seen),
-            claimed_flow: take claim)
+        JsonPeer(
+            reply: latest.handle(state.reply),
+            seen: channel.sender(state.seen),
+            claimed_flow: take claim,
+        )
     }
-    result.unwrap(std.http.serve_with_factory(take sockets, clock, tasks, errors,
-        std.http.defaults(), result.unwrap(std.router.build(take routes)), 4096, make,
-        Some(take stop)))
+    result
+        .unwrap(std.http.serve_with_factory(
+        take sockets,
+        clock,
+        tasks,
+        errors,
+        std.http.defaults(),
+        result.unwrap(std.router.build(take routes)),
+        4096,
+        make,
+        Some(take stop),
+    ))
 }
 
 fn test_url(base: String, path: String) -> String {
@@ -65,21 +86,33 @@ fn test_url(base: String, path: String) -> String {
     take url
 }
 
-fn json_peer(n: Net, c: Clock, tasks: Tasks, text: String) -> (String, Latest[JsonPeerReply],
-    Receiver[JsonPeerSeen], Sender[u64], Task[()]) waits {
+fn json_peer(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    text: String,
+) -> (String, Latest[JsonPeerReply], Receiver[JsonPeerSeen], Sender[u64], Task[()]) waits {
     json_peer_with_claim(n, c, tasks, text, None)
 }
 
-fn json_peer_with_claim(n: Net, c: Clock, tasks: Tasks, text: String, take claim: Option[Latest[
-    ClaimNotice]]) -> (String, Latest[JsonPeerReply], Receiver[JsonPeerSeen], Sender[u64], Task[
-    ()]) waits {
+fn json_peer_with_claim(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    text: String,
+    take claim: Option[Latest[ClaimNotice]],
+) -> (String, Latest[JsonPeerReply], Receiver[JsonPeerSeen], Sender[u64], Task[()]) waits {
     let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 16))
     let root = latest.new(arc.new(JsonPeerReply(status: 200, text: clone(text))))
     let (to, seen): (Sender[JsonPeerSeen], Receiver[JsonPeerSeen]) = channel.new(16)
     let (stop, ending): (Sender[u64], Receiver[u64]) = channel.new(1)
     let state = JsonPeer(reply: latest.handle(root), seen: take to, claimed_flow: take claim)
-    let server = task.spawn(tasks, bytes 33554432, (take listener, c, tasks, take state,
-        take ending), serve_json_peer)
+    let server = task.spawn(
+        tasks,
+        bytes 33554432,
+        (take listener, c, tasks, take state, take ending),
+        serve_json_peer,
+    )
     let mut url = string.from("http://127.0.0.1:")
     std.string.push_uint(mut url, int.widen(addr.port), 10, 0, '0')
     (take url, take root, take seen, take stop, take server)
@@ -111,8 +144,14 @@ const CACHE_CLAIMS: String =
     "{\"iss\":\"https://issuer.test\",\"sub\":\"rotating\",\"iat\":900,\"exp\":1100}"
 
 fn cache_rules() -> std.jwt.Rules {
-    std.jwt.Rules(allow: std.jwt.Allow(first: EdDsa, rest: list.new()), now_secs: 1000,
-        leeway_secs: 0, iss: Some(ISS), aud: None, require_exp: true)
+    std.jwt.Rules(
+        allow: std.jwt.Allow(first: EdDsa, rest: list.new()),
+        now_secs: 1000,
+        leeway_secs: 0,
+        iss: Some(ISS),
+        aud: None,
+        require_exp: true,
+    )
 }
 
 fn verify_rotated(take job: (jwks.JwksHandle, String)) -> bool waits {
@@ -124,27 +163,40 @@ fn verify_rotated(take job: (jwks.JwksHandle, String)) -> bool waits {
 }
 
 @test
-fn law_jwks_singleflight_rotation_and_dos_cooldown(n: Net, real: Clock, r: Random, tasks: Tasks) ->
-    Result[(), ()] waits {
+fn law_jwks_singleflight_rotation_and_dos_cooldown(
+    n: Net,
+    real: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
     let (c, take wall) = provide.clock(0, 1000000)
     let mut hand = take wall
-    let (take base, take remote, take seen, take stop, take server) = json_peer(n, real, tasks,
-        K1_DOC)
+    let (
+        take base,
+        take remote,
+        take seen,
+        take stop,
+        take server,
+    ) = json_peer(n, real, tasks, K1_DOC)
     let mut cfg = jwks.remote_loopback_test(test_url(base, "/jwks"))
     cfg.stale_ms = 61000
     let cache = result.unwrap(jwks.start(Remote(take cfg), n, c, r, tasks))
     let keys = jwks.handle(cache)
     json_seen(seen, b"/jwks")
     let first = law_sign(r, CACHE_CLAIMS, Some("k1"))
-    assert(result.unwrap(jwks.verify_jwt(keys, first, cache_rules(), EDGE_DEADLINE)).claims.sub ==
-        Some("rotating"))
+    assert(
+        result.unwrap(jwks.verify_jwt(keys, first, cache_rules(), EDGE_DEADLINE)).claims.sub
+            == Some("rotating"),
+    )
     no_json_fetch(seen)
     latest.publish(remote, arc.new(JsonPeerReply(status: 200, text: K2_DOC)))
     let second = law_sign(r, CACHE_CLAIMS, Some("k2"))
     let mut jobs: List[Task[bool]] = list.with_capacity(5)
     for _ in 0u64 .. 5u64 {
-        list.push(mut jobs,
-            task.spawn(tasks, bytes 2097152, (jwks.share(keys), clone(second)), verify_rotated))
+        list.push(
+            mut jobs,
+            task.spawn(tasks, bytes 2097152, (jwks.share(keys), clone(second)), verify_rotated),
+        )
     }
     for take job in take jobs {
         assert(result.unwrap(task.join(take job)))
@@ -195,40 +247,87 @@ fn discovery_doc(issuer: String, base: String, algorithms: String) -> String {
 }
 
 @test
-fn law_oidc_discovery_issuer_mismatch_and_alg_filter(n: Net, real: Clock, r: Random,
-    tasks: Tasks) -> Result[(), ()] waits {
+fn law_oidc_discovery_issuer_mismatch_and_alg_filter(
+    n: Net,
+    real: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
     let (c, take wall) = provide.clock(0, 1000000)
-    let (take base, take remote, take seen, take stop, take server) = json_peer(n, real, tasks,
-        "{}")
+    let (
+        take base,
+        take remote,
+        take seen,
+        take stop,
+        take server,
+    ) = json_peer(n, real, tasks, "{}")
     let redirect = test_url(base, "/callback")
     let scopes: List[String] = ["openid"]
     let invalid = discovery_doc("https://other.example", base, "[\"RS256\"]")
     latest.publish(remote, arc.new(JsonPeerReply(status: 200, text: take invalid)))
-    let Error(Rejected) = oidc_client.discover_provider(base, CLIENT, redirect, scopes, n, c, tasks,
-        LoopbackHttpTestOnly, EDGE_DEADLINE) else {
+    let Error(
+        Rejected,
+    ) = oidc_client.discover_provider(
+        base,
+        CLIENT,
+        redirect,
+        scopes,
+        n,
+        c,
+        tasks,
+        LoopbackHttpTestOnly,
+        EDGE_DEADLINE,
+    ) else {
         fail("discovery accepted an unrelated issuer")
     }
     json_seen(seen, b"/.well-known/openid-configuration")
     let valid = discovery_doc(base, base, "[\"HS256\",\"none\",\"RS256\"]")
     latest.publish(remote, arc.new(JsonPeerReply(status: 200, text: take valid)))
-    let mut spec = result.unwrap(oidc_client.discover_provider(base, CLIENT, redirect, scopes, n, c,
-        tasks, LoopbackHttpTestOnly, EDGE_DEADLINE))
+    let mut spec = result
+        .unwrap(oidc_client.discover_provider(
+        base,
+        CLIENT,
+        redirect,
+        scopes,
+        n,
+        c,
+        tasks,
+        LoopbackHttpTestOnly,
+        EDGE_DEADLINE,
+    ))
     json_seen(seen, b"/.well-known/openid-configuration")
     let only: List[oidc_client.SigningAlgorithm] = [Rsa256]
     assert(spec.signing_algorithms == only && spec.include_nonce)
     spec.client_auth = PublicPkceOnly
-    let rt = result.unwrap(
-        oidc_client.start(clone(spec), None, Some(JWKS), LoopbackHttpTestOnly, n, c, r, tasks))
+    let rt = result
+        .unwrap(oidc_client.start(
+        clone(spec),
+        None,
+        Some(JWKS),
+        LoopbackHttpTestOnly,
+        n,
+        c,
+        r,
+        tasks,
+    ))
     let mut claims = string.from("{\"iss\":")
     std.json.push_quoted(mut claims, base)
-    string.push(mut claims,
-        ",\"aud\":\"client +~\",\"sub\":\"42\",\"iat\":900,\"exp\":1100,\"nonce\":\"nonce\"}")
+    string.push(
+        mut claims,
+        ",\"aud\":\"client +~\",\"sub\":\"42\",\"iat\":900,\"exp\":1100,\"nonce\":\"nonce\"}",
+    )
     let reply = test_grant("id_token", law_sign(r, claims, None), "")
     latest.publish(remote, arc.new(JsonPeerReply(status: 200, text: take reply)))
     let client = oidc_client.client(rt)
     let ceremony = edge_claim(spec, "nonce")
-    let tokens = result.unwrap(
-        oidc_client.exchange_tokens(client, ceremony, "test-code", EDGE_VERIFIER, EDGE_DEADLINE))
+    let tokens = result
+        .unwrap(oidc_client.exchange_tokens(
+        client,
+        ceremony,
+        "test-code",
+        EDGE_VERIFIER,
+        EDGE_DEADLINE,
+    ))
     let Error(Rejected) = oidc_client.verify(client, ceremony, tokens, EDGE_DEADLINE) else {
         fail("ID token used a supported algorithm that discovery did not allow")
     }
