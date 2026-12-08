@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/auth",
-    version: "3.6.2",
+    version: "3.6.3",
     min_hirsel: "0.4.4",
     description: Some("Authentication, sessions, and scoped credentials for Hirsel Places."),
     charge: ChargeV1,
@@ -34,9 +34,6 @@ pkg_v1.Package(
             ),
         ),
         ("runner", Toolchain(package: "runner", major: 1, authority: [])),
-        // Hirsel gap: pkg_v1 Tests has no dependencies field, so the oauth_server laws' jwtbind
-        // verifier makes jwtbind a dependency of auth itself.
-        ("jwtbind", Toolchain(package: "jwtbind", major: 1, authority: [])),
     ],
     tests: Some(Tests(
         sources: [
@@ -55,6 +52,7 @@ pkg_v1.Package(
             ("oauth-server-law.hirsel", "laws"),
             ("oauth-server-rows-law.hirsel", "oauth_server"),
         ],
+        dependencies: Some([("jwtbind", Toolchain(package: "jwtbind", major: 1, authority: []))]),
         root_limit: Some(134217728),
         grants: [
             Clock,
