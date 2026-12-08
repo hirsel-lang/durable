@@ -10,3 +10,85 @@ pub fn law_rows(mut tx: store.Tx, t: Tables) -> Result[u64, store.Error] {
     n = n + store.count(tx, t.unused, Unbounded, Unbounded)?
     Ok(n)
 }
+
+/// Count changed or inserted rows and deleted rows across the whole Store.
+pub fn law_changes(db: store.Db, before: store.Snapshot) -> Result[(u64, u64), store.Error] waits {
+    let delta = store.changes(store.reader(db)?, before, store.snapshot(db))?
+    let mut deleted = 0u64
+    for row in delta.rows {
+        if option.is_none(row.value) {
+            deleted += 1
+        }
+    }
+    Ok((list.len(delta.rows) - deleted, deleted))
+}
+
+fn law_enroll(
+    mut db: store.Db,
+    t: Tables,
+    client_id: String,
+) -> Result[store.Outcome[Reply, auth.Error], store.Error] waits {
+    let step = EnrollClient(Enrollment(
+        client: Client(
+            client_id: clone(client_id),
+            client_name: None,
+            redirect_uris: ["https://app.example/callback"],
+            issued_at_s: 0,
+        ),
+        source: "law-source",
+        ttl_ms: 60000,
+        unused_max: 2,
+        per_source_max: 2,
+    ))
+    store.run(
+        mut db,
+        None,
+        (clone(t), take step),
+        fn(mut tx, args) -> Result[Reply, auth.Error] {
+            apply(
+                mut tx,
+                args.0,
+                args.1,
+                scoped fn(
+                    mut _tx: store.Tx,
+                    _principal: String,
+                    _grant: Grant,
+                ) -> Result[Minted, auth.Error] {
+                    fail("registration called redeem")
+                },
+            )
+        },
+    )
+}
+
+@test
+fn law_oauth_duplicate_enrollment_preserves_store(
+    c: Clock,
+    r: Random,
+) -> Result[(), store.Error] waits {
+    let mut db = store.memory(
+        c,
+        r,
+        store.writer_opening(Memory, 268435456, store.default_settings()),
+    )?
+    let tables = store.bind_declaration(mut db, Migrate, declare)?
+    let Committed(
+        store.Done(value: ClientEnrolled(_), ..),
+    ) = law_enroll(mut db, tables, "first")? else {
+        fail("initial enrollment refused")
+    }
+    let before = store.snapshot(db)
+    for _ in 0u64 .. 2 {
+        let Aborted(store.Undone(value: Rejected, ..)) = law_enroll(mut db, tables, "first")? else {
+            fail("duplicate enrollment was not rejected")
+        }
+        assert(law_changes(db, before)? == (0, 0))
+        assert(store.version(store.snapshot(db)) == store.version(before))
+    }
+    let Committed(
+        store.Done(value: ClientEnrolled(_), ..),
+    ) = law_enroll(mut db, tables, "second")? else {
+        fail("duplicate enrollment charged the second client's slot")
+    }
+    Ok(())
+}

@@ -34,6 +34,8 @@ type OaCall: send =
     Apply(oauth_server.Step, Sender[Result[oauth_server.Reply, auth.Error]])
     | Rows(Sender[u64])
     | Marks(Sender[u64])
+    | Checkpoint
+    | Changes(Sender[(u64, u64)])
     | Admit(Option[u64])
 
 /// The server's tables and the law's own table of what `redeem` wrote, keyed by family.
@@ -103,6 +105,7 @@ fn oa_store(take env: (Receiver[OaCall], Clock, Random)) waits {
         store.writer_opening(Memory, 268435456, store.default_settings()),
     ))
     let tables = result.unwrap(store.bind_declaration(mut db, Migrate, oa_declare))
+    let mut before: Option[store.Snapshot] = None
     // The Steps the Store still answers before an outage the law set; None is no outage.
     let mut left: Option[u64] = None
     while let Ok(take call) = channel.receive(calls) {
@@ -110,6 +113,18 @@ fn oa_store(take env: (Receiver[OaCall], Clock, Random)) waits {
             Apply(take step, take reply) => (take step, take reply),
             Admit(steps) => {
                 left = steps
+                continue
+            },
+            Checkpoint => {
+                before = Some(store.snapshot(db))
+                continue
+            },
+            Changes(take reply) => {
+                let Some(snap) = view before else {
+                    fail("missing Store checkpoint")
+                }
+                let delta = result.unwrap(oauth_server.law_changes(db, snap))
+                let _ = channel.try_send(reply, delta)
                 continue
             },
             Marks(take reply) => {
@@ -450,6 +465,13 @@ fn oa_http_at(
     if size != 0 {
         result.unwrap(std.http_client.write(mut client, clone(string.as_bytes(body))))
     }
+    oa_finish_http(take client)
+}
+
+fn oa_finish_http(
+    take connection: std.http_client.Connection,
+) -> (std.http_client.ResponseHead, String) waits {
+    let mut client = take connection
     result.unwrap(std.http_client.finish_request(mut client, 4096))
     let mut reply: Bytes = list.with_capacity(4096)
     while result.unwrap(std.http_client.read(mut client, mut reply)) != 0 {}
@@ -739,6 +761,16 @@ fn oa_marks(rig: OaRig) -> u64 waits {
     result.unwrap(channel.receive(replies))
 }
 
+fn oa_checkpoint(rig: OaRig) {
+    result.unwrap(channel.try_send(rig.calls, Checkpoint))
+}
+
+fn oa_changes(rig: OaRig) -> (u64, u64) waits {
+    let (answer, replies): (Sender[(u64, u64)], Receiver[(u64, u64)]) = channel.new(1)
+    result.unwrap(channel.try_send(rig.calls, Changes(take answer)))
+    result.unwrap(channel.receive(replies))
+}
+
 /// From now the Store answers `steps` more Steps and refuses every later one as Unavailable;
 /// None ends the outage.
 fn oa_admit(rig: OaRig, steps: Option[u64]) {
@@ -1004,9 +1036,21 @@ fn law_oauth_replayed_code_is_refused_and_revokes_its_refresh(
     let (first, grant) = oa_exchange(rig, code, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, None)
     assert(std.http_client.status(first) == 200)
     let refresh = option.unwrap(oa_json(grant, "/refresh_token"))
+    oa_checkpoint(rig)
     let replay = oa_exchange(rig, code, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, None)
     assert(oa_refused(replay, "invalid_grant"))
+    // The first replay revokes the family. Further refusals leave the Store as it is.
+    assert(oa_changes(rig) == (1, 0))
+    oa_checkpoint(rig)
+    for _ in 0u64 .. 2 {
+        assert(oa_refused(
+            oa_exchange(rig, code, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, None),
+            "invalid_grant",
+        ))
+        assert(oa_changes(rig) == (0, 0))
+    }
     assert(oa_refused(oa_refresh(rig, refresh, OA_CLI), "invalid_grant"))
+    assert(oa_changes(rig) == (0, 0))
     oa_end(take rig)
     Ok(())
 }
@@ -1031,6 +1075,181 @@ fn law_oauth_code_expires_after_its_lifetime(
         oa_exchange(rig, late, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, None),
         "invalid_grant",
     ))
+    oa_end(take rig)
+    Ok(())
+}
+
+@test
+fn law_oauth_delayed_code_request_expires_before_redemption(
+    n: Net,
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), ()] waits {
+    let (c, take wall) = oa_clock()
+    let mut hand = take wall
+    let rig = oa_start(n, real, c, tasks, r)
+    let late = oa_code(rig, "alice", OA_CLI, OA_CLI_REDIRECT, OA_MCP)
+    clock.set_wall(mut hand, OA_START_MS + 1)
+    let live = oa_code(rig, "bob", OA_CLI, OA_CLI_REDIRECT, OA_MCP)
+    let form = oa_form([
+        ("grant_type", "authorization_code"),
+        ("code", clone(late)),
+        ("client_id", OA_CLI),
+        ("redirect_uri", OA_CLI_REDIRECT),
+        ("code_verifier", OA_VERIFIER),
+    ])
+    let body = string.as_bytes(form)
+    let deadline = OA_START_MS + OA_CODE_TTL
+    clock.set_wall(mut hand, deadline - 1)
+    oa_checkpoint(rig)
+    let mut client = result
+        .unwrap(std.http_client.dial(
+        n,
+        rig.addr,
+        "localhost",
+        real,
+        std.http_client.Request(
+            method: "POST",
+            target: "/oauth/token",
+            headers: [
+                std.http_client.Header(
+                    name: "Content-Type",
+                    value: Public(clone(b"application/x-www-form-urlencoded")),
+                ),
+            ],
+            body: Fixed(list.len(body)),
+        ),
+        std.clock.deadline_after_ms(host.mono_ns(real), 4000),
+    ))
+    result.unwrap(std.http_client.write(mut client, clone(list.slice(body, 0, 1))))
+    assert(oa_changes(rig) == (0, 0))
+    clock.set_wall(mut hand, deadline)
+    result.unwrap(std.http_client.write(mut client, clone(list.slice(body, 1, list.len(body)))))
+    assert(oa_refused(oa_finish_http(take client), "invalid_grant"))
+    // The sweep removes the expired code and its due row.
+    assert(oa_changes(rig) == (0, 2))
+    oa_checkpoint(rig)
+    clock.set_wall(mut hand, deadline - 1)
+    assert(oa_refused(
+        oa_exchange(rig, late, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, None),
+        "invalid_grant",
+    ))
+    assert(oa_changes(rig) == (0, 0))
+    let (subject, _) = oa_exchanged(rig, live)
+    assert(subject == Some("bob"))
+    oa_end(take rig)
+    Ok(())
+}
+
+fn oa_token_refused_without_changes(
+    rig: OaRig,
+    valid: List[(String, String)],
+    field: String,
+    replacement: Option[String],
+    error: String,
+) waits {
+    let mut pairs: List[(String, String)] = list.new()
+    for (name, value) in valid {
+        if name != field {
+            list.push(mut pairs, (clone(name), clone(value)))
+        } else if let Some(other) = view replacement {
+            list.push(mut pairs, (clone(name), clone(other)))
+        }
+    }
+    let reply = oa_http(rig, "POST", "/oauth/token", [], oa_form(pairs))
+    assert(oa_refused(reply, error))
+    assert(oa_changes(rig) == (0, 0))
+}
+
+fn oa_exchange_after_missing_fields(
+    rig: OaRig,
+    principal: String,
+    client: String,
+    redirect: String,
+    audience: String,
+) -> String waits {
+    let code = oa_code(rig, principal, client, redirect, audience)
+    let exchange: List[
+        (String, String),
+    ] = [
+        ("grant_type", "authorization_code"),
+        ("code", clone(code)),
+        ("client_id", clone(client)),
+        ("redirect_uri", clone(redirect)),
+        ("code_verifier", OA_VERIFIER),
+    ]
+    oa_checkpoint(rig)
+    for field in ["grant_type", "code", "client_id", "redirect_uri", "code_verifier"] {
+        oa_token_refused_without_changes(rig, exchange, field, None, "invalid_request")
+    }
+
+    let (
+        accepted,
+        grant,
+    ) = oa_exchange(rig, code, client, redirect, OA_VERIFIER, Some(clone(audience)))
+    assert(std.http_client.status(accepted) == 200)
+    option.unwrap(oa_json(grant, "/refresh_token"))
+}
+
+@test
+fn law_oauth_token_binding_and_required_fields_preserve_store(
+    n: Net,
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), ()] waits {
+    let (c, _wall) = oa_clock()
+    let rig = oa_start(n, real, c, tasks, r)
+    let (head, registration) = oa_register(rig)
+    assert(std.http_client.status(head) == 201)
+    let registered = option.unwrap(oa_json(registration, "/client_id"))
+    assert(registered != OA_CLI)
+    let first = oa_exchange_after_missing_fields(rig, "alice", OA_CLI, OA_CLI_REDIRECT, OA_MCP)
+    let second = oa_exchange_after_missing_fields(
+        rig,
+        "bob",
+        registered,
+        "https://app.example/cb",
+        OA_OTHER,
+    )
+    assert(first != second)
+    for (
+        token,
+        client,
+        audience,
+        other_client,
+        other_audience,
+    ) in [
+        (take first, OA_CLI, OA_MCP, clone(registered), OA_OTHER),
+        (take second, clone(registered), OA_OTHER, OA_CLI, OA_MCP),
+    ] {
+        let refresh: List[
+            (String, String),
+        ] = [
+            ("grant_type", "refresh_token"),
+            ("refresh_token", clone(token)),
+            ("client_id", clone(client)),
+            ("resource", clone(audience)),
+            ("scope", "mcp"),
+        ]
+        oa_checkpoint(rig)
+        let refusals: List[
+            (String, Option[String], String),
+        ] = [
+            ("client_id", Some(clone(other_client)), "invalid_grant"),
+            ("resource", Some(clone(other_audience)), "invalid_target"),
+            ("scope", Some("profile"), "invalid_scope"),
+            ("grant_type", None, "invalid_request"),
+            ("refresh_token", None, "invalid_request"),
+            ("client_id", None, "invalid_request"),
+        ]
+        for (field, replacement, error) in refusals {
+            oa_token_refused_without_changes(rig, refresh, field, replacement, error)
+        }
+        let (rotated, _) = oa_http(rig, "POST", "/oauth/token", [], oa_form(refresh))
+        assert(std.http_client.status(rotated) == 200)
+    }
     oa_end(take rig)
     Ok(())
 }
@@ -1779,6 +1998,61 @@ fn law_oauth_idle_used_client_is_swept_unless_family_lives_or_static(
         "",
     )
     assert(std.http_client.status(cli_still) == 200)
+    oa_end(take rig)
+    Ok(())
+}
+
+@test
+fn law_oauth_idle_client_stays_retired_after_clock_regression(
+    n: Net,
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), ()] waits {
+    let (c, take wall) = oa_clock()
+    let mut hand = take wall
+    let idle_ms = 120000u64
+    let rig = oa_start_with(
+        n,
+        real,
+        c,
+        tasks,
+        r,
+        OA_UNUSED_MAX,
+        oauth_server.DEFAULT_UNUSED_CLIENTS_PER_SOURCE_MAX,
+        60000,
+        idle_ms,
+        None,
+    )
+    let (head, registration) = oa_register(rig)
+    assert(std.http_client.status(head) == 201)
+    let client = option.unwrap(oa_json(registration, "/client_id"))
+    let redirect = "https://app.example/cb"
+    let code = oa_code(rig, "alice", client, redirect, OA_MCP)
+    let (issued, _) = oa_exchange(rig, code, client, redirect, OA_VERIFIER, None)
+    assert(std.http_client.status(issued) == 200)
+
+    let idle_at = OA_START_MS + idle_ms
+    clock.set_wall(mut hand, idle_at - 1)
+    oa_sweep(rig)
+    let target = oa_authorize_target(client, redirect, "S256", OA_MCP)
+    oa_checkpoint(rig)
+    let (alive, _) = oa_http(rig, "GET", target, [], "")
+    assert(std.http_client.status(alive) == 302)
+    assert(oa_changes(rig) == (0, 0))
+
+    clock.set_wall(mut hand, idle_at)
+    let (ended, _) = oa_http(rig, "GET", target, [], "")
+    assert(std.http_client.status(ended) == 400 && oa_header(ended, b"Location") == None)
+    // The sweep removes the idle client and its due row.
+    assert(oa_changes(rig) == (0, 2))
+    oa_checkpoint(rig)
+    clock.set_wall(mut hand, idle_at - 1)
+    let (still_ended, _) = oa_http(rig, "GET", target, [], "")
+    assert(
+        std.http_client.status(still_ended) == 400 && oa_header(still_ended, b"Location") == None,
+    )
+    assert(oa_changes(rig) == (0, 0))
     oa_end(take rig)
     Ok(())
 }
