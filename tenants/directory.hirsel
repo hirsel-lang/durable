@@ -13,7 +13,10 @@ pub type Row: codec + send {
     entry: lifecycle.Entry,
     seed: Bytes,
     template: Option[places.Template],
-    unmoved: Option[Unmoved]
+    unmoved: Option[Unmoved],
+    // A previous membership's keyed step may still create a child after re-add.
+    ensuring: Option[u32] = None,
+    retiring: Option[places.PlaceKey] = None,
 }
 
 /// A refused move: the template the child was asked to move to and the platform's answer.
@@ -77,34 +80,12 @@ pub fn row(tx: store.Tx, dir: Directory, id: Bytes) -> Result[Option[Row], Error
     Ok(store.fetch(tx, dir.rows, id) ?=> Store)
 }
 
-fn write(
-    mut tx: store.Tx,
-    dir: Directory,
-    id: Bytes,
-    take prior: Option[lifecycle.Entry],
-    event: lifecycle.Event,
-    seed: Bytes,
-    template: Option[places.Template],
-    unmoved: Option[Unmoved],
-) -> Result[lifecycle.Effect, Error] {
-    let next = lifecycle.step(take prior, event) ?=> Lifecycle
-    store.put(
-        mut tx,
-        dir.rows,
-        id,
-        Row(
-            entry: clone(next.entry),
-            seed: clone(seed),
-            template: clone(template),
-            unmoved: clone(unmoved),
-        ),
-    )
-        ?=> Store
-    Ok(clone(next.effect))
+pkg fn save(mut tx: store.Tx, dir: Directory, id: Bytes, row: Row) -> Result[(), Error] {
+    Ok(store.put(mut tx, dir.rows, id, row) ?=> Store)
 }
 
 /// Adds entry `id`, or adds it again after its removal at the next epoch. `seed` is the
-/// application's part of the child's seed (TEN-6), and `template` the template of an open
+/// child's complete application seed, and `template` the template of an open
 /// class its child is ensured on, `None` in a directory of a fixed class.
 pub fn add(
     mut tx: store.Tx,
@@ -113,11 +94,26 @@ pub fn add(
     seed: Bytes,
     template: Option[places.Template],
 ) -> Result[lifecycle.Effect, Error] {
-    let prior: Option[lifecycle.Entry] = match row(tx, dir, id)? {
+    let previous = row(tx, dir, id)?
+    let prior = match view previous {
         Some(saved) => Some(clone(saved.entry)),
         None => None,
     }
-    write(mut tx, dir, id, take prior, Add, seed, template, None)
+    let next = lifecycle.step(take prior, Add) ?=> Lifecycle
+    let (ensuring, retiring) = match view previous {
+        Some(saved) => (saved.ensuring, clone(saved.retiring)),
+        None => (None, None),
+    }
+    let saved = Row(
+        entry: clone(next.entry),
+        seed: clone(seed),
+        template: clone(template),
+        unmoved: None,
+        ensuring,
+        retiring,
+    )
+    save(mut tx, dir, id, saved)?
+    Ok(clone(next.effect))
 }
 
 /// Applies any other event to entry `id`. The caller schedules the effect (TEN-4).
@@ -130,19 +126,17 @@ pub fn apply(
     if let Add = event {
         return Error(Lifecycle(Exists))
     }
-    let Some(saved) = row(tx, dir, id)? else {
+    let Some(take found) = row(tx, dir, id)? else {
         return Error(Lifecycle(Unknown))
     }
-    write(
-        mut tx,
-        dir,
-        id,
-        Some(clone(saved.entry)),
-        event,
-        saved.seed,
-        saved.template,
-        saved.unmoved,
-    )
+    let mut saved = take found
+    let next = lifecycle.step(Some(clone(saved.entry)), event) ?=> Lifecycle
+    if let Remove(expected) = view next.effect {
+        saved.retiring = Some(clone(expected))
+    }
+    saved.entry = clone(next.entry)
+    save(mut tx, dir, id, saved)?
+    Ok(clone(next.effect))
 }
 
 /// Records the answer to a move of entry `id`'s child at `epoch` to `template` (TEN-8): the
@@ -188,6 +182,8 @@ pkg fn moved(
             seed: clone(saved.seed),
             template: take held,
             unmoved: take unmoved,
+            ensuring: saved.ensuring,
+            retiring: clone(saved.retiring),
         ),
     )
         ?=> Store

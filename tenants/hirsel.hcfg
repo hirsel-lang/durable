@@ -7,7 +7,6 @@ pkg_v1.Package(
     sources: [
         ("keys.hirsel", "keys"),
         ("lifecycle.hirsel", "lifecycle"),
-        ("child.hirsel", "child"),
         ("directory.hirsel", "directory"),
         ("effects.hirsel", "effects"),
         ("reconcile.hirsel", "reconcile"),

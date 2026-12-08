@@ -143,7 +143,6 @@ fn hub_schema(mut d: store.Declare) -> Result[Hub, store.Error] {
 
 type HubLink: send {
     class: places.Places,
-    hub: Secret,
     finished: Sender[bool]
 }
 
@@ -152,10 +151,10 @@ type HubSeed: send {
     link: HubLink
 }
 
-fn hub_grant(class: places.Places, mac: Secret) -> effects.Grant {
+fn hub_grant(class: places.Places) -> effects.Grant {
     let mut classes: Map[String, places.Places] = map.new()
     map.insert(mut classes, "sessions", places.within(class, b""))
-    effects.Grant(classes: take classes, hub: secret.share(mac))
+    effects.Grant(classes: take classes)
 }
 
 fn hub_mint(link: HubLink, _h: Hub, ctx: runner.TriggerContext) -> Result[HubSeed, Capacity] {
@@ -163,7 +162,6 @@ fn hub_mint(link: HubLink, _h: Hub, ctx: runner.TriggerContext) -> Result[HubSee
         context: runner.share_trigger_context(ctx),
         link: HubLink(
             class: places.within(link.class, b""),
-            hub: secret.share(link.hub),
             finished: channel.sender(link.finished),
         ),
     ))
@@ -186,7 +184,7 @@ fn hub_worker(
     _caller: runner.Caller,
     take job: effects.Job,
 ) -> Result[(), Capacity] waits {
-    let done = effects.run(g.context, hub_grant(g.link.class, g.link.hub), take job, hub_body)
+    let done = effects.run(g.context, hub_grant(g.link.class), take job, hub_body)
     let ok = match done {
         Ok(()) => true,
         Error(_) => false
@@ -262,17 +260,12 @@ fn start_hub(
     tasks: Tasks,
     n: Net,
     class: places.Places,
-    mac: Secret,
     steps: runner.steps.Tables,
     trace_sink: Telemetry,
 ) -> HubRun waits {
     let (finished, seen): (Sender[bool], Receiver[bool]) = channel.new(4)
     let auth = runner.Mint(
-        seed: HubLink(
-            class: places.within(class, b""),
-            hub: secret.share(mac),
-            finished: take finished,
-        ),
+        seed: HubLink(class: places.within(class, b""), finished: take finished),
         mint: hub_mint,
         mint_bytes: 65536,
         mint_steps: runner.DEFAULT_STEPS,
@@ -388,7 +381,6 @@ fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(
     let mut name = string.with_capacity(64)
     string.push(mut name, "tenants-")
     let dir = result.unwrap(host.mkdtemp(root, mut name))
-    let mac = result.unwrap(secret.seal(b"hub secret of the law", "mac"))
     let a = session_id(b"ab", b"s")
     let b = session_id(b"abc", b"s")
     let orphan = session_id(b"abc", b"t")
@@ -413,7 +405,7 @@ fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(
             fail("the class did not create a child before the round")
         }
     }
-    let grant = hub_grant(p, mac)
+    let grant = hub_grant(p)
     let Ok(children) = reconcile.census(grant, "sessions") else {
         fail("the census was refused")
     }
@@ -445,7 +437,7 @@ fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(
         fail("the round did not name the missing child and the orphan")
     }
     store.close(take db)?
-    let hosted = start_hub(dir, c, r, tasks, n, p, mac, h.steps, trace_sink)
+    let hosted = start_hub(dir, c, r, tasks, n, p, h.steps, trace_sink)
     let HubRun(stop: take stop, finished: take completed, run: take run) = take hosted
     for _ in 0u64 .. 3u64 {
         match channel.receive_until(
@@ -496,6 +488,12 @@ fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(
     }
     let Some(listing) = reached else {
         fail("the class does not list the missing entry's child")
+    }
+    let Ok(Exists(same)) = places.ensure(p, a, b"seed") else {
+        fail("the worker changed the application seed")
+    }
+    if same.place != listing.place {
+        fail("the repeated ensure returned another birth")
     }
     let mut inspected = store.open(tasks, dir, c, r, hub_settings())?
     let schema = store.bind_declaration(mut inspected, Open, hub_schema)?

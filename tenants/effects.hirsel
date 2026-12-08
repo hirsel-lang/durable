@@ -3,7 +3,6 @@
 // transaction records the answer.
 pub type Grant: send {
     classes: Map[String, places.Places],
-    hub: Secret
 }
 
 pub type Call: codec + send =
@@ -101,18 +100,31 @@ pkg fn stage_ensure(
     epoch: u32,
     observed: Option[places.PlaceKey],
 ) -> Result[(), directory.Error] {
-    let Some(saved) = directory.row(tx, dir, id)? else {
+    let Some(take found) = directory.row(tx, dir, id)? else {
         return Error(Lifecycle(Unknown))
     }
-    schedule(
-        mut tx,
-        w,
-        Job(
-            directory: directory.name(dir),
-            key: clone(id),
-            call: Ensure(epoch, clone(saved.seed), clone(saved.template), clone(observed)),
-        ),
+    let mut saved = take found
+    if saved.entry.epoch != epoch
+        || !lifecycle.wanted(saved.entry)
+        || option.is_some(saved.ensuring) {
+        return Ok(())
+    }
+    if let Some(birth) = view observed {
+        if let Some(reach) = view saved.entry.reach {
+            if reach.place == birth {
+                return Ok(())
+            }
+        }
+        saved.retiring = Some(clone(birth))
+    }
+    let job = Job(
+        directory: directory.name(dir),
+        key: clone(id),
+        call: Ensure(epoch, clone(saved.seed), clone(saved.template), clone(saved.retiring)),
     )
+    saved.ensuring = Some(epoch)
+    directory.save(mut tx, dir, id, saved)?
+    schedule(mut tx, w, take job)
 }
 
 pkg fn stage_removal(
@@ -155,23 +167,17 @@ fn send(grant: Grant, _step: Bytes, take job: Job) -> Result[Answer, ()] waits {
         return Ok(Refused(Denied))
     }
     match job.call {
-        Ensure(epoch, body, template, observed) => {
-            let Ok(seed) = child.seed(grant.hub, job.directory, job.key, epoch, body) else {
-                return Ok(Refused(Denied))
+        Ensure(_, seed, template, observed) => {
+            if let Some(expected) = observed {
+                if let Error(why) = places.remove(class, job.key, expected) {
+                    return Ok(Refused(clone(why)))
+                }
             }
             let target = match template {
                 Some(t) => places.on(class, t),
                 None => clone(class),
             }
-            let mut ensured = places.ensure(target, job.key, seed)
-            if let Error(Conflict) = view ensured {
-                if let Some(expected) = observed {
-                    if let Error(why) = places.remove(class, job.key, expected) {
-                        return Ok(Refused(clone(why)))
-                    }
-                    ensured = places.ensure(target, job.key, seed)
-                }
-            }
+            let ensured = places.ensure(target, job.key, seed)
             match ensured {
                 Ok(Created(reach)) => Ok(Reached(clone(reach))),
                 Ok(Exists(reach)) => Ok(Reached(clone(reach))),
@@ -251,11 +257,31 @@ pub fn settle(
     let Ensure(epoch, _, _, _) = ack.job.call else {
         return Ok(())
     }
-    let current = match directory.row(tx, dir, id)? {
-        Some(saved) => lifecycle.wanted(saved.entry) && saved.entry.epoch == epoch,
-        None => false,
+    let Some(take found) = directory.row(tx, dir, id)? else {
+        return Ok(())
     }
+    let mut saved = take found
+    if let Some(inflight) = saved.ensuring {
+        if inflight != epoch {
+            return Ok(())
+        }
+        saved.ensuring = None
+    } else if saved.entry.epoch != epoch {
+        return Ok(())
+    }
+    let current = lifecycle.wanted(saved.entry) && saved.entry.epoch == epoch
+    if let Reached(reach) = view ack.answer {
+        saved.retiring = if current {
+            None
+        } else {
+            Some(clone(reach.place))
+        }
+    }
+    directory.save(mut tx, dir, id, saved)?
     if !current {
+        if lifecycle.wanted(saved.entry) {
+            return stage_ensure(mut tx, w, dir, id, saved.entry.epoch, None)
+        }
         if let Reached(reach) = ack.answer {
             return stage_removal(mut tx, w, dir, id, reach.place)
         }

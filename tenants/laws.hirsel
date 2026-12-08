@@ -374,50 +374,6 @@ fn one_round_converges_the_class_to_the_directory() -> Result[(), ()] {
     std.prop.check(config, ops_gen(), reconciliation_law)
 }
 
-fn hub() -> Secret {
-    result.unwrap(secret.seal(b"tenants-law-hub-secret-0123456789", "mac"))
-}
-
-/// bug: A child of one directory or key signs a credential the Hub binds to another directory or key, or a credential outlives its expiry.
-/// oracle: TEN-6: the Hub binds a caller to exactly the `(directory, key)` whose derived key signed the credential, until the expiry it names.
-@test
-fn a_credential_binds_only_its_own_directory_and_key() -> Result[(), ()] {
-    let h = hub()
-    let mine = tenant(0)
-    let theirs = tenant(1)
-    let me = option
-        .unwrap(child.open(result.unwrap(child.seed(h, "sessions", mine, 1u32, b"body"))))
-    if me.body != b"body" {
-        fail("the seed does not carry the application's bytes")
-    }
-    if child.verify(h, child.credential(me, mine, 100), 50)
-        != Ok(child.Bound(directory: "sessions", epoch: 1u32, key: clone(mine), expires_ms: 100)) {
-        fail("the child's own credential was not bound to its directory and key")
-    }
-    if child.verify(h, child.credential(me, theirs, 100), 50) != Error(Mac) {
-        fail("a child signed for another child's key")
-    }
-    let room = option.unwrap(child.open(result.unwrap(child.seed(h, "rooms", mine, 1u32, b"body"))))
-    let forged = child.Seed(
-        directory: "sessions",
-        epoch: 1u32,
-        mac: clone(room.mac),
-        body: clone(room.body),
-    )
-    if child.verify(h, child.credential(forged, mine, 100), 50) != Error(Mac) {
-        fail("a child of another directory with the same key was bound")
-    }
-    let mut stale = clone(me)
-    stale.epoch = 2u32
-    if child.verify(h, child.credential(stale, mine, 100), 50) != Error(Mac) {
-        fail("the old child authenticated as the new membership")
-    }
-    if child.verify(h, child.credential(me, mine, 100), 100) != Error(Expired) {
-        fail("a credential was accepted at its expiry")
-    }
-    Ok(())
-}
-
 fn refused_gone(key: Bytes) -> effects.Ack {
     effects.Ack(
         job: effects.Job(
@@ -488,6 +444,78 @@ fn an_answer_settles_the_entry_and_epoch_its_key_names(r: Random) -> Result[(), 
     )?
     let Committed(_) = done else {
         fail("the directory transaction did not commit")
+    }
+    Ok(())
+}
+
+/// Re-adding the same application key and seed while its first ensure is outstanding
+/// must wait for the first birth and fence that birth before staging the next ensure.
+@test
+fn readd_while_ensure_is_outstanding(r: Random) -> Result[(), store.Error] waits {
+    let mut db = memory_db(r)
+    let h = store.bind_declaration(mut db, Migrate, hub_schema)?
+    let done = store.run(
+        mut db,
+        None,
+        h,
+        fn(mut tx, h) -> Result[(), directory.Error] {
+            let w = hub_jobs(h.steps)
+            let dir = view h.sessions
+            let key = tenant(0)
+            let first = directory.add(mut tx, dir, key, b"unchanged", None)?
+            effects.stage(mut tx, w, dir, key, first)?
+            let gone = directory.apply(mut tx, dir, key, Remove)?
+            effects.stage(mut tx, w, dir, key, gone)?
+            let next = directory.add(mut tx, dir, key, b"unchanged", None)?
+            effects.stage(mut tx, w, dir, key, next)?
+            let waiting = option.unwrap(directory.row(tx, dir, key)?)
+            if waiting.ensuring != Some(1u32) || waiting.entry.epoch != 2u32 {
+                fail("the second membership overtook its predecessor's ensure")
+            }
+            let first_reach = model_reach("first")
+            let old = effects.Job(
+                directory: "sessions",
+                key: clone(key),
+                call: Ensure(1u32, b"unchanged", None, None),
+            )
+            effects.settle(
+                mut tx,
+                w,
+                dir,
+                effects.Ack(job: clone(old), answer: Reached(clone(first_reach))),
+            )?
+            let staged = option.unwrap(directory.row(tx, dir, key)?)
+            if staged.ensuring != Some(2u32)
+                || staged.retiring != Some(clone(first_reach.place))
+                || staged.entry.state != Creating {
+                fail("the new ensure lost the old birth fence")
+            }
+            let fresh = model_reach("second")
+            let current = effects.Job(
+                directory: "sessions",
+                key: clone(key),
+                call: Ensure(2u32, b"unchanged", None, clone(staged.retiring)),
+            )
+            effects.settle(
+                mut tx,
+                w,
+                dir,
+                effects.Ack(job: take current, answer: Reached(clone(fresh))),
+            )?
+            effects.settle(
+                mut tx,
+                w,
+                dir,
+                effects.Ack(job: take old, answer: Reached(clone(first_reach))),
+            )?
+            if option.unwrap(directory.reach(tx, dir, key)?).place != fresh.place {
+                fail("late completion changed the current birth")
+            }
+            Ok(())
+        },
+    )?
+    let Committed(_) = done else {
+        fail("birth fence transaction did not commit")
     }
     Ok(())
 }
