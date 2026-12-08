@@ -111,7 +111,7 @@ fn a_late_answer_for_an_old_epoch_changes_nothing() -> Result[(), ()] {
     let gone = result.unwrap(lifecycle.step(Some(clone(first.entry)), Remove))
     let again = result.unwrap(lifecycle.step(Some(clone(gone.entry)), Add))
     if again.entry.epoch == first.entry.epoch {
-        fail("an entry added again keeps its epoch, so it would name a tombstoned key")
+        fail("an entry added again keeps its epoch, so old answers could settle it")
     }
     let late = result
         .unwrap(lifecycle.step(
@@ -126,8 +126,7 @@ fn a_late_answer_for_an_old_epoch_changes_nothing() -> Result[(), ()] {
     Ok(())
 }
 
-// The reconciliation model: the directory's rows, and the class as the set of registered
-// keys and the set of tombstones (launch.md "Place classes": a removed key is Gone forever).
+// The model gives every new registration a birth number, independently of its key.
 type Held {
     id: Bytes,
     entry: lifecycle.Entry
@@ -135,8 +134,24 @@ type Held {
 
 type World {
     rows: List[Held],
-    live: List[Bytes],
-    tombs: List[Bytes]
+    live: List[places.Child],
+    births: u64
+}
+
+type NamedPlace: codec {
+    text: String
+}
+
+fn model_reach(name: String) -> places.Reach {
+    let mut image: Bytes = list.new()
+    let _ = result
+        .unwrap(std.codec.encode(
+        (std.codec.of() : std.codec.Codec[NamedPlace]),
+        mut image,
+        NamedPlace(text: clone(name)),
+    ))
+    let place: places.PlaceKey = result.unwrap(std.codec.decode(std.codec.of(), image))
+    places.Reach(place: take place, base: clone(name))
 }
 
 type Op {
@@ -152,16 +167,6 @@ fn has(xs: List[Bytes], x: Bytes) -> bool {
         }
     }
     false
-}
-
-fn without(xs: List[Bytes], x: Bytes) -> List[Bytes] {
-    let mut out: List[Bytes] = list.new()
-    for y in xs {
-        if y != x {
-            list.push(mut out, clone(y))
-        }
-    }
-    take out
 }
 
 fn tenant(which: u64) -> Bytes {
@@ -205,23 +210,26 @@ fn saved(mut w: World, id: Bytes, entry: lifecycle.Entry) {
     w.rows = take rows
 }
 
-// `places.ensure` on the model: a tombstoned key is refused `Gone`.
-fn ensured(mut w: World, key: Bytes) -> bool {
-    if has(w.tombs, key) {
-        return false
+fn ensured(mut w: World, key: Bytes) -> places.Reach {
+    for child in w.live {
+        if child.key == key {
+            return clone(child.reach)
+        }
     }
-    if !has(w.live, key) {
-        list.push(mut w.live, clone(key))
-    }
-    true
+    w.births += 1u64
+    let reach = model_reach("birth-\(w.births)")
+    list.push(mut w.live, places.Child(key: clone(key), reach: clone(reach)))
+    take reach
 }
 
-// `places.remove` on the model.
-fn removed(mut w: World, key: Bytes) {
-    w.live = without(w.live, key)
-    if !has(w.tombs, key) {
-        list.push(mut w.tombs, clone(key))
+fn removed(mut w: World, expected: places.PlaceKey) {
+    let mut kept: List[places.Child] = list.new()
+    for child in w.live {
+        if child.reach.place != expected {
+            list.push(mut kept, clone(child))
+        }
     }
+    w.live = take kept
 }
 
 fn applied(mut w: World, id: Bytes, event: lifecycle.Event, delivered: bool) {
@@ -233,11 +241,13 @@ fn applied(mut w: World, id: Bytes, event: lifecycle.Event, delivered: bool) {
         return
     }
     match next.effect {
-        Nothing => {},
+        Nothing => (),
         Ensure(epoch) => {
-            let _ = ensured(mut w, directory.key(id, epoch))
+            let reach = ensured(mut w, id)
+            let known = result.unwrap(lifecycle.step(found(w, id), Ensured(epoch, take reach)))
+            saved(mut w, id, known.entry)
         },
-        Remove(epoch) => removed(mut w, directory.key(id, epoch)),
+        Remove(expected) => removed(mut w, expected),
     }
 }
 
@@ -249,12 +259,12 @@ fn history(mut w: World, ops: List[Op]) {
         } else if op.kind == 1 {
             applied(mut w, id, Remove, op.delivered)
         } else if op.kind == 2 {
-            // A child no row names: another epoch of a known id.
-            let _ = ensured(mut w, directory.key(id, int.narrow(7 + op.which)))
+            // A child with no directory entry.
+            let _ = ensured(mut w, keys.join([b"orphan", clone(id)]))
         } else if list.len(w.live) > 0 {
             // A child removed behind the directory's back.
-            let key: Bytes = clone(w.live[op.which % list.len(w.live)])
-            removed(mut w, key)
+            let target = clone(w.live[op.which % list.len(w.live)].reach.place)
+            removed(mut w, target)
         }
     }
 }
@@ -271,12 +281,11 @@ fn rows_of(w: World) -> List[(Bytes, lifecycle.Entry)] {
 fn round(mut w: World) {
     for d in reconcile.plan(rows_of(w), w.live) {
         match d {
-            Missing(id, epoch) => {
-                if !ensured(mut w, directory.key(id, epoch)) {
-                    applied(mut w, id, (Refused(epoch, Gone) : lifecycle.Event), false)
-                }
+            Missing(id, epoch, _) => {
+                let reach = ensured(mut w, id)
+                applied(mut w, id, Ensured(epoch, take reach), false)
             },
-            Unwanted(key) => removed(mut w, key),
+            Unwanted(_, expected) => removed(mut w, expected),
         }
     }
 }
@@ -293,24 +302,28 @@ fn sorted(xs: List[Bytes]) -> List[Bytes] {
 }
 
 fn reconciliation_law(ops: List[Op]) -> Result[(), String] {
-    let mut w = World(rows: list.new(), live: list.new(), tombs: list.new())
+    let mut w = World(rows: list.new(), live: list.new(), births: 0u64)
     history(mut w, ops)
-    let before: List[Bytes] = clone(w.live)
+    let before: List[places.Child] = clone(w.live)
     round(mut w)
     // The directory's intent, read off the rows by hand: one child per entry that is
     // not Removed, at the entry's epoch.
     let mut intent: List[Bytes] = list.new()
     for row in w.rows {
         if row.entry.state != (Removed : lifecycle.State) {
-            list.push(mut intent, directory.key(row.id, row.entry.epoch))
+            list.push(mut intent, clone(row.id))
         }
     }
+    let mut keys: List[Bytes] = list.new()
+    for child in w.live {
+        list.push(mut keys, clone(child.key))
+    }
     require(
-        sorted(w.live) == sorted(intent),
+        sorted(keys) == sorted(intent),
         "the class does not hold exactly the intended children",
     )?
-    for key in before {
-        if has(intent, key) && !has(w.live, key) {
+    for child in before {
+        if has(intent, child.key) && !has(keys, child.key) {
             return Error("an intended child was removed")
         }
     }
@@ -353,7 +366,7 @@ fn ops_gen() -> std.prop.Gen[List[Op]] {
 }
 
 /// bug: A lost `ensure` leaves an entry with no child forever, a lost `remove` or a child no row names stays registered, or the repair removes a child the directory still intends.
-/// oracle: A hand-built class model (registered keys and tombstones, per launch.md "Place classes") against the rows: after one round the registered keys are exactly one per entry that is not Removed.
+/// oracle: A hand-built class model (registered keys and their current births, per launch.md "Place classes") against the rows: after one round the registered keys are exactly one per entry that is not Removed.
 @test
 fn one_round_converges_the_class_to_the_directory() -> Result[(), ()] {
     let mut config = std.prop.config()
@@ -372,21 +385,32 @@ fn a_credential_binds_only_its_own_directory_and_key() -> Result[(), ()] {
     let h = hub()
     let mine = tenant(0)
     let theirs = tenant(1)
-    let me = option.unwrap(child.open(result.unwrap(child.seed(h, "sessions", mine, b"body"))))
+    let me = option
+        .unwrap(child.open(result.unwrap(child.seed(h, "sessions", mine, 1u32, b"body"))))
     if me.body != b"body" {
         fail("the seed does not carry the application's bytes")
     }
     if child.verify(h, child.credential(me, mine, 100), 50)
-        != Ok(child.Bound(directory: "sessions", key: clone(mine), expires_ms: 100)) {
+        != Ok(child.Bound(directory: "sessions", epoch: 1u32, key: clone(mine), expires_ms: 100)) {
         fail("the child's own credential was not bound to its directory and key")
     }
     if child.verify(h, child.credential(me, theirs, 100), 50) != Error(Mac) {
         fail("a child signed for another child's key")
     }
-    let room = option.unwrap(child.open(result.unwrap(child.seed(h, "rooms", mine, b"body"))))
-    let forged = child.Seed(directory: "sessions", mac: clone(room.mac), body: clone(room.body))
+    let room = option.unwrap(child.open(result.unwrap(child.seed(h, "rooms", mine, 1u32, b"body"))))
+    let forged = child.Seed(
+        directory: "sessions",
+        epoch: 1u32,
+        mac: clone(room.mac),
+        body: clone(room.body),
+    )
     if child.verify(h, child.credential(forged, mine, 100), 50) != Error(Mac) {
         fail("a child of another directory with the same key was bound")
+    }
+    let mut stale = clone(me)
+    stale.epoch = 2u32
+    if child.verify(h, child.credential(stale, mine, 100), 50) != Error(Mac) {
+        fail("the old child authenticated as the new membership")
     }
     if child.verify(h, child.credential(me, mine, 100), 100) != Error(Expired) {
         fail("a credential was accepted at its expiry")
@@ -394,17 +418,13 @@ fn a_credential_binds_only_its_own_directory_and_key() -> Result[(), ()] {
     Ok(())
 }
 
-fn sessions(mut d: store.Declare) -> Result[directory.Directory, store.Error] {
-    match directory.declare(mut d, "sessions") {
-        Ok(take dir) => Ok(take dir),
-        Error(Store(take error)) => Error(take error),
-        Error(_) => fail("the directory name was refused"),
-    }
-}
-
 fn refused_gone(key: Bytes) -> effects.Ack {
     effects.Ack(
-        job: effects.Job(directory: "sessions", key: clone(key), call: Ensure(b"seed", None)),
+        job: effects.Job(
+            directory: "sessions",
+            key: clone(key),
+            call: Ensure(1u32, b"seed", None, None),
+        ),
         answer: Refused(Gone),
     )
 }
@@ -418,8 +438,8 @@ fn state_of(
     Ok((held.entry.epoch, clone(held.entry.state)))
 }
 
-/// bug: The answer to a step settles another entry or another epoch than the one its class key names, a removed entry is added again under its tombstoned key, or a slug is repointed at another id.
-/// oracle: TEN-2 and TEN-4, by hand: A and B added at epoch 1; `Gone` for A's key removes A only; A added again is epoch 2 under a new key; a late `Gone` for A's first key changes nothing.
+/// bug: The answer to a step settles another entry or another membership epoch, or a slug is repointed at another id.
+/// oracle: TEN-2 and TEN-4, by hand: A and B added at epoch 1; `Gone` for A's key removes A only; A added again is epoch 2 under the same key; a late `Gone` for A's first membership changes nothing.
 @test
 fn an_answer_settles_the_entry_and_epoch_its_key_names(r: Random) -> Result[(), store.Error] waits {
     let (time, _) = provide.clock(0u64, 0u64)
@@ -429,31 +449,31 @@ fn an_answer_settles_the_entry_and_epoch_its_key_names(r: Random) -> Result[(), 
         r,
         store.writer_opening(Memory, 268435456, store.default_settings()),
     ))
-    let dir = store.bind_declaration(mut db, Migrate, sessions)?
+    let dir = store.bind_declaration(mut db, Migrate, hub_schema)?
     let done = store.run(
         mut db,
         None,
         dir,
-        fn(mut tx, d) -> Result[(), directory.Error] {
+        fn(mut tx, t) -> Result[(), directory.Error] {
+            let d = view t.sessions
             let a = tenant(0)
             let b = tenant(1)
             if directory.add(mut tx, d, a, b"seed", None)? != (Ensure(1) : lifecycle.Effect)
                 || directory.add(mut tx, d, b, b"seed", None)? != (Ensure(1) : lifecycle.Effect) {
                 fail("a new entry does not ask for its first child")
             }
-            let first = directory.key(a, 1)
-            effects.settle(mut tx, d, refused_gone(first))?
+            let first = clone(a)
+            effects.settle(mut tx, hub_jobs(t.steps), d, refused_gone(first))?
             if state_of(tx, d, a)? != (1u32, (Removed : lifecycle.State))
                 || state_of(tx, d, b)? != (1u32, (Creating : lifecycle.State)) {
                 fail("Gone for A's key did not remove A alone")
             }
-            if directory.add(mut tx, d, a, b"seed", None)? != (Ensure(2) : lifecycle.Effect)
-                || directory.key(a, 2) == first {
-                fail("A added again does not take a new epoch and key")
+            if directory.add(mut tx, d, a, b"seed", None)? != (Ensure(2) : lifecycle.Effect) {
+                fail("A added again does not take a new membership epoch")
             }
-            effects.settle(mut tx, d, refused_gone(first))?
+            effects.settle(mut tx, hub_jobs(t.steps), d, refused_gone(first))?
             if state_of(tx, d, a)? != (2u32, (Creating : lifecycle.State)) {
-                fail("a late Gone for A's first key changed the entry added after it")
+                fail("a late Gone for A's first membership changed the entry added after it")
             }
             directory.alias(mut tx, d, "x", a)?
             match directory.alias(mut tx, d, "x", b) {

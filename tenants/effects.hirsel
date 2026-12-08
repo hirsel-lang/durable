@@ -7,9 +7,9 @@ pub type Grant: send {
 }
 
 pub type Call: codec + send =
-    Ensure(Bytes, Option[places.Template])
-    | Remove
-    | Upgrade(places.Template, places.Fates)
+    Ensure(u32, Bytes, Option[places.Template], Option[places.PlaceKey])
+    | Remove(places.PlaceKey)
+    | Upgrade(u32, places.PlaceKey, places.Template, places.Fates)
 
 /// `key` is the class key the call names. `Ensure` carries the application's seed bytes and
 /// the entry's template, and `Upgrade` the template to move to and the fates of the move.
@@ -88,22 +88,31 @@ pub fn stage(
 ) -> Result[(), directory.Error] {
     match effect {
         Nothing => Ok(()),
-        Ensure(epoch) => {
-            let Some(saved) = directory.row(tx, dir, id)? else {
-                return Error(Lifecycle(Unknown))
-            }
-            schedule(
-                mut tx,
-                w,
-                Job(
-                    directory: directory.name(dir),
-                    key: directory.key(id, epoch),
-                    call: Ensure(clone(saved.seed), clone(saved.template)),
-                ),
-            )
-        },
-        Remove(epoch) => stage_removal(mut tx, w, dir, directory.key(id, epoch)),
+        Ensure(epoch) => stage_ensure(mut tx, w, dir, id, epoch, None),
+        Remove(expected) => stage_removal(mut tx, w, dir, id, expected),
     }
+}
+
+pkg fn stage_ensure(
+    mut tx: store.Tx,
+    w: Worker,
+    dir: directory.Directory,
+    id: Bytes,
+    epoch: u32,
+    observed: Option[places.PlaceKey],
+) -> Result[(), directory.Error] {
+    let Some(saved) = directory.row(tx, dir, id)? else {
+        return Error(Lifecycle(Unknown))
+    }
+    schedule(
+        mut tx,
+        w,
+        Job(
+            directory: directory.name(dir),
+            key: clone(id),
+            call: Ensure(epoch, clone(saved.seed), clone(saved.template), clone(observed)),
+        ),
+    )
 }
 
 pkg fn stage_removal(
@@ -111,8 +120,13 @@ pkg fn stage_removal(
     w: Worker,
     dir: directory.Directory,
     key: Bytes,
+    expected: places.PlaceKey,
 ) -> Result[(), directory.Error] {
-    schedule(mut tx, w, Job(directory: directory.name(dir), key: clone(key), call: Remove))
+    schedule(
+        mut tx,
+        w,
+        Job(directory: directory.name(dir), key: clone(key), call: Remove(clone(expected))),
+    )
 }
 
 pkg fn stage_move(
@@ -120,6 +134,8 @@ pkg fn stage_move(
     w: Worker,
     dir: directory.Directory,
     key: Bytes,
+    epoch: u32,
+    expected: places.PlaceKey,
     template: places.Template,
     fates: places.Fates,
 ) -> Result[(), directory.Error] {
@@ -129,7 +145,7 @@ pkg fn stage_move(
         Job(
             directory: directory.name(dir),
             key: clone(key),
-            call: Upgrade(clone(template), clone(fates)),
+            call: Upgrade(epoch, clone(expected), clone(template), clone(fates)),
         ),
     )
 }
@@ -139,13 +155,22 @@ fn send(grant: Grant, _step: Bytes, take job: Job) -> Result[Answer, ()] waits {
         return Ok(Refused(Denied))
     }
     match job.call {
-        Ensure(body, template) => {
-            let Ok(seed) = child.seed(grant.hub, job.directory, job.key, body) else {
+        Ensure(epoch, body, template, observed) => {
+            let Ok(seed) = child.seed(grant.hub, job.directory, job.key, epoch, body) else {
                 return Ok(Refused(Denied))
             }
-            let ensured = match template {
-                Some(t) => places.ensure(places.on(class, t), job.key, seed),
-                None => places.ensure(class, job.key, seed),
+            let target = match template {
+                Some(t) => places.on(class, t),
+                None => clone(class),
+            }
+            let mut ensured = places.ensure(target, job.key, seed)
+            if let Error(Conflict) = view ensured {
+                if let Some(expected) = observed {
+                    if let Error(why) = places.remove(class, job.key, expected) {
+                        return Ok(Refused(clone(why)))
+                    }
+                    ensured = places.ensure(target, job.key, seed)
+                }
             }
             match ensured {
                 Ok(Created(reach)) => Ok(Reached(clone(reach))),
@@ -153,14 +178,16 @@ fn send(grant: Grant, _step: Bytes, take job: Job) -> Result[Answer, ()] waits {
                 Error(why) => Ok(Refused(clone(why))),
             }
         },
-        Remove => match places.remove(class, job.key) {
+        Remove(expected) => match places.remove(class, job.key, expected) {
             Ok(()) => Ok(Removed),
             Error(why) => Ok(Refused(clone(why))),
         },
         Upgrade(
+            _,
+            expected,
             template,
             fates,
-        ) => match places.upgrade(places.on(class, template), job.key, fates) {
+        ) => match places.upgrade(places.on(class, template), job.key, expected, fates) {
             Ok(how) => Ok(Moved(clone(how))),
             Error(why) => Ok(Unmoved(clone(why))),
         },
@@ -202,31 +229,43 @@ pub fn run(
 }
 
 /// The fold's body: records the answer through the lifecycle (TEN-3).
-pub fn settle(mut tx: store.Tx, dir: directory.Directory, ack: Ack) -> Result[(), directory.Error] {
-    let Some((id, epoch)) = directory.entry_of(ack.job.key) else {
-        return Ok(())
+pub fn settle(
+    mut tx: store.Tx,
+    w: Worker,
+    dir: directory.Directory,
+    ack: Ack,
+) -> Result[(), directory.Error] {
+    if ack.job.directory != directory.name(dir) {
+        return Error(Name)
     }
-    if let Upgrade(template, _) = ack.job.call {
+    let id = clone(ack.job.key)
+    if let Upgrade(epoch, expected, template, _) = ack.job.call {
         return match ack.answer {
-            Moved(_) => directory.moved(mut tx, dir, id, epoch, template, None),
-            Unmoved(why) => directory.moved(mut tx, dir, id, epoch, template, Some(clone(why))),
+            Moved(_) => directory.moved(mut tx, dir, id, epoch, expected, template, None),
+            Unmoved(
+                why,
+            ) => directory.moved(mut tx, dir, id, epoch, expected, template, Some(clone(why))),
             _ => Ok(()),
         }
     }
+    let Ensure(epoch, _, _, _) = ack.job.call else {
+        return Ok(())
+    }
+    let current = match directory.row(tx, dir, id)? {
+        Some(saved) => lifecycle.wanted(saved.entry) && saved.entry.epoch == epoch,
+        None => false,
+    }
+    if !current {
+        if let Reached(reach) = ack.answer {
+            return stage_removal(mut tx, w, dir, id, reach.place)
+        }
+        return Ok(())
+    }
     let event: lifecycle.Event = match ack.answer {
-        Reached(reach) => match ack.job.call {
-            Ensure(_, _) => Ensured(epoch, clone(reach)),
-            _ => return Ok(()),
-        },
-        Refused(why) => match ack.job.call {
-            Ensure(_, _) => Refused(epoch, clone(why)),
-            _ => return Ok(()),
-        },
+        Reached(reach) => Ensured(epoch, clone(reach)),
+        Refused(why) => Refused(epoch, clone(why)),
         _ => return Ok(()),
     }
-    match directory.apply(mut tx, dir, id, event) {
-        Ok(_) => Ok(()),
-        Error(Lifecycle(Unknown)) => Ok(()),
-        Error(take other) => Error(take other),
-    }
+    let _ = directory.apply(mut tx, dir, id, event)?
+    Ok(())
 }

@@ -17,7 +17,7 @@ pub type Event: codec + send =
     | Remove
 
 /// What the transaction that applied the event schedules (TEN-4).
-pub type Effect: codec + key + send = Nothing | Ensure(u32) | Remove(u32)
+pub type Effect: codec + key + send = Nothing | Ensure(u32) | Remove(places.PlaceKey)
 
 pub type Invalid: codec + key + send = Exists | Unknown | NotActive | NotSuspended | Epochs
 
@@ -138,7 +138,10 @@ pub fn step(take prior: Option[Entry], event: Event) -> Result[Step, Invalid] {
                     reach: None,
                     refused: clone(entry.refused),
                 ),
-                effect: Remove(entry.epoch),
+                effect: match view entry.reach {
+                    Some(reach) => Remove(clone(reach.place)),
+                    None => Nothing,
+                },
             ))
         },
     }

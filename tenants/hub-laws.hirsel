@@ -1,12 +1,5 @@
 // The Hub laws: a real `Places` grant, served by the test run's harness, and the jobs
 // driven as Runner steps in a hosted place.
-fn child_key(tenant_name: Bytes, session: Bytes, epoch: u32) -> Bytes {
-    let mut parts: List[Bytes] = list.new()
-    list.push(mut parts, clone(tenant_name))
-    list.push(mut parts, clone(session))
-    directory.key(keys.join(parts), epoch)
-}
-
 fn session_id(tenant_name: Bytes, session: Bytes) -> Bytes {
     let mut parts: List[Bytes] = list.new()
     list.push(mut parts, clone(tenant_name))
@@ -41,23 +34,21 @@ fn a_places_narrowed_to_one_tenant_is_denied_the_keys_of_another(
     let mut lead: List[Bytes] = list.new()
     list.push(mut lead, b"ab")
     let own = places.within(p, keys.prefix(lead))
-    let other = child_key(b"abc", b"s", 1)
-    let theirs = match places.ensure(p, other, b"seed") {
-        Ok(Created(_)) => true,
-        _ => false
+    let other = session_id(b"abc", b"s")
+    let Ok(Created(theirs)) = places.ensure(p, other, b"seed") else {
+        return Error("the wide grant did not create the other tenant's child")
     }
-    require(theirs, "the wide grant did not create the other tenant's child")?
     let denied = match places.ensure(own, other, b"seed") {
         Error(Denied) => true,
         _ => false
     }
     require(denied, "ensure outside the narrowing was not Denied")?
-    let kept = match places.remove(own, other) {
+    let kept = match places.remove(own, other, theirs.place) {
         Error(Denied) => true,
         _ => false
     }
     require(kept, "remove outside the narrowing was not Denied")?
-    let mine = child_key(b"ab", b"s", 1)
+    let mine = session_id(b"ab", b"s")
     let made = match places.ensure(own, mine, b"seed") {
         Ok(Created(_)) => true,
         _ => false
@@ -98,7 +89,7 @@ fn a_fixed_class_refuses_every_open_class_operation(p: places.Places) -> Result[
         fail("a template could not be named")
     }
     let on = places.on(p, template)
-    let key = child_key(b"t", b"s", 1)
+    let key = session_id(b"t", b"s")
     let refused_ensure = match places.ensure(on, key, b"seed") {
         Error(Denied) => true,
         _ => false
@@ -109,17 +100,20 @@ fn a_fixed_class_refuses_every_open_class_operation(p: places.Places) -> Result[
         _ => false
     }
     require(listed, "list through `on` of a fixed class was not Denied")?
-    let moved = match places.upgrade(on, key, places.Fates(all: None, entries: list.new())) {
+    let Ok(Created(known)) = places.ensure(p, key, b"seed") else {
+        return Error("the wide grant did not create the child")
+    }
+    let moved = match places.upgrade(
+        on,
+        key,
+        known.place,
+        places.Fates(all: None, entries: list.new()),
+    ) {
         Error(Denied) => true,
         _ => false
     }
     require(moved, "upgrade through `on` of a fixed class was not Denied")?
-    let made = match places.ensure(p, key, b"seed") {
-        Ok(Created(_)) => true,
-        _ => false
-    }
-    require(made, "the wide grant did not create the child")?
-    let refused_remove = match places.remove(on, key) {
+    let refused_remove = match places.remove(on, key, known.place) {
         Error(Denied) => true,
         _ => false
     }
@@ -131,6 +125,14 @@ type Hub: shareable + send {
     triggers: runner.triggers.Tables,
     steps: runner.steps.Tables,
     sessions: directory.Directory
+}
+
+fn sessions(mut d: store.Declare) -> Result[directory.Directory, store.Error] {
+    match directory.declare(mut d, "sessions") {
+        Ok(take dir) => Ok(take dir),
+        Error(Store(take error)) => Error(take error),
+        Error(_) => fail("the directory name was refused"),
+    }
 }
 
 fn hub_schema(mut d: store.Declare) -> Result[Hub, store.Error] {
@@ -168,7 +170,7 @@ fn hub_mint(link: HubLink, _h: Hub, ctx: runner.TriggerContext) -> Result[HubSee
 }
 
 fn hub_fold(mut tx: store.Tx, h: Hub, ack: effects.Ack) -> Result[(), ()] {
-    effects.settle(mut tx, h.sessions, ack) ?=> |_| ()
+    effects.settle(mut tx, hub_jobs(h.steps), h.sessions, ack) ?=> |_| ()
     Ok(())
 }
 
@@ -389,7 +391,7 @@ fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(
     let mac = result.unwrap(secret.seal(b"hub secret of the law", "mac"))
     let a = session_id(b"ab", b"s")
     let b = session_id(b"abc", b"s")
-    let orphan = child_key(b"abc", b"t", 1)
+    let orphan = session_id(b"abc", b"t")
     let mut db = store.open(tasks, dir, c, r, hub_settings())?
     let h = store.bind_declaration(mut db, Migrate, hub_schema)?
     let added = store.run(
@@ -404,7 +406,7 @@ fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(
     )
     hub_committed(mut db, take added)
     let mut held_before: List[Bytes] = list.new()
-    list.push(mut held_before, directory.key(b, 1))
+    list.push(mut held_before, clone(b))
     list.push(mut held_before, (clone(orphan) : Bytes))
     for key in held_before {
         let Ok(Created(_)) = places.ensure(p, key, b"seed") else {
@@ -415,7 +417,17 @@ fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(
     let Ok(children) = reconcile.census(grant, "sessions") else {
         fail("the census was refused")
     }
-    let inputs: (Hub, List[Bytes]) = (clone(h), take children)
+    let mut prior_b: Option[places.PlaceKey] = None
+    let mut orphan_place: Option[places.PlaceKey] = None
+    for item in children {
+        if item.key == b {
+            prior_b = Some(clone(item.reach.place))
+        }
+        if item.key == orphan {
+            orphan_place = Some(clone(item.reach.place))
+        }
+    }
+    let inputs: (Hub, List[places.Child]) = (clone(h), take children)
     let staged = store.run(
         mut db,
         None,
@@ -426,15 +438,16 @@ fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(
     )
     let drift = hub_committed(mut db, take staged)
     let mut expected: List[reconcile.Drift] = list.new()
-    list.push(mut expected, Missing(clone(a), 1))
-    list.push(mut expected, Unwanted(clone(orphan)))
+    list.push(mut expected, Missing(clone(a), 1, None))
+    list.push(mut expected, Missing(clone(b), 1, clone(prior_b)))
+    list.push(mut expected, Unwanted(clone(orphan), option.unwrap(take orphan_place)))
     if drift != expected {
         fail("the round did not name the missing child and the orphan")
     }
     store.close(take db)?
     let hosted = start_hub(dir, c, r, tasks, n, p, mac, h.steps, trace_sink)
     let HubRun(stop: take stop, finished: take completed, run: take run) = take hosted
-    for _ in 0u64 .. 2u64 {
+    for _ in 0u64 .. 3u64 {
         match channel.receive_until(
             completed,
             At(c, std.clock.deadline_after_ms(host.mono_ns(c), 8000)),
@@ -458,9 +471,14 @@ fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(
     let Ok(listed) = places.list(p, None, 64) else {
         fail("the class could not be listed after the round")
     }
+    for item in listed {
+        if item.key == b && prior_b == Some(clone(item.reach.place)) {
+            fail("repair retained a child seeded for a different membership")
+        }
+    }
     let mut wanted: List[Bytes] = list.new()
-    list.push(mut wanted, directory.key(a, 1))
-    list.push(mut wanted, directory.key(b, 1))
+    list.push(mut wanted, clone(a))
+    list.push(mut wanted, clone(b))
     std.list.sort(
         mut wanted,
         fn(x: Bytes, y: Bytes) -> Order {
@@ -472,7 +490,7 @@ fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(
     }
     let mut reached: Option[places.Reach] = None
     for held in listed {
-        if held.key == directory.key(a, 1) {
+        if held.key == clone(a) {
             reached = Some(clone(held.reach))
         }
     }
@@ -595,8 +613,18 @@ fn release() -> places.Fates {
     places.Fates(all: Some(Release), entries: list.new())
 }
 
+fn modeled_child(key: Bytes) -> places.Child {
+    let mut name = string.new()
+    std.hex.encode(mut name, key)
+    places.Child(key: clone(key), reach: model_reach(name))
+}
+
 fn move_job(key: Bytes, to: places.Template) -> effects.Job {
-    effects.Job(directory: "sessions", key: clone(key), call: Upgrade(clone(to), release()))
+    effects.Job(
+        directory: "sessions",
+        key: clone(key),
+        call: Upgrade(1u32, clone(modeled_child(key).reach.place), clone(to), release()),
+    )
 }
 
 fn settle_in(mut db: store.Db, h: Hub, ack: effects.Ack) waits {
@@ -606,7 +634,7 @@ fn settle_in(mut db: store.Db, h: Hub, ack: effects.Ack) waits {
         None,
         inputs,
         fn(mut tx, t) -> Result[(), directory.Error] {
-            effects.settle(mut tx, t.0.sessions, t.1)
+            effects.settle(mut tx, hub_jobs(t.0.steps), t.0.sessions, t.1)
         },
     )
     hub_committed(mut db, take settled)
@@ -626,7 +654,11 @@ fn row_in(mut db: store.Db, h: Hub, id: Bytes) -> directory.Row waits {
 }
 
 fn step_in(mut db: store.Db, h: Hub, page: List[Bytes], to: places.Template) -> rollout.Step waits {
-    let inputs: (Hub, List[Bytes], places.Template) = (clone(h), clone(page), clone(to))
+    let mut children: List[places.Child] = list.new()
+    for key in page {
+        list.push(mut children, modeled_child(key))
+    }
+    let inputs: (Hub, List[places.Child], places.Template) = (clone(h), take children, clone(to))
     let stepped = store.run(
         mut db,
         None,
@@ -661,6 +693,12 @@ fn hub_with(mut db: store.Db, ids: List[Bytes], on: places.Template) -> Hub wait
         fn(mut tx, t) -> Result[(), directory.Error] {
             for id in t.1 {
                 let _ = directory.add(mut tx, t.0.sessions, id, b"seed", Some(clone(t.2)))?
+                let _ = directory.apply(
+                    mut tx,
+                    t.0.sessions,
+                    id,
+                    Ensured(1u32, clone(modeled_child(id).reach)),
+                )?
             }
             Ok(())
         },
@@ -704,9 +742,9 @@ fn a_rollout_moves_every_child_but_a_refused_one_and_returns_its_refusal(
     list.push(mut ids, clone(c))
     let mut db = memory_db(r)
     let h = hub_with(mut db, ids, old)
-    let mut class = OpenClass(children: list.new(), held: directory.key(c, 1))
+    let mut class = OpenClass(children: list.new(), held: clone(c))
     for id in ids {
-        list.push(mut class.children, Running(key: directory.key(id, 1), on: 1u8))
+        list.push(mut class.children, Running(key: clone(id), on: 1u8))
     }
     let mut last: List[(Bytes, places.MoveRefused)] = list.new()
     let mut rounds = 0u64
@@ -754,7 +792,7 @@ fn a_rollout_moves_every_child_but_a_refused_one_and_returns_its_refusal(
     require(recorded, "the refused child's row does not hold its Unsettled refusal")?
     let (remaining, _) = listed_on(class, 1u8, None, 64u64)
     let mut only_c: List[Bytes] = list.new()
-    list.push(mut only_c, directory.key(c, 1))
+    list.push(mut only_c, clone(c))
     require(remaining == only_c, "list(on(p, old)) holds a child other than the refused one")?
     require(
         list.len(last) == 1 && last[0].0 == c && unsettled(last[0].1),
@@ -773,7 +811,7 @@ fn a_move_cut_before_its_row_write_settles_once_on_retry(r: Random) -> Result[()
     list.push(mut ids, clone(a))
     let mut db = memory_db(r)
     let h = hub_with(mut db, ids, old)
-    let key = directory.key(a, 1)
+    let key = clone(a)
     let mut class = OpenClass(children: list.new(), held: b"")
     list.push(mut class.children, Running(key: clone(key), on: 1u8))
     let (page, _) = listed_on(class, 1u8, None, 64u64)
@@ -793,7 +831,7 @@ fn a_move_cut_before_its_row_write_settles_once_on_retry(r: Random) -> Result[()
         None,
         inputs,
         fn(mut tx, t) -> Result[(), ()] {
-            let _ = effects.settle(mut tx, t.0.sessions, t.1)
+            let _ = effects.settle(mut tx, hub_jobs(t.0.steps), t.0.sessions, t.1)
             Error(())
         },
     )

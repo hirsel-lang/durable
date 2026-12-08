@@ -32,14 +32,6 @@ pub fn prefix(parts: List[Bytes]) -> Bytes {
     encode(parts)
 }
 
-/// `key` followed by one more component.
-pkg fn extend(key: Bytes, part: Bytes) -> Bytes {
-    let mut out: Bytes = list.with_capacity(list.len(key) + list.len(part) + 2)
-    list.append(mut out, key)
-    put(mut out, part)
-    take out
-}
-
 /// The components of `key`, or `None` for bytes `join` does not write.
 pub fn split(key: Bytes) -> Option[List[Bytes]] {
     let mut parts: List[Bytes] = list.new()

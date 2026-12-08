@@ -2,7 +2,7 @@
 // entry reads one page of `places.list(places.on(p, old))`, one transaction stages an
 // `upgrade` job for each child of the page, and each job answers through `effects.settle`.
 pub type Page: codec + send {
-    children: List[Bytes],
+    children: List[places.Child],
     next: Option[places.PlaceKey]
 }
 
@@ -28,16 +28,12 @@ pub fn page(
     }
     let listed = places.list(places.on(class, old), after, PAGE)?
     let n = list.len(listed)
-    let mut children: List[Bytes] = list.with_capacity(n)
-    for held in listed {
-        list.push(mut children, clone(held.key))
-    }
     let next: Option[places.PlaceKey] = if n < int.widen(PAGE) {
         None
     } else {
         Some(clone(listed[n - 1].reach.place))
     }
-    Ok(Page(children: take children, next: take next))
+    Ok(Page(children: take listed, next: take next))
 }
 
 /// Stages a move to `template` of each child of `children` whose entry is wanted at the
@@ -47,20 +43,21 @@ pub fn step(
     mut tx: store.Tx,
     w: effects.Worker,
     dir: directory.Directory,
-    children: List[Bytes],
+    children: List[places.Child],
     template: places.Template,
     fates: places.Fates,
 ) -> Result[Step, directory.Error] {
     let mut staged: List[Bytes] = list.new()
     let mut refused: List[(Bytes, places.MoveRefused)] = list.new()
-    for key in children {
-        let Some((id, epoch)) = directory.entry_of(key) else {
-            continue
-        }
+    for child in children {
+        let id = clone(child.key)
         let Some(saved) = directory.row(tx, dir, id)? else {
             continue
         }
-        if saved.entry.epoch != epoch
+        let Some(reach) = view saved.entry.reach else {
+            continue
+        }
+        if reach.place != child.reach.place
             || !lifecycle.wanted(saved.entry)
             || saved.template == Some(clone(template)) {
             continue
@@ -71,8 +68,8 @@ pub fn step(
                 continue
             }
         }
-        effects.stage_move(mut tx, w, dir, key, template, fates)?
-        list.push(mut staged, clone(key))
+        effects.stage_move(mut tx, w, dir, id, saved.entry.epoch, reach.place, template, fates)?
+        list.push(mut staged, clone(id))
     }
     Ok(Step(staged: take staged, refused: take refused))
 }
@@ -93,5 +90,8 @@ pub fn upgrade(
     if !lifecycle.wanted(saved.entry) {
         return Error(Lifecycle(NotActive))
     }
-    effects.stage_move(mut tx, w, dir, directory.key(id, saved.entry.epoch), template, fates)
+    let Some(reach) = view saved.entry.reach else {
+        return Error(Lifecycle(NotActive))
+    }
+    effects.stage_move(mut tx, w, dir, id, saved.entry.epoch, reach.place, template, fates)
 }

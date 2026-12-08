@@ -1,50 +1,56 @@
 // TEN-5. Drift between one directory and the listing of its class.
-pub type Drift: codec + key + send = Missing(Bytes, u32) | Unwanted(Bytes)
+pub type Drift: codec + key + send =
+    Missing(Bytes, u32, Option[places.PlaceKey])
+    | Unwanted(Bytes, places.PlaceKey)
 
 /// `rows` is every entry by id, `children` every registered key of the class. The
 /// answer names each intended child that is not listed and each listed key that is not
 /// intended, ids first and then keys, each ascending.
-pub fn plan(rows: List[(Bytes, lifecycle.Entry)], children: List[Bytes]) -> List[Drift] {
-    let mut intended: Map[Bytes, (Bytes, u32)] = map.new()
-    for row in rows {
-        if lifecycle.wanted(row.1) {
-            map.insert(mut intended, directory.key(row.0, row.1.epoch), (clone(row.0), row.1.epoch))
-        }
-    }
-    let mut unwanted: List[Bytes] = list.new()
+pub fn plan(rows: List[(Bytes, lifecycle.Entry)], children: List[places.Child]) -> List[Drift] {
+    let mut listed: Map[Bytes, places.PlaceKey] = map.new()
     for child in children {
-        match map.remove(mut intended, child) {
-            Some(_) => {},
-            None => list.push(mut unwanted, clone(child)),
-        }
+        map.insert(mut listed, clone(child.key), clone(child.reach.place))
     }
-    let mut missing: List[(Bytes, u32)] = list.new()
-    for row in rows {
-        if lifecycle.wanted(row.1) {
-            if let Some(_) = map.get(intended, directory.key(row.0, row.1.epoch)) {
-                list.push(mut missing, (clone(row.0), row.1.epoch))
+    let mut missing: List[(Bytes, u32, Option[places.PlaceKey])] = list.new()
+    for (id, entry) in rows {
+        if lifecycle.wanted(entry) {
+            let observed = map.remove(mut listed, id)
+            if let Some(reach) = view entry.reach {
+                if observed == Some(clone(reach.place)) {
+                    continue
+                }
             }
+            list.push(mut missing, (clone(id), entry.epoch, take observed))
         }
     }
     std.list.sort(
         mut missing,
-        fn(a: (Bytes, u32), b: (Bytes, u32)) -> Order {
+        fn(
+            a: (Bytes, u32, Option[places.PlaceKey]),
+            b: (Bytes, u32, Option[places.PlaceKey]),
+        ) -> Order {
             list.compare_bytes(a.0, b.0)
         },
     )
+    let mut unwanted: List[(Bytes, places.PlaceKey)] = list.new()
+    for child in children {
+        if let Some(_) = map.get(listed, child.key) {
+            list.push(mut unwanted, (clone(child.key), clone(child.reach.place)))
+        }
+    }
     std.list.sort(
         mut unwanted,
-        fn(a: Bytes, b: Bytes) -> Order {
-            list.compare_bytes(a, b)
+        fn(a: (Bytes, places.PlaceKey), b: (Bytes, places.PlaceKey)) -> Order {
+            list.compare_bytes(a.0, b.0)
         },
     )
     std.list.dedup(mut unwanted)
     let mut out: List[Drift] = list.with_capacity(list.len(missing) + list.len(unwanted))
     for m in missing {
-        list.push(mut out, Missing(clone(m.0), m.1))
+        list.push(mut out, Missing(clone(m.0), m.1, clone(m.2)))
     }
-    for key in unwanted {
-        list.push(mut out, Unwanted(clone(key)))
+    for (key, expected) in unwanted {
+        list.push(mut out, Unwanted(clone(key), clone(expected)))
     }
     take out
 }
@@ -56,17 +62,17 @@ const PAGE: u32 = 256
 pub fn census(
     grant: effects.Grant,
     take directory: String,
-) -> Result[List[Bytes], places.Refused] waits {
+) -> Result[List[places.Child], places.Refused] waits {
     let Some(class) = map.get(grant.classes, directory) else {
         return Error(Denied)
     }
-    let mut out: List[Bytes] = list.new()
+    let mut out: List[places.Child] = list.new()
     let mut after: Option[places.PlaceKey] = None
     loop {
         let page = places.list(class, after, PAGE)?
         let n = list.len(page)
         for child in page {
-            list.push(mut out, clone(child.key))
+            list.push(mut out, clone(child))
         }
         if n < int.widen(PAGE) {
             return Ok(take out)
@@ -80,7 +86,7 @@ pub fn repair(
     mut tx: store.Tx,
     w: effects.Worker,
     dir: directory.Directory,
-    children: List[Bytes],
+    children: List[places.Child],
 ) -> Result[List[Drift], directory.Error] {
     let mut rows: List[(Bytes, lifecycle.Entry)] = list.new()
     for (id, saved) in directory.entries(tx, dir)? {
@@ -89,8 +95,12 @@ pub fn repair(
     let drift = plan(rows, children)
     for d in drift {
         match d {
-            Missing(id, epoch) => effects.stage(mut tx, w, dir, id, Ensure(epoch))?,
-            Unwanted(key) => effects.stage_removal(mut tx, w, dir, key)?,
+            Missing(
+                id,
+                epoch,
+                observed,
+            ) => effects.stage_ensure(mut tx, w, dir, id, epoch, observed)?,
+            Unwanted(key, expected) => effects.stage_removal(mut tx, w, dir, key, expected)?,
         }
     }
     Ok(take drift)

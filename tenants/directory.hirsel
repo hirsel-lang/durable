@@ -73,25 +73,6 @@ pub fn name(dir: Directory) -> String {
     clone(dir.name)
 }
 
-/// The class key of entry `id` at `epoch`: the id and one more component, the epoch as
-/// four bytes, most significant first.
-pub fn key(id: Bytes, epoch: u32) -> Bytes {
-    let mut part: Bytes = list.with_capacity(4)
-    list.put_word_be(mut part, epoch)
-    keys.extend(id, part)
-}
-
-/// The id and epoch a class key names, or `None` for a key `key` does not write.
-pub fn entry_of(class_key: Bytes) -> Option[(Bytes, u32)] {
-    let mut parts = keys.split(class_key)?
-    let last = list.pop(mut parts)?
-    if list.len(last) != 4 || list.len(parts) == 0 {
-        return None
-    }
-    let epoch: u32 = list.word_be(last, 0)
-    Some((keys.join(parts), epoch))
-}
-
 pub fn row(tx: store.Tx, dir: Directory, id: Bytes) -> Result[Option[Row], Error] {
     Ok(store.fetch(tx, dir.rows, id) ?=> Store)
 }
@@ -173,13 +154,19 @@ pkg fn moved(
     dir: Directory,
     id: Bytes,
     epoch: u32,
+    expected: places.PlaceKey,
     template: places.Template,
     answer: Option[places.MoveRefused],
 ) -> Result[(), Error] {
     let Some(saved) = row(tx, dir, id)? else {
         return Ok(())
     }
-    if saved.entry.epoch != epoch || !lifecycle.wanted(saved.entry) {
+    let Some(held_reach) = view saved.entry.reach else {
+        return Ok(())
+    }
+    if held_reach.place != expected
+        || saved.entry.epoch != epoch
+        || !lifecycle.wanted(saved.entry) {
         return Ok(())
     }
     let (held, unmoved): (Option[places.Template], Option[Unmoved]) = match answer {
