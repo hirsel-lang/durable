@@ -72,15 +72,15 @@ type Hash: codec {
 }
 
 /// bug: a call through `places.on` reaches a fixed class's catalog and registers or removes a child, or `publish` on a fixed class compiles or answers another refusal.
-/// oracle: launch.md "Open classes", by hand: on a fixed class's grant `publish` answers `Denied("the class is not open")` and every operation through `on` answers `Denied`.
+/// oracle: launch.md "Published classes", by hand: on a Pinned class's grant `publish` answers `Denied("the class pins its code")` and every operation through `on` answers `Denied`.
 @test
 fn a_fixed_class_refuses_every_open_class_operation(p: places.Places) -> Result[(), String] waits {
     let tree = places.Tree(package: ".", grants: list.new(), files: list.new())
     let closed = match places.publish(p, tree) {
-        Error(Denied(why)) => why == "the class is not open",
+        Error(Denied(why)) => why == "the class pins its code",
         _ => false
     }
-    require(closed, "publish on a fixed class was not Denied as not open")?
+    require(closed, "publish on a fixed class was not Denied as pinning its code")?
     let mut image: Bytes = list.new()
     let shape: std.codec.Codec[Hash] = std.codec.of()
     let _ = std.codec.encode(shape, mut image, Hash(hash: b"0123456789abcdef0123456789abcdef"))
@@ -535,7 +535,7 @@ fn template_named(tag: u8) -> places.Template {
     take template
 }
 
-// The open class by hand (launch.md "Open classes"): each registered key and the tag of
+// The open class by hand (launch.md "Published classes"): each registered key and the tag of
 // the template its child runs, and the one key whose held runs have no fate.
 type Running {
     key: Bytes,
@@ -724,7 +724,7 @@ fn unsettled(why: places.MoveRefused) -> bool {
 }
 
 /// bug: A rollout leaves a moved child's row naming the template it left, so the Hub ensures or moves it on the wrong template, or it records a refused child as moved, or asks the refused child again on every step without returning why.
-/// oracle: launch.md "Open classes" (`upgrade`'s table) and TEN-8, on a hand-built class: A, B and C run `old`, C's held runs have no fate. After steps until one stages nothing, A's and B's rows name `new`, `list(on(p, old))` holds only C, C's row names `old` with the `Unsettled` refusal, and the last step returns it.
+/// oracle: launch.md "Published classes" (`upgrade`'s table) and TEN-8, on a hand-built class: A, B and C run `old`, C's held runs have no fate. After steps until one stages nothing, A's and B's rows name `new`, `list(on(p, old))` holds only C, C's row names `old` with the `Unsettled` refusal, and the last step returns it.
 @test
 fn a_rollout_moves_every_child_but_a_refused_one_and_returns_its_refusal(
     r: Random,
