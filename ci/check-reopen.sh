@@ -10,7 +10,9 @@ new_pack=$4
 read -r _ _ old_root < "$old_pack"
 read -r new_id new_version new_root < "$new_pack"
 test "$new_id" = hirsel.ai/auth@3
-test "$new_version" = 3.0.0
+auth_version=$(sed -n 's/^    version: "\(.*\)",$/\1/p' auth/hirsel.hcfg)
+test -n "$auth_version"
+test "$new_version" = "$auth_version"
 [[ $old_root =~ ^sha256:[0-9a-f]{64}$ ]]
 [[ $new_root =~ ^sha256:[0-9a-f]{64}$ ]]
 
