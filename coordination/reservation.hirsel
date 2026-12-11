@@ -12,8 +12,10 @@ pub type Command: codec + key + send {
 pub type Error = Store(store.Error) | Protocol(reservation.Error) | Unauthorized
 
 pub fn declare_tables(mut d: store.Declare) -> Result[Tables, store.Error] {
-    let codec: std.codec.Codec[reservation.Row] = std.codec.of()
-    let rows = store.declare_table(mut d, "pending_reservations", std.codec.key_bytes(), codec)?
+    let rows: store.TableDecl[
+        Bytes,
+        reservation.Row,
+    ] = store.declare_table(mut d, "pending_reservations")?
     Ok(Tables(rows: store.finish(mut d, take rows)?))
 }
 
@@ -98,19 +100,9 @@ pub opaque type Orders: shareable + send {
 }
 
 pub fn declare_orders(mut d: store.Declare) -> Result[Orders, store.Error] {
-    let rows = store.declare_table(
-        mut d,
-        "checkout_orders",
-        std.codec.key_bytes(),
-        (std.codec.of() : std.codec.Codec[Checkout]),
-    )?
+    let rows: store.TableDecl[Bytes, Checkout] = store.declare_table(mut d, "checkout_orders")?
     let orders = store.finish(mut d, take rows)?
-    let requests = store.declare_table(
-        mut d,
-        "checkout_requests",
-        std.codec.key_bytes(),
-        (std.codec.of() : std.codec.Codec[OrderId]),
-    )?
+    let requests: store.TableDecl[Bytes, OrderId] = store.declare_table(mut d, "checkout_requests")?
     Ok(Orders(rows: take orders, requests: store.finish(mut d, take requests)?))
 }
 

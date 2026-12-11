@@ -98,19 +98,12 @@ pub fn declare_tables(
     triggers: runner.triggers.Tables,
     steps: runner.steps.Tables,
 ) -> Result[Tables, store.Error] {
-    let rows = store.declare_table(
-        mut d,
-        "coordination_delivery",
-        std.codec.key_bytes(),
-        (std.codec.of() : std.codec.Codec[Row]),
-    )?
+    let rows: store.TableDecl[Bytes, Row] = store.declare_table(mut d, "coordination_delivery")?
     let work = store.finish(mut d, take rows)?
-    let ns = store.declare_table(
-        mut d,
-        "coordination_writers",
-        std.codec.key_bytes(),
-        (std.codec.of() : std.codec.Codec[store.StoreId]),
-    )?
+    let ns: store.TableDecl[
+        Bytes,
+        store.StoreId,
+    ] = store.declare_table(mut d, "coordination_writers")?
     Ok(Tables(
         rows: take work,
         namespaces: store.finish(mut d, take ns)?,

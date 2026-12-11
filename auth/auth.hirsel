@@ -48,8 +48,7 @@ fn table[V: codec](
     mut d: store.Declare,
     name: String,
 ) -> Result[store.Table[String, V], store.Error] {
-    let value: std.codec.Codec[V] = std.codec.of()
-    let def = store.declare_table(mut d, name, std.codec.key_string(), value)?
+    let def: store.TableDecl[String, V] = store.declare_table(mut d, name)?
     store.finish(mut d, take def)
 }
 

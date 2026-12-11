@@ -7,14 +7,12 @@ type ReceiverTables: shareable + send {
 }
 
 fn receiver_schema(mut d: store.Declare) -> Result[ReceiverTables, store.Error] {
-    let accounts = store.declare_table(
-        mut d,
-        "accounts",
-        std.codec.key_bytes(),
-        (std.codec.of() : std.codec.Codec[reservation.Account]),
-    )?
+    let accounts: store.TableDecl[
+        Bytes,
+        reservation.Account,
+    ] = store.declare_table(mut d, "accounts")?
     let balance = store.finish(mut d, take accounts)?
-    let effects = store.declare_table(mut d, "effects", std.codec.key_bytes(), std.codec.of_u64())?
+    let effects: store.TableDecl[Bytes, u64] = store.declare_table(mut d, "effects")?
     Ok(ReceiverTables(
         accounts: take balance,
         effects: store.finish(mut d, take effects)?,

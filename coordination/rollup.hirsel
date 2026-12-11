@@ -33,9 +33,7 @@ pub fn declare_tables[V: codec](
     mut d: store.Declare,
     name: String,
 ) -> Result[Tables[V], store.Error] {
-    let key: std.codec.Key[(String, u32, Bytes)] = std.codec.key_of()
-    let value: std.codec.Codec[Option[V]] = std.codec.of()
-    let images = store.declare_table(mut d, name, key, value)?
+    let images: store.TableDecl[(String, u32, Bytes), Option[V]] = store.declare_table(mut d, name)?
     Ok(Tables(images: store.finish(mut d, take images)?))
 }
 

@@ -18,20 +18,15 @@ pub opaque type Tables: shareable + send {
 }
 
 pub fn declare_tables(mut d: store.Declare) -> Result[Tables, store.Error] {
-    let key: std.codec.Key[(Bytes, Bytes)] = std.codec.key_of()
-    let staged = store.declare_table(
-        mut d,
-        "outbox_producer",
-        key,
-        (std.codec.of() : std.codec.Codec[State]),
-    )?
+    let staged: store.TableDecl[
+        (Bytes, Bytes),
+        State,
+    ] = store.declare_table(mut d, "outbox_producer")?
     let producer = store.finish(mut d, take staged)?
-    let sink = store.declare_table(
-        mut d,
-        "outbox_sink",
-        key,
-        (std.codec.of() : std.codec.Codec[delivery.Publication]),
-    )?
+    let sink: store.TableDecl[
+        (Bytes, Bytes),
+        delivery.Publication,
+    ] = store.declare_table(mut d, "outbox_sink")?
     Ok(Tables(producer: take producer, sink: store.finish(mut d, take sink)?))
 }
 

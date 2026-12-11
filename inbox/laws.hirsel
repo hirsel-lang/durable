@@ -5,7 +5,7 @@ type Handles: shareable + send {
 }
 
 fn schema(mut d: store.Declare) -> Result[Handles, store.Error] {
-    let table = store.declare_table(mut d, "counts", std.codec.key_bytes(), std.codec.of_u64())?
+    let table: store.TableDecl[Bytes, u64] = store.declare_table(mut d, "counts")?
     let rows = store.finish(mut d, take table)?
     let pending = runner.triggers.declare_tables(mut d)?
     let steps = runner.steps.declare_tables(mut d, clone(pending))?

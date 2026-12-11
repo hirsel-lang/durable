@@ -32,12 +32,7 @@ fn committed[R, E](
 }
 
 fn rows(mut d: store.Declare) -> Result[store.Table[Bytes, u64], store.Error] {
-    let declared = store.declare_table(
-        mut d,
-        "statement",
-        std.codec.key_bytes(),
-        std.codec.of_u64(),
-    )?
+    let declared: store.TableDecl[Bytes, u64] = store.declare_table(mut d, "statement")?
     store.finish(mut d, take declared)
 }
 

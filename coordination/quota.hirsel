@@ -6,20 +6,15 @@ pub opaque type Tables: shareable + send {
 }
 
 pub fn declare_tables(mut d: store.Declare) -> Result[Tables, store.Error] {
-    let key: std.codec.Key[(Bytes, Bytes, Bytes)] = std.codec.key_of()
-    let pools = store.declare_table(
-        mut d,
-        "quota_pools",
-        key,
-        (std.codec.of() : std.codec.Codec[reservation.quota.Pool]),
-    )?
+    let pools: store.TableDecl[
+        (Bytes, Bytes, Bytes),
+        reservation.quota.Pool,
+    ] = store.declare_table(mut d, "quota_pools")?
     let handles = store.finish(mut d, take pools)?
-    let rows = store.declare_table(
-        mut d,
-        "quota_reservations",
-        std.codec.key_bytes(),
-        (std.codec.of() : std.codec.Codec[reservation.quota.Row]),
-    )?
+    let rows: store.TableDecl[
+        Bytes,
+        reservation.quota.Row,
+    ] = store.declare_table(mut d, "quota_reservations")?
     Ok(Tables(pools: take handles, reservations: store.finish(mut d, take rows)?))
 }
 

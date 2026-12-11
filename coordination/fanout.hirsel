@@ -28,19 +28,15 @@ pub opaque type Tables: shareable + send {
 }
 
 pub fn declare_tables(mut d: store.Declare) -> Result[Tables, store.Error] {
-    let messages = store.declare_table(
-        mut d,
-        "fanout_messages",
-        (std.codec.key_of() : std.codec.Key[(Bytes, Bytes)]),
-        (std.codec.of() : std.codec.Codec[Message]),
-    )?
+    let messages: store.TableDecl[
+        (Bytes, Bytes),
+        Message,
+    ] = store.declare_table(mut d, "fanout_messages")?
     let frozen = store.finish(mut d, take messages)?
-    let receipts = store.declare_table(
-        mut d,
-        "fanout_receipts",
-        (std.codec.key_of() : std.codec.Key[(Bytes, Bytes, Bytes)]),
-        (std.codec.of() : std.codec.Codec[delivery.Proof]),
-    )?
+    let receipts: store.TableDecl[
+        (Bytes, Bytes, Bytes),
+        delivery.Proof,
+    ] = store.declare_table(mut d, "fanout_receipts")?
     Ok(Tables(messages: take frozen, receipts: store.finish(mut d, take receipts)?))
 }
 

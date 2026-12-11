@@ -377,8 +377,7 @@ pub fn declare(mut d: store.Declare) -> Result[Tables, store.Error] {
         refresh: table(mut d, "oauth.refresh")?,
         families: table(mut d, "oauth.families")?,
         due: {
-            let key: std.codec.Key[Due] = std.codec.key_of()
-            let def = store.declare_table(mut d, "oauth.due", key, std.codec.of_unit())?
+            let def: store.TableDecl[Due, ()] = store.declare_table(mut d, "oauth.due")?
             store.finish(mut d, take def)?
         },
     ))
@@ -388,8 +387,7 @@ fn table[V: codec](
     mut d: store.Declare,
     name: String,
 ) -> Result[store.Table[String, V], store.Error] {
-    let value: std.codec.Codec[V] = std.codec.of()
-    let def = store.declare_table(mut d, name, std.codec.key_string(), value)?
+    let def: store.TableDecl[String, V] = store.declare_table(mut d, name)?
     store.finish(mut d, take def)
 }
 
