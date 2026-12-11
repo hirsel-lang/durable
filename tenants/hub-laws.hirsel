@@ -75,7 +75,7 @@ type Hash: codec {
 /// oracle: launch.md "Published classes", by hand: on a Pinned class's grant `publish` answers `Denied("the class pins its code")` and every operation through `on` answers `Denied`.
 @test
 fn a_fixed_class_refuses_every_open_class_operation(p: places.Places) -> Result[(), String] waits {
-    let tree = places.Tree(package: ".", grants: list.new(), files: list.new())
+    let tree = places.Tree(package: ".", grants: list.new(), files: list.new(), assets: None)
     let closed = match places.publish(p, tree) {
         Error(Denied(why)) => why == "the class pins its code",
         _ => false
