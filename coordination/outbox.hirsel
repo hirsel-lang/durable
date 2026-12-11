@@ -1,3 +1,5 @@
+//! Transactional outbox routing for reliable cross-Place message dispatch.
+
 pub type Route: codec + key + send {
     send_to: effect.place.PlaceRef,
     lookup: effect.place.PlaceRef,

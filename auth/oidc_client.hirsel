@@ -1,3 +1,5 @@
+//! OpenID Connect relying-party client flow, ID token verification, and UserInfo.
+
 pub type ClientAuthMode = auth.ClientAuthMode
 
 pub type UserInfoSubject: codec + key + shareable + send =

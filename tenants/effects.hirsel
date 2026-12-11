@@ -1,3 +1,5 @@
+//! Durable Runner effects for ensuring and removing child Places.
+
 // TEN-4. `places.ensure` and `places.remove` as durable Runner steps. A job commits with
 // the entry change that caused it, a granted worker makes the call, and one fenced
 // transaction records the answer.

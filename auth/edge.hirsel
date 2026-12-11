@@ -1,3 +1,5 @@
+//! Edge HTTP authentication middleware, origin checks, and return-to URL validation.
+
 pub type EdgeConfig: shareable + send {
     origin: auth.OriginPolicy,
     return_to: auth.ReturnToPolicy,

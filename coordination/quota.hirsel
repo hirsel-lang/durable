@@ -1,3 +1,5 @@
+//! Durable Store-backed quota pools and bounded resource accounting.
+
 pub opaque type Tables: shareable + send {
     pools: store.Table[(Bytes, Bytes, Bytes), reservation.quota.Pool],
     reservations: store.Table[Bytes, reservation.quota.Row]

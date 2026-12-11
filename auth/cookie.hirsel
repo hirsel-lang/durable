@@ -1,3 +1,5 @@
+//! HTTP cookie naming, security prefixes, and SameSite/Secure attribute builders.
+
 /// Automatic security prefixes or an explicitly configured wire name.
 pub type CookiePrefix: codec + key + send = Auto | Exact
 

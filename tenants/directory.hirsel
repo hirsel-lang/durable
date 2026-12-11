@@ -1,3 +1,5 @@
+//! Named Hub Store directories tracking child Place instances per class.
+
 // TEN-2. One named directory per Place class. Its rows live in the Hub's own Store, in
 // tables named by the directory, so two directories share no row.
 pub opaque type Directory: shareable + send {

@@ -1,8 +1,9 @@
 pkg_v1.Package(
     name: "hirsel.ai/auth",
-    version: "3.6.4",
+    version: "3.6.5",
     min_hirsel: "0.5.0",
     description: Some("Authentication, sessions, and scoped credentials for Hirsel Places."),
+    topics: Some(["auth", "oauth", "oidc", "sessions", "webauthn"]),
     charge: ChargeV1,
     sources: [
         ("auth.hirsel", "auth"),

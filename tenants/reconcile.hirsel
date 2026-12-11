@@ -1,3 +1,5 @@
+//! Drift detection and reconciliation between directory entries and live child Places.
+
 // TEN-5. Drift between one directory and the listing of its class.
 pub type Drift: codec + key + send =
     Missing(Bytes, u32, Option[places.PlaceKey])

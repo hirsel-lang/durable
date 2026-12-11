@@ -1,3 +1,5 @@
+//! Durable multi-target event fanout across Hirsel Places.
+
 pub type Target: codec + key + send {
     id: Bytes,
     send_to: effect.place.PlaceRef,

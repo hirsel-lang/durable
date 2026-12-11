@@ -1,3 +1,5 @@
+//! Authentication, sessions, WebAuthn passkeys, and scoped credentials for Hirsel Places.
+
 // Definite-length CBOR for the "none" attestation profile and its COSE keys.
 fn byte_at(raw: Bytes, mut at: u64) -> Result[u8, Error] {
     if at >= list.len(raw) {

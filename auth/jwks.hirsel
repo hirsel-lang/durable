@@ -1,3 +1,5 @@
+//! JSON Web Key Set fetching, caching, and signature verification.
+
 pub const DEFAULT_REFRESH_EVERY_MS: u64 = 300000
 
 pub const DEFAULT_STALE_MS: u64 = 7200000

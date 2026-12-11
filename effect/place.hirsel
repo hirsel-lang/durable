@@ -1,3 +1,5 @@
+//! Typed cross-Place operation references and durable invocation commands.
+
 pub type PlaceRef: codec + key + send {
     place: String,
     operation: String

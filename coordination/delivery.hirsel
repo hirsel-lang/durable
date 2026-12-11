@@ -1,3 +1,5 @@
+//! Durable keyed delivery operations with host-minted grants and retry semantics.
+
 /// The durable operation carries logical names and exact values. Its grant is
 /// minted afresh by the host when Runner starts an attempt.
 pub type Notice: codec + key + send {

@@ -1,3 +1,5 @@
+//! Length-prefixed composite application key encoding for tenant directories.
+
 // TEN-1. The only builder of a composite application key. Each component is written as
 // its length, an unsigned LEB128 number in its shortest form, followed by its bytes, so
 // one key is a byte prefix of another only when its components lead the other's.

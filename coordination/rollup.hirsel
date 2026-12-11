@@ -1,3 +1,5 @@
+//! Incremental durable aggregation and materialized rollup tables over Store.
+
 pub opaque type Tables[V]: shareable + send {
     images: store.Table[(String, u32, Bytes), Option[V]]
 }

@@ -1,3 +1,5 @@
+//! Durable incoming message delivery, caller verification, and deduplication for Hirsel Places.
+
 pub opaque scoped type Verified {
     caller: View[runner.Caller]
 }

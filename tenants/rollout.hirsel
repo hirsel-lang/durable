@@ -1,3 +1,5 @@
+//! Phased template rollout coordination across open child Place classes.
+
 // TEN-8. Moving the children of an open class from one template to another. A granted
 // entry reads one page of `places.list(places.on(p, old))`, one transaction stages an
 // `upgrade` job for each child of the page, and each job answers through `effects.settle`.

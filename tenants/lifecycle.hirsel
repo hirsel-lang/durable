@@ -1,3 +1,5 @@
+//! Pure child Place lifecycle state machine transitions.
+
 // TEN-3. One pure function over an entry: no clock, no Store.
 pub type State: codec + key + send = Creating | Active | Suspended | Removed
 

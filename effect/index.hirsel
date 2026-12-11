@@ -1,3 +1,5 @@
+//! Processed-message watermark and change-index helpers for durable consumers.
+
 pub type Mark: codec + key + send {
     epoch: u64,
     seq: u64

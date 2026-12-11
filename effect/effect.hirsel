@@ -1,3 +1,5 @@
+//! Keyed durable outside-effect Runner entries with idempotent execution tracking.
+
 /// A granted Runner entry that performs one durable, keyed outside step.
 pub opaque type Op[A] {
     target: runner.triggers.Entry[A]
