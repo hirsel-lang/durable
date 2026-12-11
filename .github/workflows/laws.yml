@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@4c1aaa178ef5ca2d752575631d38dc0d44d7dcda
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@eeeda9776ad1305c35e17d9a0a47b491930e57c1
     with:
       paths: |-
         effect
@@ -42,12 +42,12 @@ jobs:
         done
         # A stored authentication proof is refused.
         bash ci/check-escape.sh "$RUNNER_TEMP/auth.hpkg" "$RUNNER_TEMP/auth.pack"
-        # The packed Auth@3 reopens Auth@1 data.
-        git fetch --depth 1 origin d787618eebab7181e95290a66272016c86f82b4a
-        previous="$RUNNER_TEMP/durable@d787618"
+        # The packed Auth@3 reopens data written by the prior Auth@3 baseline (3.6.3).
+        git fetch --depth 1 origin 2ad452b089a00e6453f2c3db31011a4d2f99999a
+        previous="$RUNNER_TEMP/durable@2ad452b"
         mkdir -p "$previous"
-        git archive d787618 | tar -x -C "$previous"
-        (cd "$previous" && hirsel pack auth --frozen -o "$RUNNER_TEMP/auth@1.hpkg") |
-          tee "$RUNNER_TEMP/auth@1.pack"
-        bash ci/check-reopen.sh "$RUNNER_TEMP/auth@1.hpkg" "$RUNNER_TEMP/auth@1.pack" \
+        git archive 2ad452b089a00e6453f2c3db31011a4d2f99999a | tar -x -C "$previous"
+        (cd "$previous" && hirsel pack auth --frozen -o "$RUNNER_TEMP/auth@3-prev.hpkg") |
+          tee "$RUNNER_TEMP/auth@3-prev.pack"
+        bash ci/check-reopen.sh "$RUNNER_TEMP/auth@3-prev.hpkg" "$RUNNER_TEMP/auth@3-prev.pack" \
           "$RUNNER_TEMP/auth.hpkg" "$RUNNER_TEMP/auth.pack"

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Reopens a Store written by hirsel.ai/auth@1 and reads it with the packed
-# auth@3 archive. The six table names and their codecs must not change.
+# Reopens a Store written by an earlier hirsel.ai/auth@3 release and reads it
+# with the packed auth@3 archive. The six table names and their codecs must not change.
 set -euo pipefail
 
 old_archive=$1
