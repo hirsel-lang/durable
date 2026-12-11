@@ -47,7 +47,7 @@ fn canonical_origin(value: String) -> Result[(String, bool, bool), Error] {
         let mut canonical = string.from(string.slice(lower, 0, span.start - 1))
         if (secure && port != 443) || (!secure && port != 80) {
             string.push(mut canonical, ":")
-            string.push_i64(mut canonical, int.widen(port))
+            string.push(mut canonical, "\((int.widen(port): u64))")
         }
         return Ok((take canonical, secure, loopback))
     }

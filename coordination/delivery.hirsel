@@ -529,7 +529,7 @@ pub fn claim(
                 return Error(())
             }
             let mut text = string.new()
-            std.hex.encode(mut text, key)
+            string.push(mut text, "\(key:x)")
             id = Some(string.into_bytes(take text))
         }
     }

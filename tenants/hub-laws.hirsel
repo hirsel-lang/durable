@@ -613,7 +613,7 @@ fn release() -> places.Fates {
 
 fn modeled_child(key: Bytes) -> places.Child {
     let mut name = string.new()
-    std.hex.encode(mut name, key)
+    string.push(mut name, "\(key:x)")
     places.Child(key: clone(key), reach: model_reach(name))
 }
 

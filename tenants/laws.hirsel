@@ -33,7 +33,7 @@ type Narrowing {
 
 fn show(part: Bytes, mut out: String) {
     for b in part {
-        string.push_u64(mut out, int.widen(b))
+        string.push(mut out, "\((int.widen(b): u64))")
         string.push(mut out, ".")
     }
 }
@@ -349,9 +349,9 @@ fn ops_gen() -> std.prop.Gen[List[Op]] {
         },
         fn(ops: List[Op], mut out: String) {
             for op in ops {
-                string.push_u64(mut out, op.kind)
+                string.push(mut out, "\(op.kind)")
                 string.push(mut out, ":")
-                string.push_u64(mut out, op.which)
+                string.push(mut out, "\(op.which)")
                 string.push(
                     mut out,
                     if op.delivered {

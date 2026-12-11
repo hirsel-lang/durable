@@ -255,9 +255,9 @@ fn check_image(image: rollup.Image[u64], direct: Direct) {
     if image.at.position != direct.pos {
         let mut msg = string.from(image.at.name)
         string.push(mut msg, " projection position ")
-        string.push_u64(mut msg, image.at.position)
+        string.push(mut msg, "\(image.at.position)")
         string.push(mut msg, " expected ")
-        string.push_u64(mut msg, direct.pos)
+        string.push(mut msg, "\(direct.pos)")
         fail(take msg)
     }
     require(

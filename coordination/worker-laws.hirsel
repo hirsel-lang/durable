@@ -227,15 +227,15 @@ fn worker_recovery(
             match outcome {
                 Some(OutOfBytes(need, room)) => {
                     let mut detail = string.from("worker needed ")
-                    string.push_u64(mut detail, need)
+                    string.push(mut detail, "\(need)")
                     string.push(mut detail, " available ")
-                    string.push_u64(mut detail, room)
+                    string.push(mut detail, "\(room)")
                     fail(take detail)
                 },
                 Some(OutOfTime(_)) => fail("worker exceeded steps"),
                 Some(Raised(kind)) => {
                     let mut detail = string.from("worker raised ")
-                    string.push_u64(mut detail, int.widen(kind))
+                    string.push(mut detail, "\((int.widen(kind): u64))")
                     fail(take detail)
                 },
                 Some(Returned(_)) => fail("worker finished without request"),
@@ -261,7 +261,7 @@ fn worker_recovery(
             let mut response = string.from(
                 "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ",
             )
-            string.push_u64(mut response, list.len(body))
+            string.push(mut response, "\(list.len(body))")
             string.push(mut response, "\r\n\r\n")
             let mut bytes_out = string.into_bytes(take response)
             list.append(mut bytes_out, body)

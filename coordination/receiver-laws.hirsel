@@ -531,7 +531,7 @@ fn send_proof(
     let reply = post(net, c, server.addr, "/receive", token, key, op)
     if reply.status != 200 {
         let mut msg = string.from("receiver status ")
-        string.push_u64(mut msg, int.widen(reply.status))
+        string.push(mut msg, "\((int.widen(reply.status): u64))")
         string.push(mut msg, " ")
         string.push(mut msg, result.unwrap(string.from_utf8(clone(reply.detail))))
         fail(take msg)

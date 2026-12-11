@@ -429,7 +429,7 @@ fn keyed_delivery(
     let mut text = string.new()
     std.string.push_lower(mut text, result.unwrap(string.from_utf8(take raw)))
     let mut expected_key = string.from("idempotency-key: \"")
-    std.hex.encode(mut expected_key, key)
+    string.push(mut expected_key, "\(key:x)")
     string.push(mut expected_key, "\"\r\n")
     if !std.string.starts_with(text, "post /replicate http/1.1\r\n")
         || std.string.find(text, 0, expected_key) == None
