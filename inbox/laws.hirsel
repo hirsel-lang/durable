@@ -339,6 +339,7 @@ fn keyed_delivery(
         raw: std.router.builder(),
         app: runner.no_http_app(),
         managed: list.new(),
+        fallback: None,
         http: take http,
         err: budget_log,
         relay: runner.RelayConfig(http_max: 2, sends_max: 2, positions_max: 2, arg_max: 4096),
