@@ -47,46 +47,41 @@ fn start_producer(
     )
     let mut entries = runner.triggers.empty_entries()
     result.unwrap(delivery.allow(mut entries, targets()))
-    let drive = runner.TriggerConfig(
-        entries: take entries,
-        author: store.Caller(issuer: 0, subject: b"supervisor"),
-    )
     let grants: runner.Grants[
         Seed,
         Producer,
         AttemptLink,
     ] = runner.Grants(attempt: Some(take auth), call: None, claim: None, bind: None)
-    let cfg: runner.PlaceConfig[
+    let mut serving: runner.ServingConfig[
         Seed,
         Producer,
         AttemptLink,
         (),
-    ] = runner.PlaceConfig(
-        startup: None,
-        backing: runner.disk_backing(dir),
-        sizes: settings().settings,
-        selection: Reopen,
-        place: code.describe(producer_register),
-        n_place: 4194304,
-        schema: code.describe(producer_schema),
-        session: runner.wire_defaults(65536u64, std.http_origin.native_origin()),
-        max_sessions: 1u64,
-        proxies: list.new(),
-        publisher_bytes: Some(8388608),
-        listen: Network(std.net.localhost(0u16)),
-        net: n,
-        tasks,
-        clock: c,
-        random,
-        telemetry: trace_sink,
-        stop: runner.Stop(lag_ms: 1u64, grace_ms: 2000u64),
-        wire: None,
-        grants: Some(take grants),
-        triggers: Some(take drive),
-        idle: None,
-        http: None,
-        members: None,
+    ] = result.unwrap(runner.anonymous(n, trace_sink))
+    runner.serve_grants(
+        mut serving,
+        take grants,
+        Some(store.Caller(issuer: 0, subject: b"supervisor")),
     )
+    runner.serve_max_sessions(mut serving, 1u64)
+    runner.serve_stop(mut serving, runner.Stop(lag_ms: 1u64, grace_ms: 2000u64))
+    let cfg = result
+        .unwrap(runner.serving_place_config(
+        runner.disk_backing(dir),
+        Reopen,
+        code.describe(producer_register),
+        code.describe(producer_schema),
+        runner.StorePolicy(
+            settings: settings().settings,
+            triggers: take entries,
+            allowance: 4194304,
+        ),
+        Network(std.net.localhost(0u16)),
+        tasks,
+        c,
+        random,
+        take serving,
+    ))
     let Server(stop: take stop, head: take run, ..) = start_place(take cfg)
     ProducerHostRun(stop: take stop, finished: take seen, run: take run)
 }
