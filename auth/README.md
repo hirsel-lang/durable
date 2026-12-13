@@ -304,7 +304,7 @@ The library enforces the rest:
   errors use RFC 6749 §5.2 bodies.
 
 To protect an MCP endpoint, use one issuer string for the authorization server and the
-resource's jwtbind grant, and list the resource's `aud` in `resources`:
+resource's `runner.jwtbind` grant, and list the resource's `aud` in `resources`:
 
 ```hirsel
 type App: send {
@@ -331,7 +331,7 @@ fn oauth_route(req: std.http.Request, arena: Region, mut body: std.http.Responde
     })
 }
 
-fn routes(app: App, take mcp_state: mcp.server.Server, grant: jwtbind.PublicGrant) ->
+fn routes(app: App, take mcp_state: mcp.server.Server, grant: runner.jwtbind.PublicGrant) ->
     std.router.Builder[App] {
     let mut routes: std.router.Builder[App] = std.router.builder()
     result.unwrap(oauth_server.mount(mut routes, app.oauth, oauth_route))
@@ -341,7 +341,7 @@ fn routes(app: App, take mcp_state: mcp.server.Server, grant: jwtbind.PublicGran
 }
 ```
 
-Here `jwtbind.issuer_defaults(issuer, "https://mcp.example/mcp", ...)` builds the grant and
+Here `runner.jwtbind.issuer_defaults(issuer, "https://mcp.example/mcp", ...)` builds the grant and
 the authorization server is configured with the same `issuer` and
 `resources: ["https://mcp.example/mcp"]`. `mount_bearer` lists that issuer as the resource's
-authorization server, and its jwtbind grant accepts the tokens this server mints.
+authorization server, and its `runner.jwtbind` grant accepts the tokens this server mints.

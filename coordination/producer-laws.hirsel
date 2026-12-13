@@ -290,7 +290,15 @@ fn fanout_publication(
     let sink_dir = directory(root)
     let (auth_time, take auth_hand) = provide.clock(0, 1500000)
     let valid = verifier(auth_time)
-    let server = start_receiver(sink_dir, c, r, tasks, net, jwtbind.public_grant(valid), trace_sink)
+    let server = start_receiver(
+        sink_dir,
+        c,
+        r,
+        tasks,
+        net,
+        runner.jwtbind.public_grant(valid),
+        trace_sink,
+    )
     let mut db = store.open(tasks, producer_dir, c, r, settings())?
     let h = store.bind_declaration(mut db, Migrate, producer_schema)?
     act(mut db, h, StageNotice)

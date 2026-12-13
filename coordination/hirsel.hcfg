@@ -1,7 +1,7 @@
 pkg_v1.Package(
     name: "hirsel.ai/coordination",
     version: "1.0.3",
-    min_hirsel: "0.5.2",
+    min_hirsel: "0.6.0",
     description: Some("Durable delivery, reservations, quotas, fanout, and rollups."),
     topics: Some(["durable", "coordination", "outbox", "quotas", "places"]),
     charge: ChargeV1,
@@ -18,7 +18,6 @@ pkg_v1.Package(
         ("reservation", Toolchain(package: "reservation", major: 1, authority: [])),
         ("store", Toolchain(package: "store", major: 1, authority: [])),
         ("runner", Toolchain(package: "runner", major: 1, authority: [])),
-        ("jwtbind", Toolchain(package: "jwtbind", major: 1, authority: [])),
         (
             "effect",
             Path(

@@ -257,7 +257,7 @@ fn checkout_persistence(
     let receiver = directory(root)
     let (auth_time, take auth_hand) = provide.clock(0, 1500000)
     let valid = verifier(auth_time)
-    let g = jwtbind.public_grant(valid)
+    let g = runner.jwtbind.public_grant(valid)
     let server = start_receiver(receiver, c, r, tasks, net, g, trace_sink)
     let epoch = host.wall_ms(c)
     let (time, take hand) = provide.clock(0, epoch)
