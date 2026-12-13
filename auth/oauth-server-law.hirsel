@@ -46,8 +46,7 @@ type OaTables: shareable + send {
 
 fn oa_declare(mut d: store.Declare) -> Result[OaTables, store.Error] {
     let oauth = oauth_server.declare(mut d)?
-    let value: std.codec.Codec[u64] = std.codec.of()
-    let def = store.declare_table(mut d, "law.marks", std.codec.key_string(), value)?
+    let def: store.TableDecl[String, u64] = store.declare_table(mut d, "law.marks")?
     Ok(OaTables(oauth: take oauth, marks: store.finish(mut d, take def)?))
 }
 

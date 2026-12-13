@@ -56,17 +56,10 @@ pub fn declare(mut d: store.Declare, label: String) -> Result[Directory, Error] 
     }
     let mut table = string.from("tenants.")
     string.push(mut table, label)
-    let staged = store.declare_table(
-        mut d,
-        table,
-        std.codec.key_bytes(),
-        (std.codec.of() : std.codec.Codec[Row]),
-    )
-        ?=> Store
+    let staged: store.TableDecl[Bytes, Row] = store.declare_table(mut d, table) ?=> Store
     let rows = store.finish(mut d, take staged) ?=> Store
     string.push(mut table, ".slugs")
-    let aliases = store.declare_table(mut d, table, std.codec.key_string(), std.codec.of_bytes())
-        ?=> Store
+    let aliases: store.TableDecl[String, Bytes] = store.declare_table(mut d, table) ?=> Store
     Ok(Directory(
         name: clone(label),
         rows: take rows,
