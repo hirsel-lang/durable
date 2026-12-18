@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/coordination",
-    version: "1.0.3",
+    version: "1.1.0",
     min_hirsel: "0.5.2",
     description: Some("Ordered commands, delivery, reservations, quotas, fanout, and rollups."),
     topics: Some(["durable", "coordination", "outbox", "quotas", "places"]),
@@ -8,6 +8,8 @@ pkg_v1.Package(
     sources: [
         ("delivery.hirsel", "delivery"),
         ("command.hirsel", "command"),
+        ("command-worker.hirsel", "command"),
+        ("command-receiver.hirsel", "command"),
         ("reservation.hirsel", "coordination.reservation"),
         ("quota.hirsel", "coordination.quota"),
         ("fanout.hirsel", "fanout"),
@@ -59,6 +61,7 @@ pkg_v1.Package(
             ("checkout-laws.hirsel", "laws"),
             ("worker-laws.hirsel", "laws"),
             ("command-laws.hirsel", "laws"),
+            ("command-model.hirsel", "laws"),
         ],
         root_limit: Some(268435456),
         grants: [

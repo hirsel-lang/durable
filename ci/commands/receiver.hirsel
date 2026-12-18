@@ -1,0 +1,464 @@
+type ReceiverTables: shareable + send {
+    commands: coordination.command.Tables,
+    triggers: runner.triggers.Tables,
+    values: store.Table[Bytes, u64]
+}
+
+fn receiver_schema(mut d: store.Declare) -> Result[ReceiverTables, store.Error] {
+    let triggers = runner.triggers.declare_tables(mut d)?
+    Ok(ReceiverTables(
+        commands: coordination.command.declare_tables(mut d, triggers)?,
+        triggers: take triggers,
+        values: business(mut d)?,
+    ))
+}
+
+fn append(
+    mut tx: store.Tx,
+    h: ReceiverTables,
+    n: u64,
+) -> Result[u64, coordination.command.Failure[u64]] {
+    let before = value(tx, h.values, b"digits") ?=> Abort
+    let next = before * 10 + n
+    store.put(mut tx, h.values, b"digits", next) ?=> Abort
+    if n > 9 {
+        return Error(Refuse(n))
+    }
+    Ok(next)
+}
+
+fn swapped(
+    mut tx: store.Tx,
+    h: ReceiverTables,
+    n: u64,
+) -> Result[u64, coordination.command.Failure[u64]] {
+    store.put(mut tx, h.values, b"swapped", n) ?=> Abort
+    Ok(n)
+}
+
+fn annotate(
+    mut tx: store.Tx,
+    h: ReceiverTables,
+    input: Bytes,
+) -> Result[Bytes, coordination.command.Failure[Bytes]] {
+    let count = value(tx, h.values, b"notes") ?=> Abort
+    store.put(mut tx, h.values, b"notes", count + 1) ?=> Abort
+    if input == b"oversize" {
+        return Ok(b"123456789")
+    }
+    if input == b"refusing" {
+        return Error(Refuse(b"123456789"))
+    }
+    if input == b"rejected" {
+        return Error(Refuse(clone(input)))
+    }
+    Ok(clone(input))
+}
+
+fn append_binding(version: u64) -> coordination.command.Binding[ReceiverTables, u64, u64, u64] {
+    result.unwrap(coordination.command.bind(digit(version), code.describe(append), b"append"))
+}
+
+fn notes_binding() -> coordination.command.Binding[ReceiverTables, Bytes, Bytes, Bytes] {
+    result.unwrap(coordination.command.bind(note(), code.describe(annotate), b"note"))
+}
+
+type Grant: send {
+    keys: jwtbind.PublicGrant,
+    route: coordination.command.Route
+}
+
+fn share(g: Grant) -> Grant {
+    Grant(keys: jwtbind.share_public(g.keys), route: clone(g.route))
+}
+
+fn bind_public(
+    g: Grant,
+    token: Bytes,
+) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal] waits {
+    jwtbind.bind_public(g.keys, token)
+}
+
+fn claim(g: Grant, req: runner.ClaimRequest) -> Result[runner.Claimed, ()] {
+    coordination.command.claim(
+        g.keys,
+        req,
+        262144,
+        scoped fn(caller: runner.Caller, request: coordination.command.Request) -> bool {
+            coordination.command.authorized(g.route, caller, request)
+        },
+    )
+}
+
+fn verify(
+    tx: store.Tx,
+    h: ReceiverTables,
+    caller: runner.Caller,
+    wire: coordination.command.Wire,
+) -> Result[(), ()] {
+    coordination.command.verify(tx, h.commands, caller, wire)
+}
+
+fn execute(
+    mut tx: store.Tx,
+    h: ReceiverTables,
+    proof: inbox.Verified,
+    req: coordination.command.Request,
+) -> Result[coordination.command.Answer, ()] {
+    let mode = value(tx, h.values, b"mode") ?=> |_| ()
+    if mode == 3 {
+        return Ok(Rejected(Unsupported))
+    }
+    if req.pin.spec.name == "note" {
+        return Ok(
+            coordination.command.receive(mut tx, h.commands, proof, notes_binding(), h, req)
+                ?=> |_| (),
+        )
+    }
+    if mode == 2 {
+        let changed = result
+            .unwrap(coordination.command.bind(digit(1), code.describe(swapped), b"append"))
+        return Ok(
+            coordination.command.receive(mut tx, h.commands, proof, changed, h, req) ?=> |_| (),
+        )
+    }
+    if req.pin.spec.version == 2 || (req.pin.spec.version == 1 && mode == 0) {
+        return Ok(
+            coordination.command.receive(
+                mut tx,
+                h.commands,
+                proof,
+                append_binding(req.pin.spec.version),
+                h,
+                req,
+            )
+                ?=> |_| (),
+        )
+    }
+    Ok(Rejected(Unsupported))
+}
+
+fn receive(
+    mut tx: store.Tx,
+    h: ReceiverTables,
+    proof: inbox.Verified,
+    take wire: coordination.command.Wire,
+) -> Result[coordination.command.Wire, ()] {
+    let req = coordination.command.request(wire) ?=> |_| ()
+    let answer = execute(mut tx, h, proof, req)?
+    Ok(
+        coordination
+            .command
+            .packet(coordination.command.Reply(request: take req, answer: take answer))
+            ?=> |_| (),
+    )
+}
+
+fn lookup(
+    mut tx: store.Tx,
+    h: ReceiverTables,
+    proof: inbox.Verified,
+    take wire: coordination.command.Wire,
+) -> Result[coordination.command.Wire, ()] {
+    let req = coordination.command.request(wire) ?=> |_| ()
+    let answer = coordination.command.lookup(mut tx, h.commands, proof, req) ?=> |_| ()
+    Ok(
+        coordination
+            .command
+            .packet(coordination.command.Reply(request: take req, answer: take answer))
+            ?=> |_| (),
+    )
+}
+
+fn endpoint(op: String, path: String) -> coordination.delivery.EndpointPolicy {
+    coordination.delivery.EndpointPolicy(
+        op: string.from(op),
+        path: string.from(path),
+        body_max: 16384,
+        arg_max: 262144,
+        deadline_ms: 1000,
+        steps: runner.DEFAULT_STEPS,
+        retention_ms: 1500,
+        keys_max: 256,
+        principal_keys_max: 256,
+        claim_bytes: 524288,
+        claim_steps: runner.DEFAULT_STEPS,
+    )
+}
+
+fn receiver_register(
+    mut reg: runner.Registry[Grant, ReceiverTables],
+) -> Result[(), runner.RegisterError] {
+    runner.use_trigger_tables(
+        mut reg,
+        fn(h: ReceiverTables) -> runner.triggers.Tables {
+            clone(h.triggers)
+        },
+    )
+    coordination.command.endpoint(
+        mut reg,
+        endpoint("receive", "/receive"),
+        code.describe(claim),
+        code.describe(verify),
+        code.describe(receive),
+    )?
+    coordination.command.endpoint(
+        mut reg,
+        endpoint("lookup", "/lookup"),
+        code.describe(claim),
+        code.describe(verify),
+        code.describe(lookup),
+    )
+}
+
+fn mint(seed: Grant, _h: ReceiverTables, _in: ()) -> Result[Grant, Capacity] {
+    Ok(share(seed))
+}
+
+fn http_config() -> std.http.Config {
+    std.http.Config(
+        sockets_max: 2u64,
+        http_max: 2u64,
+        upgrades_max: 0u64,
+        conns_max: 2u64,
+        ip_sockets_max: 2u64,
+        refuse_max: 1u64,
+        refuse_ms: 1000u64,
+        inbox_cap: 8u64,
+        head_max: 8192u64,
+        fields_max: 64u64,
+        pipeline_max: 8192u64,
+        body_inline: 16384u64,
+        body_max: 16384,
+        out_cap: 1024u64,
+        handler_bytes: 1048576u64,
+        first_head_ms: 1000u64,
+        idle_ms: 2000u64,
+        head_ms: 1000u64,
+        body_ms: 1000u64,
+        handler_ms: 2000u64,
+        write_ms: 1000u64,
+        drain_ms: 100u64,
+        linger_ms: 5u64,
+        drain_max: 1024u64,
+        streams_max: 0u64,
+        state_max: 0u64,
+        reads_max: 0u64,
+        heartbeat_ms: 0u64,
+        lease: std.stream.DEFAULT_LEASE,
+    )
+}
+
+fn start_receiver(
+    dir: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    g: Grant,
+    trace_sink: Telemetry,
+) -> Server waits {
+    let grants: runner.Grants[
+        Grant,
+        ReceiverTables,
+        Grant,
+    ] = runner.Grants(
+        attempt: None,
+        call: None,
+        claim: Some(runner.Mint(
+            seed: share(g),
+            mint: mint,
+            mint_bytes: 524288,
+            mint_steps: runner.DEFAULT_STEPS,
+        )),
+        bind: Some(runner.Mint(
+            seed: share(g),
+            mint: mint,
+            mint_bytes: 524288,
+            mint_steps: runner.DEFAULT_STEPS,
+        )),
+    )
+    let mut sizes = settings().settings
+    // Each open keyed claim reserves enough resident pages for its terminal write.
+    sizes.resident_limit = Some(16777216)
+    let (err, _) = provide.stderr(bytes 0, None)
+    let app: runner.PlaceHttp[
+        Grant,
+        ReceiverTables,
+        (),
+    ] = runner.PlaceHttp(
+        raw: std.router.builder(),
+        app: runner.no_http_app(),
+        managed: list.new(),
+        fallback: None,
+        http: http_config(),
+        err,
+        relay: runner.RelayConfig(http_max: 2, sends_max: 2, positions_max: 2, arg_max: 262144),
+        server_bytes: Some(25165824),
+        state_bytes: Some(4194304),
+        request_bytes: Some(1048576),
+        subscription_read_bytes: None,
+        frame_bytes: Some(65536),
+        stream_queue: Some(4),
+        services: runner.no_services(),
+    )
+    let config: runner.PlaceConfig[
+        Grant,
+        ReceiverTables,
+        Grant,
+        (),
+    ] = runner.PlaceConfig(
+        startup: None,
+        backing: runner.disk_backing(dir),
+        sizes: take sizes,
+        selection: Reopen,
+        place: code.describe(receiver_register),
+        n_place: 4194304,
+        schema: code.describe(receiver_schema),
+        session: runner.wire_defaults(262144u64, std.http_origin.native_origin()),
+        max_sessions: 2u64,
+        proxies: list.new(),
+        publisher_bytes: Some(8388608),
+        listen: Network(std.net.localhost(0u16)),
+        net: n,
+        tasks,
+        clock: c,
+        random: r,
+        telemetry: trace_sink,
+        stop: runner.Stop(lag_ms: 1u64, grace_ms: 2000u64),
+        wire: Some(runner.wire(code.describe(bind_public), 524288, runner.DEFAULT_STEPS)),
+        grants: Some(take grants),
+        triggers: None,
+        idle: None,
+        http: Some(take app),
+        members: None,
+    )
+    start_place(take config)
+}
+
+fn verifier(c: Clock, authority: u8) -> jwtbind.PublicVerifier {
+    let issuer = jwtbind.issuer_defaults("kit.test", "merchant", authority, std.jwt.allow(EdDsa))
+    result.unwrap(jwtbind.static_verifier(take issuer, PUBLIC_KEYS, c))
+}
+
+pub fn main(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+    argv: Args,
+    out: Stdout,
+) -> Result[(), Exit] waits {
+    let mode = option.unwrap(args.get(argv, 0))
+    let mut opening = settings()
+    opening.settings.resident_limit = Some(16777216)
+    let mut db = result.unwrap(store.open(tasks, d, c, r, opening))
+    let h = result.unwrap(store.bind_declaration(mut db, Migrate, receiver_schema))
+    if mode == "init" {
+        let pins = (
+            coordination.command.pin(append_binding(1)),
+            coordination.command.pin(append_binding(2)),
+            coordination.command.pin(notes_binding()),
+        )
+        result.unwrap(std.file.write(d, "pins", encode(pins)))
+        result.unwrap(std.file.write(d, "receiver", encode(store.identity(db))))
+    } else if mode == "expired" {
+        // This disconnected copy has no bound operation. Count expired transport keys.
+        let mut cursor = store.claim_sweep_start()
+        let mut deleted = 0u64
+        let before = store.accounts(db).logical
+        for _i in 0u64 .. 260u64 {
+            let work = result.unwrap(store.sweep_claims(
+                mut db,
+                mut cursor,
+                fn(_op: Bytes) -> bool {
+                    false
+                },
+            ))
+            deleted += work.deleted_rows
+            if work.examined == 0 {
+                break
+            }
+        }
+        let after = store.accounts(db).logical
+        result.unwrap(stdout.write(out, "\(deleted) \(before) \(after)\n"))
+        let ticket = result.unwrap(store.checkpoint(mut db))
+        result.unwrap(store.durable(mut db, ticket))
+    } else if mode == "inspect" {
+        print_count(db, h.values, b"digits", out)
+        print_count(db, h.values, b"notes", out)
+        print_count(db, h.values, b"swapped", out)
+        let seen = result
+            .unwrap(store.look(
+            result.unwrap(store.reader(db)),
+            store.snapshot(db),
+            None,
+            h,
+            fn(tx, v) -> Result[u64, ()] {
+                Ok(coordination.command.inbox_bytes(tx, v.commands, stream("ledger")) ?=> |_| ())
+            },
+        ))
+        let Seen(store.Seen(value: Ok(bytes_live), ..)) = seen else {
+            fail("receiver usage")
+        }
+        result.unwrap(stdout.write(out, "\(bytes_live) "))
+        inventory(db, out)
+        let ticket = result.unwrap(store.checkpoint(mut db))
+        result.unwrap(store.durable(mut db, ticket))
+    } else {
+        let configured = route((read(d, "writer") : store.StoreId), store.identity(db), "ledger")
+        let change = store.run(
+            mut db,
+            None,
+            (
+                (clone(h) : ReceiverTables),
+                take configured,
+                if mode == "swap" {
+                    2u64
+                } else if mode == "retire" {
+                    1u64
+                } else if mode == "gone" {
+                    3u64
+                } else {
+                    0u64
+                },
+            ),
+            fn(mut tx, env) -> Result[(), coordination.command.Error] {
+                coordination.command.open_receiver(mut tx, env.0.commands, env.1, 1)?
+                store.put(mut tx, env.0.values, b"mode", env.2) ?=> Store
+                Ok(())
+            },
+        )
+        committed(mut db, take change)
+    }
+    let id = store.identity(db)
+    result.unwrap(store.close(take db))
+    if mode != "inspect" && mode != "init" && mode != "expired" {
+        let (auth, take hand) = provide.clock(0, 1500000)
+        let authority = if mode == "wrong" {
+            8u8
+        } else {
+            9u8
+        }
+        let state = verifier(auth, authority)
+        let grant = jwtbind.public_grant(state)
+        let identity = result.unwrap(jwtbind.verify_public(grant, string.as_bytes(SESSION_TWO)))
+        require(
+            identity.caller.issuer == authority && identity.caller.subject == b"checkout",
+            "fixture authority",
+        )
+        let bound = Grant(
+            keys: take grant,
+            route: route((read(d, "writer") : store.StoreId), id, "ledger"),
+        )
+        let server = start_receiver(d, c, r, tasks, n, bound, trace_sink)
+        result.unwrap(stdout.write(out, "\((int.widen(server.addr.port):u64))\n"))
+        let Server(head: take run, stop: take stop, ..) = take server
+        let _ = task.join(take run)
+        let _ = take stop
+        let _ = take hand
+    }
+    Ok(())
+}

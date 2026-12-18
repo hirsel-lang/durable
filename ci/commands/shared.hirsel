@@ -1,0 +1,196 @@
+fn require(condition: bool, reason: String) {
+    if !condition {
+        fail(string.from(reason))
+    }
+}
+
+fn settings() -> store.Opening {
+    let mut options = store.default_settings()
+    options.limits = Some(store.small_place_limits())
+    options.resident_limit = Some(2097152)
+    options.checkpoint_bytes = Some(262144)
+    options.pack_bytes = Some(262144)
+    options.group_bytes = Some(65536)
+    store.writer_opening(Directory, 67108864, options)
+}
+
+fn committed[R, E](
+    mut db: store.Db,
+    take change: Result[store.Outcome[R, E], store.Error],
+) -> R waits {
+    let Ok(Committed(store.Done(value: take value, ticket, ..))) = take change else {
+        fail("transaction did not commit")
+    }
+    result.unwrap(store.durable(mut db, ticket))
+    take value
+}
+
+type Hosted[G: send, H: shareable + inert + send, S: send, A: shareable + send]: send {
+    config: runner.PlaceConfig[G, H, S, A],
+    stop: Receiver[()],
+    status: Latest[runner.Status],
+    watch: Sender[Receiver[runner.Phase]]
+}
+
+fn host_place[G: send, H: shareable + inert + send, S: send, A: shareable + send](
+    take job: Hosted[G, H, S, A],
+) -> Result[runner.Ended, runner.StartError] waits {
+    let Hosted(
+        config: take config,
+        stop: take stop,
+        status: take status,
+        watch: take watch,
+    ) = take job
+    runner.operate(take config, take stop, status, Some(take watch))
+}
+
+type Server {
+    addr: Addr,
+    stop: Sender[()],
+    head: Task[Result[runner.Ended, runner.StartError]]
+}
+
+fn start_place[G: send, H: shareable + inert + send, S: send, A: shareable + send](
+    take config: runner.PlaceConfig[G, H, S, A],
+) -> Server waits {
+    let tasks = config.tasks
+    let (stop, ending): (Sender[()], Receiver[()]) = channel.new(1)
+    let (
+        watch,
+        watching,
+    ): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) = channel.new(1)
+    let status = result.unwrap(runner.status_root())
+    let need = match runner.operate_task_bytes(config) {
+        Ok(n) => n,
+        Error(problem) => fail(runner.start_text(problem)),
+    }
+    let run: fn(
+        take Hosted[G, H, S, A],
+    ) -> Result[runner.Ended, runner.StartError] waits = host_place
+    let head = task.spawn(
+        tasks,
+        bytes need,
+        Hosted(
+            config: take config,
+            stop: take ending,
+            status: latest.handle(status),
+            watch: take watch,
+        ),
+        run,
+    )
+    let mut ready = false
+    if let Ok(take phases) = channel.receive(watching) {
+        while let Ok(phase) = channel.receive(phases) {
+            if let Ready = phase {
+                ready = true
+                break
+            }
+        }
+    }
+    if !ready {
+        match task.join(take head) {
+            Ok(Error(problem)) => fail(runner.start_text(problem)),
+            _ => fail("the Place ended before it was Ready"),
+        }
+    }
+    Server(addr: option.unwrap(latest.read(status).addr), stop: take stop, head: take head)
+}
+
+fn stop_receiver(take server: Server) waits {
+    let Server(stop: take stop, head: take head, ..) = take server
+    result.unwrap(channel.send(stop, ()))
+    let Ok(Ok(Stopped(_))) = task.join(take head) else {
+        fail("the receiver did not stop in order")
+    }
+}
+
+const PUBLIC_KEYS: String =
+    "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"fixture\",\"alg\":\"EdDSA\",\"x\":\"8u_uoBuRlTNxB_N7aJnV_6IP7WuPREMnNWmjFprehiQ\"}]}"
+
+const SESSION_TWO: String =
+    "eyJhbGciOiJFZERTQSIsImtpZCI6ImZpeHR1cmUifQ.eyJpc3MiOiJraXQudGVzdCIsImF1ZCI6Im1lcmNoYW50Iiwic3ViIjoiY2hlY2tvdXQiLCJleHAiOjIwMDAsImp0aSI6InNlY29uZCJ9.sTuNN56GoSql6BX0UUT-mX_IcXYNELfw9_aRMk-_EEYr8w2Ifdrhwr2awiJM7G7ruy_QjzMtlrcABUs8gm2ABw"
+
+fn stream(place: String) -> coordination.command.Stream {
+    coordination.command.Stream(
+        producer: b"checkout",
+        channel: b"ledger",
+        destination: string.from(place),
+    )
+}
+
+fn route(
+    writer: store.StoreId,
+    receiver: store.StoreId,
+    place: String,
+) -> coordination.command.Route {
+    coordination.command.Route(
+        stream: stream(place),
+        writer,
+        receiver,
+        issuer: 9,
+        execute: "change",
+        lookup: "lookup",
+    )
+}
+
+fn digit(version: u64) -> coordination.command.Contract[u64, u64, u64] {
+    result
+        .unwrap(coordination.command.contract(
+        "append",
+        version,
+        coordination.command.Limits(input: 8, outcome: 12, request_wire: 2048, reply_wire: 2048),
+    ))
+}
+
+fn note() -> coordination.command.Contract[Bytes, Bytes, Bytes] {
+    result
+        .unwrap(coordination.command.contract(
+        "note",
+        1,
+        coordination.command.Limits(input: 12, outcome: 16, request_wire: 2048, reply_wire: 2048),
+    ))
+}
+
+fn encode[T: codec](v: T) -> Bytes {
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(std.codec.of(), mut raw, v))
+    take raw
+}
+
+fn read[T: codec](d: Dir, name: String) -> T waits {
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.file.read(d, mut raw, name))
+    result.unwrap(std.codec.decode(std.codec.of(), raw))
+}
+
+fn business(mut d: store.Declare) -> Result[store.Table[Bytes, u64], store.Error] {
+    let decl: store.TableDecl[Bytes, u64] = store.declare_table(mut d, "business")?
+    store.finish(mut d, take decl)
+}
+
+fn value(tx: store.Tx, t: store.Table[Bytes, u64], key: Bytes) -> Result[u64, store.Error] {
+    match store.fetch(tx, t, key)? {
+        Some(n) => Ok(n),
+        None => Ok(0)
+    }
+}
+
+fn print_count(db: store.Db, t: store.Table[Bytes, u64], key: Bytes, out: Stdout) waits {
+    let n = match result
+        .unwrap(store.get(result.unwrap(store.reader(db)), store.snapshot(db), t, key)) {
+        Some(x) => x,
+        None => 0u64,
+    }
+    result.unwrap(stdout.write(out, "\(n) "))
+}
+
+fn inventory(db: store.Db, out: Stdout) waits {
+    let a = store.accounts(db)
+    result
+        .unwrap(stdout.write(out, "logical=\(a.logical) version=\(store.main_commit_version(db))"))
+    for entry in result
+        .unwrap(store.catalog_entries(result.unwrap(store.reader(db)), store.snapshot(db))) {
+        result.unwrap(stdout.write(out, " \(entry.name)=\(entry.rows)/\(entry.charge)"))
+    }
+    result.unwrap(stdout.write(out, "\n"))
+}

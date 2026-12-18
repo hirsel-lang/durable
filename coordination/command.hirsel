@@ -1,4 +1,4 @@
-//! Ordered, transactional commands between Places.
+//! Typed, ordered commands with a single outstanding delivery per stream.
 
 pub type Stream: codec + key + send {
     producer: Bytes,
@@ -14,75 +14,166 @@ pub type Ticket: codec + key + send {
 pub type Route: codec + key + send {
     stream: Stream,
     issuer: u8,
-    operation: String,
+    writer: store.StoreId,
+    receiver: store.StoreId,
+    execute: String,
     lookup: String
 }
 
-pub type Request: codec + key + send {
-    ticket: Ticket,
-    origin: Bytes,
-    operation: String,
-    lookup: String,
-    contract: Bytes,
-    attempt_limit: u64,
-    payload: Bytes
+pub type Limits: codec + key + send {
+    input: u64,
+    outcome: u64,
+    request_wire: u64,
+    reply_wire: u64
 }
 
-pub type Receipt: codec + key + send {
-    request: Request,
-    outcome: Bytes
-}
-
-pub type Policy {
+pub type Policy: codec + key + send {
     outstanding: u64,
+    pending_bytes: u64,
+    history: u64,
+    history_bytes: u64,
     attempts: u64,
     backoff_ms: u64
 }
 
 pub type Failure[E] = Refuse(E) | Abort(store.Error)
 
-pub opaque type Operation[H, A, R, E] {
-    route: Route,
-    contract: Bytes,
+pub type Error =
+    Store(store.Error)
+    | Trigger(runner.triggers.Error)
+    | Invalid
+    | Conflict
+    | Exhausted
+    | TooLarge
+    | Stale
+    | Held
+
+pub type Fault: codec + key + send =
+    Unsupported
+    | Size
+    | Gap
+    | Changed
+    | Expired
+    | Offline
+    | Callback
+    | Interrupted
+    | Launch
+    | Cancelled
+    | Parked
+    | Unavailable
+
+pub type Status[
+    R,
+    E,
+]: codec + key + send =
+    Unknown
+    | Retired
+    | Pending
+    | Uncertain
+    | Blocked(Fault, u64)
+    | AwaitingCallback(Result[R, E], u64)
+    | Confirmed(R)
+    | Refused(E)
+
+pub type Spec: codec + key + send {
+    name: String,
+    version: u64,
+    limits: Limits,
+    types: Bytes
+}
+
+pub opaque type Contract[A, R, E]: send {
+    spec: Spec,
+    input: std.codec.Codec[A],
+    result: std.codec.Codec[Result[R, E]]
+}
+
+pub type Pin: codec + key + send {
+    spec: Spec,
+    implementation: Bytes
+}
+
+pub opaque type Binding[H, A, R, E] {
+    contract: Contract[A, R, E],
+    pin: Pin,
     apply: StaticFn[fn(mut store.Tx, H, A) -> Result[R, Failure[E]]]
 }
 
-pub opaque type Sender[S, H, A, R, E] {
-    tables: Tables,
-    workers: delivery.Tables,
-    targets: delivery.Targets,
-    op: Operation[H, A, R, E],
-    policy: Policy,
-    callback: Option[StaticFn[fn(mut store.Tx, S, Ticket, Result[R, E]) -> Result[(), store.Error]]]
+pub type Request: codec + key + send {
+    route: Route,
+    number: u64,
+    pin: Pin,
+    payload: Bytes
 }
 
-type Queue: codec + send {
-    settled: u64,
-    tail: u64
+pub type Answer: codec + key + send = Absent | Rejected(Fault) | Done(Bytes)
+
+pub type Reply: codec + key + send {
+    request: Request,
+    answer: Answer
+}
+
+pub type Job: codec + key + send {
+    ticket: Ticket,
+    generation: u64
+}
+
+pub opaque type Target {
+    entry: runner.triggers.Entry[Job],
+    identity: Bytes
+}
+
+pub opaque type Sender[A, R, E] {
+    tables: Tables,
+    target: Target,
+    stream: Stream,
+    input: std.codec.Codec[A],
+    pin: Pin,
+    result: std.codec.Codec[Result[R, E]],
+    callback: Option[Bytes]
 }
 
 type Item: codec + send {
     request: Request,
     callback: Option[Bytes],
-    backoff_ms: u64
+    reserved: u64
 }
 
-type Cursor: codec + send {
-    origin: Bytes,
-    number: u64
+type Record: codec + send {
+    number: u64,
+    spec: Spec,
+    result: Bytes
+}
+
+type Queue: codec + send {
+    route: Route,
+    target: Bytes,
+    policy: Policy,
+    settled: u64,
+    tail: u64,
+    generation: u64,
+    attempts: u64,
+    run: Option[runner.triggers.Id],
+    started: bool,
+    blocked: Option[Fault],
+    proof: Option[Bytes],
+    pending: List[Item],
+    charged: u64,
+    history: List[Record],
+    retained: u64
+}
+
+type Inbox: codec + send {
+    route: Route,
+    latest: Option[Reply]
 }
 
 pub opaque type Tables: shareable + send {
+    triggers: runner.triggers.Tables,
     queues: store.Table[Stream, Queue],
-    items: store.Table[Ticket, Item],
-    cursors: store.Table[Stream, Cursor],
-    receipts: store.Table[Ticket, Receipt]
+    inboxes: store.Table[Stream, Inbox],
+    quota: store.Table[u8, (u64, u64)]
 }
-
-pub type Status[
-    R,
-    E,
-]: codec + key + send = Pending | Uncertain | Blocked(u64) | Confirmed(R) | Refused(E)
 
 fn table[K: key + codec, V: codec](
     mut d: store.Declare,
@@ -92,38 +183,63 @@ fn table[K: key + codec, V: codec](
     store.finish(mut d, take decl)
 }
 
-pub fn declare_tables(mut d: store.Declare) -> Result[Tables, store.Error] {
+pub fn declare_tables(
+    mut d: store.Declare,
+    triggers: runner.triggers.Tables,
+) -> Result[Tables, store.Error] {
     Ok(Tables(
-        queues: table(mut d, "command_queues")?,
-        items: table(mut d, "command_items")?,
-        cursors: table(mut d, "command_cursors")?,
-        receipts: table(mut d, "command_receipts")?,
+        triggers: clone(triggers),
+        queues: table(mut d, "command_streams")?,
+        inboxes: table(mut d, "command_inboxes")?,
+        quota: table(mut d, "command_quota")?,
     ))
 }
 
-fn signature[F](f: StaticFn[F]) -> Bytes {
-    let mut name: Bytes = clone(code.identity(f))
-    if let Some(revision) = code.revision(f) {
-        list.append(mut name, revision)
+fn digest(raw: Bytes) -> Bytes {
+    let hash = std.sha256.hash(raw)
+    let mut bytes_out: Bytes = list.with_capacity(32)
+    for i in 0u64 .. 32u64 {
+        list.push(mut bytes_out, hash[i])
     }
-    take name
+    take bytes_out
 }
 
-pub fn operation[H, A: codec, R: codec, E: codec](
-    take route: Route,
-    apply: StaticFn[fn(mut store.Tx, H, A) -> Result[R, Failure[E]]],
-) -> Result[Operation[H, A, R, E], delivery.Error] {
-    if list.len(route.stream.producer) == 0
-        || list.len(route.stream.channel) == 0
-        || list.len(string.as_bytes(route.stream.destination)) == 0
-        || list.len(string.as_bytes(route.operation)) == 0
-        || list.len(string.as_bytes(route.lookup)) == 0
-        || route.operation == route.lookup {
+fn size[T: codec](x: T) -> Result[u64, Error] {
+    Ok(std.codec.encoded_len(std.codec.of(), x) ?=> |_| TooLarge)
+}
+
+fn signature[F](f: StaticFn[F], reviewed: Bytes) -> Result[Bytes, Error] {
+    let revision: Option[Bytes] = match code.revision(f) {
+        Some(id) => Some(clone(id)),
+        None => {
+            if list.len(reviewed) == 0 {
+                return Error(Invalid)
+            }
+            None
+        },
+    }
+    let parts: (
+        Bytes,
+        Option[Bytes],
+        Bytes,
+    ) = (clone(code.identity(f)), take revision, clone(reviewed))
+    Ok(digest(delivery.encode_key(parts) ?=> Store))
+}
+
+pub fn contract[A: codec, R: codec, E: codec](
+    name: String,
+    version: u64,
+    limits: Limits,
+) -> Result[Contract[A, R, E], Error] {
+    if name == ""
+        || version == 0
+        || limits.request_wire == 0
+        || limits.reply_wire == 0
+        || limits.outcome == 0 {
         return Error(Invalid)
     }
-    let mut schema = signature(apply)
-    list.push(mut schema, route.issuer)
     let types: std.codec.Codec[(A, Result[R, E])] = std.codec.of()
+    let mut schema: Bytes = list.new()
     std.codec.schema(types, mut schema) ?=> |_| Invalid
     let Some(storage) = std.codec.fingerprint(types) else {
         return Error(Invalid)
@@ -131,326 +247,384 @@ pub fn operation[H, A: codec, R: codec, E: codec](
     for i in 0u64 .. 32u64 {
         list.push(mut schema, storage[i])
     }
-    let digest = std.sha256.hash(schema)
-    let mut contract: Bytes = list.with_capacity(32)
-    for i in 0u64 .. 32u64 {
-        list.push(mut contract, digest[i])
-    }
-    Ok(Operation(route: take route, contract: take contract, apply))
+    Ok(Contract(
+        spec: Spec(name: string.from(name), version, limits: clone(limits), types: digest(schema)),
+        input: std.codec.of(),
+        result: std.codec.of(),
+    ))
 }
 
-pub fn sender[S, H, A, R, E](
-    tables: Tables,
-    workers: delivery.Tables,
-    take targets: delivery.Targets,
-    take op: Operation[H, A, R, E],
-    take policy: Policy,
-    take callback: Option[
-        StaticFn[fn(mut store.Tx, S, Ticket, Result[R, E]) -> Result[(), store.Error]],
+pub fn bind[H, A, R, E](
+    contract: Contract[A, R, E],
+    apply: StaticFn[fn(mut store.Tx, H, A) -> Result[R, Failure[E]]],
+    reviewed: Bytes,
+) -> Result[Binding[H, A, R, E], Error] {
+    Ok(Binding(
+        contract: clone(contract),
+        pin: Pin(spec: clone(contract.spec), implementation: signature(apply, reviewed)?),
+        apply,
+    ))
+}
+
+pub fn pin[H, A, R, E](binding: Binding[H, A, R, E]) -> Pin {
+    clone(binding.pin)
+}
+
+pub fn target[G](
+    worker: StaticFn[
+        fn(G, runner.TriggerContext, runner.Caller, take Job) -> Result[(), Capacity] waits,
     ],
-) -> Sender[S, H, A, R, E] {
-    Sender(
-        tables: clone(tables),
-        workers: clone(workers),
-        targets: take targets,
-        op: take op,
-        policy: take policy,
-        callback: take callback,
-    )
+) -> Result[Target, Error] {
+    Ok(Target(
+        entry: runner.triggers.granted_attempt(worker) ?=> |_| Invalid,
+        identity: digest(code.identity(worker)),
+    ))
 }
 
-fn callback_id[S, H, A, R, E](s: Sender[S, H, A, R, E]) -> Option[Bytes] {
-    match s.callback {
-        Some(f) => Some(signature(f)),
-        None => None,
+pub fn allow(
+    mut entries: runner.triggers.Entries,
+    target: Target,
+) -> Result[(), runner.triggers.Error] {
+    runner.triggers.allow(mut entries, target.entry)
+}
+
+fn local(mut tx: store.Tx, id: store.StoreId) -> bool {
+    let origin = store.info(mut tx).id
+    origin.store == id && origin.branch == 0u32
+}
+
+fn quota(tx: store.Tx, t: Tables, cap: u64) -> Result[u64, Error] {
+    let Some((limit, used)) = store.fetch(tx, t.quota, 0u8) ?=> Store else {
+        return Ok(0)
     }
+    if cap != limit {
+        return Error(Conflict)
+    }
+    Ok(used)
 }
 
-fn slot(ticket: Ticket) -> Result[Bytes, store.Error] {
-    let key: (Bytes, Ticket) = (b"command", clone(ticket))
-    delivery.encode_key(key)
-}
-
-fn address(stream: Stream, name: String) -> effect.place.PlaceRef {
-    effect.place.PlaceRef(place: clone(stream.destination), operation: string.from(name))
-}
-
-fn start(
+fn admit_stream(
     mut tx: store.Tx,
-    workers: delivery.Tables,
-    targets: delivery.Targets,
-    item: Item,
-) -> Result[(), delivery.Error] {
-    let req = view item.request
-    let id = view req.ticket
-    let _ = delivery.stage(
-        mut tx,
-        workers,
-        targets,
-        slot(id) ?=> Store,
-        address(id.stream, req.operation),
-        address(id.stream, req.lookup),
-        Invoke(clone(req)),
-        item.backoff_ms,
-    )?
+    t: Tables,
+    route: Route,
+    cap: u64,
+    used: u64,
+) -> Result[(), Error] {
+    if list.len(route.stream.producer) == 0
+        || list.len(route.stream.channel) == 0
+        || route.stream.destination == ""
+        || route.execute == ""
+        || route.lookup == ""
+        || route.execute == route.lookup
+        || route.issuer < 2 {
+        return Error(Invalid)
+    }
+    if used >= cap {
+        return Error(Exhausted)
+    }
+    store.put(mut tx, t.quota, 0u8, (cap, used + 1)) ?=> Store
     Ok(())
 }
 
-pub fn send[S, H, A: codec, R, E](
+pub fn open_sender(
     mut tx: store.Tx,
-    s: Sender[S, H, A, R, E],
-    payload: A,
-) -> Result[Ticket, delivery.Error] {
-    let route = view s.op.route
-    let stream = view route.stream
-    if s.policy.attempts == 0 || s.policy.backoff_ms == 0 || s.policy.outstanding == 0 {
+    t: Tables,
+    route: Route,
+    target: Target,
+    policy: Policy,
+    streams: u64,
+) -> Result[(), Error] {
+    if !local(mut tx, route.writer)
+        || policy.attempts == 0
+        || policy.backoff_ms == 0
+        || policy.outstanding == 0
+        || policy.pending_bytes == 0 {
         return Error(Invalid)
     }
-    let mut queue = match store.fetch(tx, s.tables.queues, stream) ?=> Store {
-        Some(take q) => take q,
-        None => Queue(settled: 0, tail: 0),
+    let used = quota(tx, t, streams)?
+    if let Some(q) = store.fetch(tx, t.queues, route.stream) ?=> Store {
+        if q.route != route || q.policy != policy || q.target != target.identity {
+            return Error(Conflict)
+        }
+        return Ok(())
     }
-    if queue.tail - queue.settled >= s.policy.outstanding {
-        return Error(Exhausted)
-    }
-    let Some(number) = int.checked_add(queue.tail, 1u64) else {
-        return Error(Exhausted)
-    }
-    delivery.owning_writer(mut tx, s.workers, stream.producer)?
-    let ticket = Ticket(stream: clone(stream), number)
-    let item = Item(
-        request: Request(
-            ticket: clone(ticket),
-            origin: delivery.encode_key(store.info(mut tx).id.store) ?=> Store,
-            operation: clone(route.operation),
-            lookup: clone(route.lookup),
-            contract: clone(s.op.contract),
-            attempt_limit: s.policy.attempts,
-            payload: delivery.encode_key(payload) ?=> Store,
-        ),
-        callback: callback_id(s),
-        backoff_ms: s.policy.backoff_ms,
+    admit_stream(mut tx, t, route, streams, used)?
+    let q = Queue(
+        route: clone(route),
+        target: clone(target.identity),
+        policy: clone(policy),
+        settled: 0,
+        tail: 0,
+        generation: 0,
+        attempts: 0,
+        run: None,
+        started: false,
+        blocked: None,
+        proof: None,
+        pending: list.new(),
+        charged: 0,
+        history: list.new(),
+        retained: 0,
     )
-    if queue.tail == queue.settled {
-        start(mut tx, s.workers, s.targets, item)?
+    store.put(mut tx, t.queues, route.stream, q) ?=> Store
+    Ok(())
+}
+
+pub fn open_receiver(mut tx: store.Tx, t: Tables, route: Route, streams: u64) -> Result[(), Error] {
+    if !local(mut tx, route.receiver) {
+        return Error(Invalid)
     }
-    queue.tail = number
-    store.put(mut tx, s.tables.items, ticket, item) ?=> Store
-    store.put(mut tx, s.tables.queues, stream, queue) ?=> Store
+    let used = quota(tx, t, streams)?
+    if let Some(existing) = store.fetch(tx, t.inboxes, route.stream) ?=> Store {
+        if existing.route != route {
+            return Error(Conflict)
+        }
+        return Ok(())
+    }
+    admit_stream(mut tx, t, route, streams, used)?
+    store.put(mut tx, t.inboxes, route.stream, Inbox(route: clone(route), latest: None)) ?=> Store
+    Ok(())
+}
+
+pub fn sender[S, A, R, E](
+    t: Tables,
+    take target: Target,
+    stream: Stream,
+    contract: Contract[A, R, E],
+    pin: Pin,
+    callback: Option[
+        StaticFn[fn(mut store.Tx, S, Ticket, Result[R, E]) -> Result[(), store.Error]],
+    ],
+    reviewed: Bytes,
+) -> Result[Sender[A, R, E], Error] {
+    if pin.spec != contract.spec || list.len(pin.implementation) != 32 {
+        return Error(Conflict)
+    }
+    let mark = match callback {
+        Some(f) => Some(signature(f, reviewed)?),
+        None => (None : Option[Bytes])
+    }
+    Ok(Sender(
+        tables: clone(t),
+        target: take target,
+        stream: clone(stream),
+        input: contract.input,
+        result: contract.result,
+        pin: clone(pin),
+        callback: take mark,
+    ))
+}
+
+fn plus(a: u64, b: u64) -> Result[u64, Error] {
+    let Some(n) = int.checked_add(a, b) else {
+        return Error(TooLarge)
+    }
+    Ok(n)
+}
+
+pkg fn admits(count: u64, used: u64, charge: u64, policy: Policy) -> bool {
+    count < policy.outstanding
+        && used <= policy.pending_bytes
+        && charge <= policy.pending_bytes - used
+}
+
+fn schedule(
+    mut tx: store.Tx,
+    t: Tables,
+    target: Target,
+    mut q: Queue,
+    due: runner.triggers.Due,
+) -> Result[(), Error] {
+    if q.target != target.identity || !local(mut tx, q.route.writer) {
+        return Error(Conflict)
+    }
+    let mut entries = runner.triggers.empty_entries()
+    allow(mut entries, target) ?=> Trigger
+    let job = Job(
+        ticket: Ticket(stream: clone(q.route.stream), number: q.settled + 1),
+        generation: q.generation,
+    )
+    q
+        .run = Some(
+        runner.triggers.write_for(
+            mut tx,
+            t.triggers,
+            entries,
+            target.entry,
+            job,
+            due,
+            Obligation(b"command"),
+        )
+            ?=> Trigger,
+    )
+    q.blocked = None
+    Ok(())
+}
+
+pub fn send[A, R, E](mut tx: store.Tx, s: Sender[A, R, E], payload: A) -> Result[Ticket, Error] {
+    let Some(take before) = store.fetch(tx, s.tables.queues, s.stream) ?=> Store else {
+        return Error(Invalid)
+    }
+    let mut q = take before
+    if !local(mut tx, q.route.writer) || q.target != s.target.identity {
+        return Error(Conflict)
+    }
+    let limits = view s.pin.spec.limits
+    let length = std.codec.encoded_len(s.input, payload) ?=> |_| TooLarge
+    if length > limits.input || length > q.policy.pending_bytes {
+        return Error(TooLarge)
+    }
+    let mut raw: Bytes = list.with_capacity(length)
+    std.codec.encode(s.input, mut raw, payload) ?=> |_| TooLarge
+    let Some(number) = int.checked_add(q.tail, 1u64) else {
+        return Error(Exhausted)
+    }
+    let req = Request(route: clone(q.route), number, pin: clone(s.pin), payload: take raw)
+    let ticket = Ticket(stream: clone(s.stream), number)
+    let mut item = Item(request: take req, callback: clone(s.callback), reserved: 0)
+    let job = Job(ticket: clone(ticket), generation: 0)
+    let (request_bytes, reply_bytes) = wire_sizes(item.request)?
+    let reserve = plus(
+        plus(size(item)?, size(job)?)?,
+        plus(limits.outcome, plus(request_bytes, reply_bytes)?)?,
+    )?
+    if !admits(list.len(q.pending), q.charged, reserve, q.policy) {
+        return Error(Exhausted)
+    }
+    item.reserved = reserve
+    q.charged += reserve
+    q.tail = number
+    if list.len(q.pending) == 0 {
+        schedule(mut tx, s.tables, s.target, mut q, AfterCommit)?
+    }
+    list.push(mut q.pending, take item)
+    store.put(mut tx, s.tables.queues, s.stream, q) ?=> Store
     Ok(take ticket)
 }
 
-fn matches[H, A, R, E](op: Operation[H, A, R, E], req: Request) -> bool {
-    req.ticket.stream == op.route.stream
-        && req.ticket.number != 0
-        && req.attempt_limit != 0
-        && list.len(req.origin) != 0
-        && req.operation == op.route.operation
-        && req.lookup == op.route.lookup
-        && req.contract == op.contract
+pub type Usage: codec + key + send {
+    pending: u64,
+    charged: u64,
+    history: u64,
+    retained: u64,
+    row_bytes: u64,
+    run: Option[runner.triggers.Id]
 }
 
-pub fn authorized[H, A, R, E](
-    op: Operation[H, A, R, E],
-    caller: runner.Caller,
-    req: Request,
-) -> bool {
-    caller.issuer == op.route.issuer
-        && caller.subject == op.route.stream.producer
-        && matches(op, req)
+pub fn usage(tx: store.Tx, t: Tables, stream: Stream) -> Result[Usage, Error] {
+    let Some(q) = store.fetch(tx, t.queues, stream) ?=> Store else {
+        return Error(Invalid)
+    }
+    Ok(Usage(
+        pending: list.len(q.pending),
+        charged: q.charged,
+        history: list.len(q.history),
+        retained: q.retained,
+        row_bytes: size(q)?,
+        run: q.run,
+    ))
 }
 
-pub fn lookup[H, A, R, E](
-    tx: store.Tx,
-    tables: Tables,
-    proof: inbox.Verified,
-    op: Operation[H, A, R, E],
-    req: Request,
-) -> Result[delivery.Proof, delivery.Error] {
-    if inbox.issuer(proof) != op.route.issuer
-        || inbox.subject(proof) != op.route.stream.producer
-        || !matches(op, req) {
+pub fn inbox_bytes(tx: store.Tx, t: Tables, stream: Stream) -> Result[u64, Error] {
+    let Some(saved) = store.fetch(tx, t.inboxes, stream) ?=> Store else {
         return Error(Invalid)
     }
-    match store.fetch(tx, tables.receipts, req.ticket) ?=> Store {
-        Some(take saved) => {
-            if saved.request != req {
-                return Error(Conflict)
-            }
-            Ok(Executed(take saved))
-        },
-        None => Ok(NoProof),
-    }
+    size(saved)
 }
 
-pub fn receive[H, A: codec, R: codec, E: codec](
-    mut tx: store.Tx,
-    tables: Tables,
-    proof: inbox.Verified,
-    op: Operation[H, A, R, E],
-    handles: H,
-    req: Request,
-) -> Result[delivery.Proof, delivery.Error] {
-    let prior = lookup(tx, tables, proof, op, req)?
-    if prior != NoProof {
-        return Ok(take prior)
+fn fault(tx: store.Tx, t: Tables, q: Queue) -> Result[Option[Fault], Error] {
+    let Some(run) = q.run else {
+        return Ok(clone(q.blocked))
     }
-    let ticket = view req.ticket
-    let last = match store.fetch(tx, tables.cursors, ticket.stream) ?=> Store {
-        Some(cursor) => {
-            if cursor.origin != req.origin {
-                return Error(Conflict)
-            }
-            cursor.number
-        },
-        None => 0u64,
-    }
-    if int.checked_add(last, 1u64) != Some(ticket.number) {
-        return Error(Conflict)
-    }
-    let input: A = std.codec.decode(std.codec.of(), req.payload) ?=> |_| Invalid
-    let applied = store.rollback_writes_on_error(
-        mut tx,
-        scoped fn(mut draft: store.Tx) -> Result[R, Failure[E]] {
-            (code.callable(op.apply))(mut draft, handles, input)
-        },
-    )
-    let outcome: Result[R, E] = match take applied {
-        Ok(take value) => Ok(take value),
-        Error(Refuse(take reason)) => Error(take reason),
-        Error(Abort(take problem)) => return Error(Store(take problem)),
-    }
-    let saved = Receipt(request: clone(req), outcome: delivery.encode_key(outcome) ?=> Store)
-    store.put(mut tx, tables.receipts, ticket, saved) ?=> Store
-    store.put(
-        mut tx,
-        tables.cursors,
-        ticket.stream,
-        Cursor(origin: clone(req.origin), number: ticket.number),
-    )
-        ?=> Store
-    Ok(Executed(take saved))
-}
-
-pub fn acknowledge[S, H, A, R: codec, E: codec](
-    mut tx: store.Tx,
-    s: Sender[S, H, A, R, E],
-    handles: S,
-    ack: delivery.Ack,
-) -> Result[(), delivery.Error] {
-    let Some(row) = delivery.current(mut tx, s.workers, ack) ?=> Store else {
-        return Ok(())
-    }
-    let Invoke(req) = view row.job.op else {
-        return Error(Invalid)
-    }
-    let ticket = view req.ticket
-    let Some(item) = store.fetch(tx, s.tables.items, ticket) ?=> Store else {
-        return Error(Invalid)
-    }
-    let Some(take before) = store.fetch(tx, s.tables.queues, ticket.stream) ?=> Store else {
-        return Error(Invalid)
-    }
-    let mut queue = take before
-    if !matches(s.op, req)
-        || req != item.request
-        || item.callback != callback_id(s)
-        || int.checked_add(queue.settled, 1u64) != Some(ticket.number) {
-        return Error(Conflict)
-    }
-    if ack.proof == NoProof {
-        return Ok(())
-    }
-    let Executed(receipt) = view ack.proof else {
-        return Error(Invalid)
-    }
-    if receipt.request != req {
-        return Error(Conflict)
-    }
-    let outcome: Result[R, E] = std.codec.decode(std.codec.of(), receipt.outcome) ?=> |_| Invalid
-    delivery.finish(mut tx, s.workers, row, Confirmed(clone(ack.proof))) ?=> Store
-    queue.settled = ticket.number
-    if queue.tail > queue.settled {
-        let next = Ticket(stream: clone(ticket.stream), number: queue.settled + 1)
-        let Some(successor) = store.fetch(tx, s.tables.items, next) ?=> Store else {
-            return Error(Invalid)
+    if let Some(p) = runner.triggers.fetch_pending(tx, t.triggers, run) ?=> Store {
+        if runner.triggers.cancelling(p) {
+            return Ok(Some(Cancelled))
         }
-        start(mut tx, s.workers, s.targets, successor)?
-    }
-    store.put(mut tx, s.tables.queues, ticket.stream, queue) ?=> Store
-    if let Some(callback) = s.callback {
-        (code.callable(callback))(mut tx, handles, ticket, outcome) ?=> Store
-    }
-    Ok(())
-}
-
-pub fn delivery_row(
-    tx: store.Tx,
-    workers: delivery.Tables,
-    ticket: Ticket,
-) -> Result[Option[delivery.Row], store.Error] {
-    delivery.row(tx, workers, slot(ticket)?)
-}
-
-pub fn status[S, H, A, R: codec, E: codec](
-    tx: store.Tx,
-    s: Sender[S, H, A, R, E],
-    ticket: Ticket,
-) -> Result[Option[Status[R, E]], delivery.Error] {
-    let Some(item) = store.fetch(tx, s.tables.items, ticket) ?=> Store else {
+        if let Some(_) = runner.triggers.parked_by(p) {
+            return Ok(Some(Parked))
+        }
         return Ok(None)
     }
-    if !matches(s.op, item.request) || item.callback != callback_id(s) {
-        return Error(Conflict)
+    if let Some(_) = runner.triggers.fetch_outcome(tx, t.triggers, run) ?=> Store {
+        return Ok(Some(Launch))
     }
-    let Some(row) = delivery_row(tx, s.workers, ticket) ?=> Store else {
-        return Ok(Some(Pending))
-    }
-    match row.disposition {
-        Confirmed(Executed(receipt)) if receipt.request == item.request => {
-            let outcome: Result[
-                R,
-                E,
-            ] = std.codec.decode(std.codec.of(), receipt.outcome) ?=> |_| Invalid
-            match take outcome {
-                Ok(take value) => Ok(Some(Confirmed(take value))),
-                Error(take reason) => Ok(Some(Refused(take reason))),
-            }
-        },
-        Dead(NoProof) => Ok(Some(Blocked(row.job.generation))),
-        Open => {
-            if delivery.unsettled(tx, s.workers, row) ?=> Store {
-                return Ok(Some(Uncertain))
-            }
-            Ok(Some(Pending))
-        },
-        _ => Error(Conflict),
-    }
+    Ok(Some(Interrupted))
 }
 
-pub fn retry[S, H, A, R, E](
-    mut tx: store.Tx,
-    s: Sender[S, H, A, R, E],
+pub fn status[A, R, E](
+    tx: store.Tx,
+    t: Tables,
     ticket: Ticket,
-    generation: u64,
-) -> Result[(), delivery.Error] {
-    let Some(row) = delivery_row(tx, s.workers, ticket) ?=> Store else {
-        return Error(Invalid)
+    contract: Contract[A, R, E],
+) -> Result[Status[R, E], Error] {
+    let Some(q) = store.fetch(tx, t.queues, ticket.stream) ?=> Store else {
+        return Ok(Unknown)
     }
-    let Invoke(req) = view row.job.op else {
-        return Error(Invalid)
+    if ticket.number == 0 || ticket.number > q.tail {
+        return Ok(Unknown)
     }
-    let Some(item) = store.fetch(tx, s.tables.items, ticket) ?=> Store else {
-        return Error(Invalid)
+    if ticket.number <= q.settled {
+        for record in q.history {
+            if record.number == ticket.number {
+                if record.spec != contract.spec {
+                    return Error(Conflict)
+                }
+                let outcome = std.codec.decode(contract.result, record.result) ?=> |_| Invalid
+                return match take outcome {
+                    Ok(take r) => Ok(Confirmed(take r)),
+                    Error(take e) => Ok(Refused(take e))
+                }
+            }
+        }
+        return Ok(Retired)
     }
-    if req.ticket != ticket
-        || req != item.request
-        || item.callback != callback_id(s)
-        || !matches(s.op, req)
-        || row.job.generation != generation
-        || row.disposition != Dead(NoProof) {
+    let index = ticket.number - q.settled - 1
+    if q.pending[index].request.pin.spec != contract.spec {
         return Error(Conflict)
     }
-    let _ = delivery.redrive(mut tx, s.workers, s.targets, row)?
+    if index != 0 {
+        return Ok(Pending)
+    }
+    if let Some(raw) = view q.proof {
+        return Ok(AwaitingCallback(
+            std.codec.decode(contract.result, raw) ?=> |_| Invalid,
+            q.generation,
+        ))
+    }
+    if let Some(reason) = fault(tx, t, q)? {
+        return Ok(Blocked(clone(reason), q.generation))
+    }
+    if q.started {
+        return Ok(Uncertain)
+    }
+    Ok(Pending)
+}
+
+pub fn retry(
+    mut tx: store.Tx,
+    t: Tables,
+    target: Target,
+    ticket: Ticket,
+    generation: u64,
+) -> Result[(), Error] {
+    let Some(take before) = store.fetch(tx, t.queues, ticket.stream) ?=> Store else {
+        return Error(Invalid)
+    }
+    let mut q = take before
+    if !head(q.settled, q.tail, ticket.number, q.generation, generation) {
+        return Error(Stale)
+    }
+    if let Some(run) = q.run {
+        if let Some(_) = runner.triggers.fetch_pending(tx, t.triggers, run) ?=> Store {
+            return Error(Held)
+        }
+        if let Some(_) = runner.triggers.fetch_outcome(tx, t.triggers, run) ?=> Store {
+            return Error(Held)
+        }
+    }
+    q.generation = plus(q.generation, 1)?
+    q.attempts = 0
+    schedule(mut tx, t, target, mut q, AfterCommit)?
+    store.put(mut tx, t.queues, ticket.stream, q) ?=> Store
     Ok(())
 }

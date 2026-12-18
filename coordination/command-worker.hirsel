@@ -1,0 +1,311 @@
+pub opaque type Completion {
+    ticket: Ticket,
+    spec: Spec,
+    callback: Option[Bytes],
+    raw: Bytes
+}
+
+pub opaque type Applied {
+    number: u64
+}
+
+pub fn operation(done: Completion) -> View[Spec] in done {
+    view done.spec
+}
+
+pub fn apply_result[S, A, R, E](
+    mut tx: store.Tx,
+    h: S,
+    done: Completion,
+    contract: Contract[A, R, E],
+    callback: Option[
+        StaticFn[fn(mut store.Tx, S, Ticket, Result[R, E]) -> Result[(), store.Error]],
+    ],
+    reviewed: Bytes,
+) -> Result[Applied, store.Error] {
+    if done.spec != contract.spec {
+        return Error(MigrationFault)
+    }
+    let outcome = std.codec.decode(contract.result, done.raw) ?=> Decode
+    match callback {
+        Some(f) => {
+            if Some(signature(f, reviewed) ?=> |_| MigrationFault) != done.callback {
+                return Error(MigrationFault)
+            }
+            (code.callable(f))(mut tx, h, done.ticket, outcome)?
+        },
+        None => if let Some(_) = view done.callback {
+            return Error(MigrationFault)
+        },
+    }
+    Ok(Applied(number: done.ticket.number))
+}
+
+type Action: codec + send = Begin(Job) | Complete(Job, Answer)
+
+type Dispatch: codec + send = Send(Request, bool) | Local(Bytes) | Exhausted | Finished
+
+type Adapter[H]: send {
+    select: fn(H) -> Tables,
+    worker: StaticFn[fn(mut store.Tx, H, Completion) -> Result[Applied, store.Error]],
+    target: fn() -> Target
+}
+
+pkg fn head(settled: u64, tail: u64, number: u64, generation: u64, expected: u64) -> bool {
+    generation == expected && settled < tail && number == settled + 1
+}
+
+fn remember(mut q: Queue, raw: Bytes) -> Result[(), store.Error] {
+    let item = list.remove(mut q.pending, 0)
+    q.charged -= item.reserved
+    q.settled += 1
+    q.generation = 0
+    q.attempts = 0
+    q.started = false
+    q.proof = None
+    q.blocked = None
+    let record = Record(number: q.settled, spec: clone(item.request.pin.spec), result: clone(raw))
+    let needed = size(record) ?=> |_| Limit(Value)
+    while list.len(q.history) > 0
+        && (
+            list.len(q.history) >= q.policy.history || needed > q.policy.history_bytes - q.retained
+        ) {
+        let retired = list.remove(mut q.history, 0)
+        q.retained -= size(retired) ?=> |_| Limit(Value)
+    }
+    if q.policy.history > 0 && needed <= q.policy.history_bytes {
+        list.push(mut q.history, take record)
+        q.retained += needed
+    }
+    Ok(())
+}
+
+fn settle[H](
+    mut tx: store.Tx,
+    t: Tables,
+    target: Target,
+    mut q: Queue,
+    job: Job,
+    answer: Answer,
+    h: H,
+    adapter: Adapter[H],
+) -> Result[(), store.Error] {
+    q.run = None
+    let fault: Fault = match answer {
+        Done(raw) => {
+            let item = view q.pending[0]
+            if list.len(raw) > item.request.pin.spec.limits.outcome {
+                return Error(Limit(Value))
+            }
+            let done = Completion(
+                ticket: clone(job.ticket),
+                spec: clone(item.request.pin.spec),
+                callback: clone(item.callback),
+                raw: clone(raw),
+            )
+            let folded = store.rollback_writes_on_error(
+                mut tx,
+                scoped fn(mut draft: store.Tx) -> Result[(), store.Error] {
+                    let mut next: Queue = clone(q)
+                    remember(mut next, raw)?
+                    if next.tail != next.settled {
+                        schedule(mut draft, t, target, mut next, AfterCommit) ?=> |_| MigrationFault
+                    }
+                    store.put(mut draft, t.queues, job.ticket.stream, next)?
+                    let applied = (code.callable(adapter.worker))(mut draft, h, done)?
+                    if applied.number != job.ticket.number {
+                        return Error(MigrationFault)
+                    }
+                    Ok(())
+                },
+            )
+            if let Ok(()) = folded {
+                return Ok(())
+            }
+            q.proof = Some(clone(raw))
+            Callback
+        },
+        Rejected(reason) => clone(reason),
+        Absent => Unavailable,
+    }
+    q.blocked = Some(clone(fault))
+    if (fault == Offline || fault == Unavailable) && q.attempts < q.policy.attempts {
+        if let Some(at) = int.checked_add(store.info(mut tx).at, q.policy.backoff_ms) {
+            schedule(mut tx, t, target, mut q, At(at)) ?=> |_| MigrationFault
+        }
+    }
+    store.put(mut tx, t.queues, job.ticket.stream, q)
+}
+
+fn transition[H](
+    mut tx: store.Tx,
+    h: H,
+    attempt: runner.triggers.Attempt,
+    take action: Action,
+    adapter: Adapter[H],
+) -> Result[Dispatch, store.Error] {
+    let job: Job = match action {
+        Begin(j) => clone(j),
+        Complete(j, _) => clone(j)
+    }
+    let t = (adapter.select)(h)
+    let target = (adapter.target)()
+    let Some(take before) = store.fetch(tx, t.queues, job.ticket.stream)? else {
+        return Error(NotFound)
+    }
+    let mut q = take before
+    let run = runner.triggers.run_id(attempt)
+    if q.run != Some(run)
+        || !runner.triggers.serving_origin(run, q.route.writer)
+        || !local(mut tx, q.route.writer)
+        || q.target != target.identity
+        || !head(q.settled, q.tail, job.ticket.number, q.generation, job.generation) {
+        return Error(MigrationFault)
+    }
+    match action {
+        Begin(_) => {
+            if let Some(raw) = view q.proof {
+                return Ok(Local(clone(raw)))
+            }
+            if q.attempts >= q.policy.attempts {
+                return Ok(Exhausted)
+            }
+            let lookup = q.started
+            q.started = true
+            let Some(count) = int.checked_add(q.attempts, 1u64) else {
+                return Error(Limit(Value))
+            }
+            q.attempts = count
+            store.put(mut tx, t.queues, job.ticket.stream, q)?
+            Ok(Send(clone(q.pending[0].request), lookup))
+        },
+        Complete(_, answer) => {
+            settle(mut tx, t, target, mut q, job, answer, h, adapter)?
+            Ok(Finished)
+        },
+    }
+}
+
+pub fn register[G: send, H: shareable + inert + send](
+    mut reg: runner.Registry[G, H],
+    select: fn(H) -> Tables,
+    worker: StaticFn[
+        fn(G, runner.TriggerContext, runner.Caller, take Job) -> Result[(), Capacity] waits,
+    ],
+    target: fn() -> Target,
+    fold: StaticFn[fn(mut store.Tx, H, Completion) -> Result[Applied, store.Error]],
+    bytes_max: u64,
+    steps: u64,
+) -> Result[(), runner.RegisterError] {
+    if target().identity != digest(code.identity(worker)) {
+        return Error(Bounds)
+    }
+    let adapter = Adapter(select, worker: fold, target)
+    runner.register_attempt(mut reg, fold, take adapter, transition, bytes_max, steps)?
+    runner.granted_attempt(mut reg, worker, bytes_max, steps)
+}
+
+fn exchange(
+    routes: effect.place.Resolver,
+    req: Request,
+    name: String,
+    key: Bytes,
+    decode_bytes: u64,
+) -> Answer waits {
+    let to = effect.place.PlaceRef(
+        place: clone(req.route.stream.destination),
+        operation: string.from(name),
+    )
+    let Ok(data) = packet(req) else {
+        return Rejected(Size)
+    }
+    let Ok(format) = (std.json.typed() : Result[std.json.Format[Wire], std.json.TypedError]) else {
+        return Rejected(Size)
+    }
+    let Ok(call) = effect.place.command(take to, format, data) else {
+        return Rejected(Size)
+    }
+    let Some(received) = effect.place.send(routes, key, take call) else {
+        return Rejected(Unavailable)
+    }
+    let ack = match take received {
+        Ok(take a) => take a,
+        Error(NoRoute) => return Rejected(Offline),
+        Error(_) => return Rejected(Unavailable),
+    }
+    if list.len(ack.body) > req.pin.spec.limits.reply_wire {
+        return Rejected(Size)
+    }
+    let Ok(response) = std.json.decode_typed(format, clone(ack.body), decode_bytes) else {
+        return Rejected(Unavailable)
+    }
+    let Ok(
+        reply,
+    ) = std.codec.decode((std.codec.of() : std.codec.Codec[Reply]), response.data) else {
+        return Rejected(Unavailable)
+    }
+    if reply.request != req {
+        return Rejected(Changed)
+    }
+    clone(reply.answer)
+}
+
+fn deliver(
+    context: runner.TriggerContext,
+    routes: effect.place.Resolver,
+    req: Request,
+    lookup: bool,
+    decode_bytes: u64,
+) -> Result[Answer, Error] waits {
+    if lookup {
+        let attempt = runner.trigger_attempt(context)
+        let identity = (runner.triggers.run_id(attempt), runner.triggers.number(attempt))
+        let key = delivery.encode_key(identity) ?=> Store
+        let saved = exchange(routes, req, req.route.lookup, key, decode_bytes)
+        if saved != Absent {
+            return Ok(take saved)
+        }
+        runner.trigger_boundary(context) ?=> |_| Stale
+    }
+    let key = digest(delivery.encode_key(req) ?=> Store)
+    Ok(exchange(routes, req, req.route.execute, key, decode_bytes))
+}
+
+pub fn drive[H](
+    context: runner.TriggerContext,
+    routes: effect.place.Resolver,
+    job: Job,
+    fold: StaticFn[fn(mut store.Tx, H, Completion) -> Result[Applied, store.Error]],
+    decode_bytes: u64,
+) -> Result[(), Error] waits {
+    let args: std.codec.Codec[Action] = std.codec.of()
+    let result: std.codec.Codec[Dispatch] = std.codec.of()
+    let key = runner.attempt_key(fold, args, result) ?=> |_| Invalid
+    let start: Action = Begin(clone(job))
+    let Returned(
+        raw,
+    ) = runner.trigger_call(context, clone(key), delivery.encode_key(start) ?=> Store)
+        ?=> |_| Stale else {
+        return Error(Stale)
+    }
+    let dispatch = std.codec.decode(result, raw) ?=> |_| Invalid
+    let answer: Answer = match dispatch {
+        Send(req, lookup) => deliver(context, routes, req, lookup, decode_bytes)?,
+        Local(saved) => Done(clone(saved)),
+        Exhausted => Rejected(Interrupted),
+        Finished => return Error(Stale),
+    }
+    let finish: Action = Complete(clone(job), take answer)
+    let Returned(
+        _,
+    ) = runner.trigger_call_finish(
+        context,
+        take key,
+        delivery.encode_key(finish) ?=> Store,
+        Returned(b""),
+    )
+        ?=> |_| Stale else {
+        return Error(Stale)
+    }
+    Ok(())
+}

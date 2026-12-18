@@ -1,0 +1,251 @@
+pub type Wire: codec + send {
+    data: Bytes
+}
+
+pub fn packet[T: codec](value: T) -> Result[Wire, Error] {
+    Ok(Wire(data: delivery.encode_key(value) ?=> Store))
+}
+
+pub fn request(wire: Wire) -> Result[Request, Error] {
+    Ok(std.codec.decode(std.codec.of(), wire.data) ?=> |_| Invalid)
+}
+
+// JSON encodes the single Bytes field as padded base64.
+fn json_bytes(n: u64) -> Result[u64, Error] {
+    let Some(body) = int.checked_mul(plus(n, 2)? / 3, 4u64) else {
+        return Error(TooLarge)
+    }
+    plus(body, 11)
+}
+
+fn wire_sizes(req: Request) -> Result[(u64, u64), Error] {
+    let limits = view req.pin.spec.limits
+    let encoded = size(req)?
+    let input = json_bytes(encoded)?
+    let reply = json_bytes(plus(plus(encoded, size((Done(b"") : Answer))?)?, limits.outcome)?)?
+    if list.len(req.payload) > limits.input
+        || input > limits.request_wire
+        || reply > limits.reply_wire {
+        return Error(TooLarge)
+    }
+    Ok((input, reply))
+}
+
+pub fn authorized(route: Route, caller: runner.Caller, req: Request) -> bool {
+    caller.issuer == route.issuer
+        && caller.subject == route.stream.producer
+        && req.route == route
+        && req.number > 0
+}
+
+pub fn verify(tx: store.Tx, t: Tables, caller: runner.Caller, wire: Wire) -> Result[(), ()] {
+    let req = request(wire) ?=> |_| ()
+    let Some(saved) = store.fetch(tx, t.inboxes, req.route.stream) ?=> |_| () else {
+        return Error(())
+    }
+    if !authorized(saved.route, caller, req) {
+        return Error(())
+    }
+    Ok(())
+}
+
+pkg fn replay(last: u64, number: u64, same: bool) -> Option[Fault] {
+    if number < last {
+        return Some(Expired)
+    }
+    if number == last && !same {
+        return Some(Changed)
+    }
+    if number > last && number - last != 1 {
+        return Some(Gap)
+    }
+    None
+}
+
+pub fn lookup(
+    mut tx: store.Tx,
+    t: Tables,
+    proof: inbox.Verified,
+    req: Request,
+) -> Result[Answer, Error] {
+    let Some(saved) = store.fetch(tx, t.inboxes, req.route.stream) ?=> Store else {
+        return Error(Invalid)
+    }
+    if !local(mut tx, saved.route.receiver)
+        || saved.route != req.route
+        || req.number == 0
+        || inbox.issuer(proof) != saved.route.issuer
+        || inbox.subject(proof) != saved.route.stream.producer {
+        return Error(Invalid)
+    }
+    let (last, same) = match saved.latest {
+        Some(prior) => (prior.request.number, prior.request == req),
+        None => (0u64, false),
+    }
+    if let Some(reason) = replay(last, req.number, same) {
+        return Ok(Rejected(clone(reason)))
+    }
+    if let Some(prior) = view saved.latest {
+        if same {
+            return Ok(clone(prior.answer))
+        }
+    }
+    Ok(Absent)
+}
+
+pub fn receive[H, A, R, E](
+    mut tx: store.Tx,
+    t: Tables,
+    proof: inbox.Verified,
+    binding: Binding[H, A, R, E],
+    h: H,
+    req: Request,
+) -> Result[Answer, Error] {
+    let prior = lookup(mut tx, t, proof, req)?
+    match prior {
+        Rejected(Changed) => return Error(Conflict),
+        Rejected(Gap) => return Error(Conflict),
+        Absent => (),
+        _ => return Ok(take prior),
+    }
+    if binding.pin != req.pin {
+        return Ok(Rejected(Unsupported))
+    }
+    if let Error(_) = wire_sizes(req) {
+        return Ok(Rejected(Size))
+    }
+    let Ok(input) = std.codec.decode(binding.contract.input, req.payload) else {
+        return Ok(Rejected(Changed))
+    }
+    let applied = store.rollback_writes_on_error(
+        mut tx,
+        scoped fn(mut draft: store.Tx) -> Result[Bytes, Error] {
+            let value = store.rollback_writes_on_error(
+                mut draft,
+                scoped fn(mut work: store.Tx) -> Result[R, Failure[E]] {
+                    (code.callable(binding.apply))(mut work, h, input)
+                },
+            )
+            let result: Result[R, E] = match take value {
+                Ok(take r) => Ok(take r),
+                Error(Refuse(take reason)) => Error(take reason),
+                Error(Abort(take problem)) => return Error(Store(take problem)),
+            }
+            let length = std.codec.encoded_len(binding.contract.result, result) ?=> |_| TooLarge
+            if length > binding.pin.spec.limits.outcome {
+                return Error(TooLarge)
+            }
+            let mut raw: Bytes = list.with_capacity(length)
+            std.codec.encode(binding.contract.result, mut raw, result) ?=> |_| TooLarge
+            Ok(take raw)
+        },
+    )
+    let answer: Answer = match take applied {
+        Ok(take raw) => Done(take raw),
+        Error(TooLarge) => return Ok(Rejected(Size)),
+        Error(take error) => return Error(take error),
+    }
+    let saved = Inbox(
+        route: clone(req.route),
+        latest: Some(Reply(request: clone(req), answer: clone(answer))),
+    )
+    store.put(mut tx, t.inboxes, req.route.stream, saved) ?=> Store
+    Ok(take answer)
+}
+
+pub fn claim(
+    grant: jwtbind.PublicGrant,
+    request: runner.ClaimRequest,
+    decode_bytes: u64,
+    authorize: scoped fn(runner.Caller, Request) -> bool,
+) -> Result[runner.Claimed, ()] {
+    let mut bearer: Option[Bytes] = None
+    let mut id: Option[Bytes] = None
+    for header in request.headers {
+        if header.0 == "authorization" {
+            if let Some(_) = bearer {
+                return Error(())
+            }
+            bearer = Some(clone(header.1))
+        } else if header.0 == "idempotency-key" {
+            if let Some(_) = id {
+                return Error(())
+            }
+            let value = view header.1
+            let n = list.len(value)
+            if n < 4 || value[0] != 34u8 || value[n - 1] != 34u8 {
+                return Error(())
+            }
+            let mut key: Bytes = list.new()
+            if !std.hex.decode(mut key, list.slice(value, 1, n - 1)) {
+                return Error(())
+            }
+            let mut text = string.new()
+            string.push(mut text, "\(key:x)")
+            id = Some(string.into_bytes(take text))
+        }
+    }
+    let Some(token) = take bearer else {
+        return Error(())
+    }
+    let Some(key) = take id else {
+        return Error(())
+    }
+    let identity = jwtbind.verify_public(grant, token) ?=> |_| ()
+    let format: std.json.Format[Wire] = std.json.typed() ?=> |_| ()
+    let wire = std.json.decode_typed(format, clone(request.body), decode_bytes) ?=> |_| ()
+    let unpacked: Request = std.codec.decode(std.codec.of(), wire.data) ?=> |_| ()
+    if !authorize(identity.caller, unpacked) {
+        return Error(())
+    }
+    Ok(runner.Claimed(caller: clone(identity.caller), key: take key))
+}
+
+pub fn endpoint[G: send, H: shareable + inert + send](
+    mut reg: runner.Registry[G, H],
+    endpoint: delivery.EndpointPolicy,
+    authenticate: StaticFn[fn(G, runner.ClaimRequest) -> Result[runner.Claimed, ()] waits],
+    verify: StaticFn[fn(store.Tx, H, runner.Caller, Wire) -> Result[(), ()]],
+    accept: StaticFn[fn(mut store.Tx, H, inbox.Verified, take Wire) -> Result[Wire, ()]],
+) -> Result[(), runner.RegisterError] {
+    let mut headers: List[String] = list.new()
+    list.push(mut headers, "authorization")
+    list.push(mut headers, "idempotency-key")
+    let rule = runner.KeyedRule(
+        claim: runner.Claim(
+            f: authenticate,
+            headers: take headers,
+            claim_bytes: endpoint.claim_bytes,
+            claim_steps: endpoint.claim_steps,
+        ),
+        retention_ms: endpoint.retention_ms,
+        keys_max: endpoint.keys_max,
+        principal_keys_max: endpoint.principal_keys_max,
+    )
+    inbox.bind(
+        mut reg,
+        verify,
+        accept,
+        scoped fn(take key: Bytes) -> runner.HttpBinding {
+            let mut fields: List[runner.FieldSource] = list.new()
+            list.push(mut fields, runner.FieldSource(field: "data", source: Body))
+            runner.HttpBinding(
+                op: string.from(endpoint.op),
+                method: Post,
+                path: string.from(endpoint.path),
+                entry: take key,
+                fields: take fields,
+                mode: Keyed,
+                ok_status: 200,
+                error_status: 409,
+                body_max: endpoint.body_max,
+                arg_max: endpoint.arg_max,
+                deadline_ms: endpoint.deadline_ms,
+                steps: endpoint.steps,
+            )
+        },
+        take rule,
+        endpoint.arg_max,
+        endpoint.steps,
+    )
+}

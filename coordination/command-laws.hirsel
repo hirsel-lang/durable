@@ -1,615 +1,419 @@
-type Digit: codec {
-    value: u64
+type Local: shareable + send {
+    commands: command.Tables,
+    triggers: runner.triggers.Tables,
+    business: store.Table[Bytes, u64]
 }
 
-type Denied: codec + key = NotDigit(u64)
-
-fn append_digit(
-    mut tx: store.Tx,
-    h: ReceiverTables,
-    digit: Digit,
-) -> Result[u64, command.Failure[Denied]] {
-    let n = match store.fetch(tx, h.effects, b"digits") ?=> Abort {
-        Some(value) => value,
-        None => 0u64,
-    }
-    let next = n * 10 + digit.value
-    store.put(mut tx, h.effects, b"digits", next) ?=> Abort
-    if digit.value > 9 {
-        return Error(Refuse(NotDigit(digit.value)))
-    }
-    Ok(next)
+fn local_schema(mut d: store.Declare) -> Result[Local, store.Error] {
+    let triggers = runner.triggers.declare_tables(mut d)?
+    Ok(Local(
+        commands: command.declare_tables(mut d, triggers)?,
+        triggers: take triggers,
+        business: rows(mut d)?,
+    ))
 }
 
-fn revised_schema(mut d: store.Declare) -> Result[ReceiverTables, store.Error] {
-    let mut h = receiver_schema(mut d)?
-    h.revised = true
-    Ok(take h)
+fn digit_contract() -> command.Contract[u64, u64, u64] {
+    result
+        .unwrap(command.contract(
+        "append",
+        1,
+        command.Limits(input: 8, outcome: 12, request_wire: 2048, reply_wire: 2048),
+    ))
 }
 
-fn revised_handler(
-    mut tx: store.Tx,
-    h: ReceiverTables,
-    n: u64,
-) -> Result[u64, command.Failure[Denied]] {
-    store.put(mut tx, h.effects, b"revised", n) ?=> Abort
+fn digit_handler(mut tx: store.Tx, h: Local, n: u64) -> Result[u64, command.Failure[u64]] {
+    store.put(mut tx, h.business, b"effect", n) ?=> Abort
     Ok(n)
 }
 
-fn append_route() -> command.Route {
+fn job_worker(
+    _g: (),
+    _ctx: runner.TriggerContext,
+    _caller: runner.Caller,
+    take _job: command.Job,
+) -> Result[(), Capacity] waits {
+    Ok(())
+}
+
+fn other_worker(
+    _g: (),
+    _ctx: runner.TriggerContext,
+    _caller: runner.Caller,
+    take _job: command.Job,
+) -> Result[(), Capacity] waits {
+    Ok(())
+}
+
+fn local_target() -> command.Target {
+    result.unwrap(command.target(code.describe(job_worker)))
+}
+
+fn limited_stream() -> command.Stream {
+    command.Stream(producer: b"source", channel: b"digits", destination: "ledger")
+}
+
+fn local_ticket(n: u64) -> command.Ticket {
+    command.Ticket(stream: limited_stream(), number: n)
+}
+
+fn local_route(id: store.StoreId) -> command.Route {
     command.Route(
-        stream: command.Stream(producer: b"checkout", channel: b"digits", destination: "merchant"),
+        stream: limited_stream(),
         issuer: 9,
-        operation: "append",
+        writer: id,
+        receiver: id,
+        execute: "change",
         lookup: "lookup",
     )
 }
 
-fn append_operation() -> command.Operation[ReceiverTables, Digit, u64, Denied] {
-    result.unwrap(command.operation(append_route(), code.describe(append_digit)))
-}
-
-fn collect(
-    mut tx: store.Tx,
-    h: Producer,
-    ticket: command.Ticket,
-    outcome: Result[u64, Denied],
-) -> Result[(), store.Error] {
-    let n = match store.fetch(tx, h.totals, b"callbacks")? {
-        Some(value) => value,
-        None => 0u64,
-    }
-    if let Ok(value) = outcome {
-        store.put(mut tx, h.totals, b"result", value)?
-    }
-    store.put(mut tx, h.totals, b"callbacks", n * 10 + ticket.number)
-}
-
-fn sender(h: Producer) -> command.Sender[Producer, ReceiverTables, Digit, u64, Denied] {
-    command.sender(
-        h.commands,
-        h.workers,
-        targets(),
-        append_operation(),
-        command.Policy(outstanding: 4, attempts: 2, backoff_ms: 60000),
-        Some(code.describe(collect)),
+fn local_policy() -> command.Policy {
+    command.Policy(
+        outstanding: 2,
+        pending_bytes: 2048,
+        history: 1,
+        history_bytes: 128,
+        attempts: 2,
+        backoff_ms: 10,
     )
 }
 
-fn enqueue(mut tx: store.Tx, h: Producer) -> Result[(), delivery.Error] {
-    let missing = offline(h)
-    for n in [8u64, 9u64] {
-        let _ = command.send(mut tx, missing, Digit(value: n))?
+fn local_sender(h: Local) -> command.Sender[u64, u64, u64] {
+    let cb: Option[
+        StaticFn[
+            fn(mut store.Tx, Local, command.Ticket, Result[u64, u64]) -> Result[(), store.Error],
+        ],
+    ] = None
+    let binding = result
+        .unwrap(command.bind(digit_contract(), code.describe(digit_handler), b"append"))
+    result
+        .unwrap(command.sender(
+        h.commands,
+        local_target(),
+        limited_stream(),
+        digit_contract(),
+        command.pin(binding),
+        cb,
+        b"",
+    ))
+}
+
+fn queue_change(mut tx: store.Tx, h: Local) -> Result[command.Ticket, command.Error] {
+    store.put(mut tx, h.business, b"changed", 1u64) ?=> Store
+    command.send(mut tx, local_sender(h), 7u64)
+}
+
+fn usage(db: store.Db, h: Local) -> command.Usage waits {
+    let got = result
+        .unwrap(store.look(
+        result.unwrap(store.reader(db)),
+        store.snapshot(db),
+        None,
+        h,
+        fn(tx, local) -> Result[command.Usage, ()] {
+            Ok(command.usage(tx, local.commands, limited_stream()) ?=> |_| ())
+        },
+    ))
+    let Seen(store.Seen(value: Ok(take state), ..)) = take got else {
+        fail("missing usage")
     }
-    let dest = sender(h)
-    for n in [3u64, 1u64, 4u64, 10u64] {
-        let _ = command.send(mut tx, dest, Digit(value: n))?
+    take state
+}
+
+fn admission_bytes(mut tx: store.Tx, h: Local) -> Result[(), command.Error] {
+    let route = local_route(store.info(mut tx).id.store)
+    let measure = store.rollback_writes_on_error(
+        mut tx,
+        scoped fn(mut draft: store.Tx) -> Result[(), u64] {
+            let _ = result
+                .unwrap(command.open_sender(
+                mut draft,
+                h.commands,
+                route,
+                local_target(),
+                local_policy(),
+                1,
+            ))
+            let _ = result.unwrap(queue_change(mut draft, h))
+            Error(result.unwrap(command.usage(draft, h.commands, limited_stream())).charged)
+        },
+    )
+    let Error(cost) = measure else {
+        fail("measurement committed")
     }
-    store.put(mut tx, h.totals, b"sent", 4u64) ?=> Store
+    require(cost > 8, "missing framing")
+    for budget in [cost - 1, cost] {
+        let mut policy = local_policy()
+        policy.pending_bytes = budget
+        let trial = store.rollback_writes_on_error(
+            mut tx,
+            scoped fn(mut draft: store.Tx) -> Result[(), command.Error] {
+                command.open_sender(mut draft, h.commands, route, local_target(), policy, 1)?
+                let _ = queue_change(mut draft, h)?
+                let used = command.usage(draft, h.commands, limited_stream())?
+                require(used.pending == 1 && used.charged == budget, "reservation")
+                Error(Conflict)
+            },
+        )
+        match trial {
+            Error(Conflict) => require(budget == cost, "over budget accepted"),
+            Error(Exhausted) => require(budget < cost, "exact budget refused"),
+            _ => fail("unexpected budget response"),
+        }
+    }
     Ok(())
 }
 
-fn offline(h: Producer) -> command.Sender[Producer, ReceiverTables, Digit, u64, Denied] {
-    let mut route = append_route()
-    route.stream.destination = "offline"
-    command.sender(
+fn register_local(mut tx: store.Tx, h: Local) -> Result[(), command.Error] {
+    let route = local_route(store.info(mut tx).id.store)
+    admission_bytes(mut tx, h)?
+    command.open_sender(mut tx, h.commands, route, local_target(), local_policy(), 1)?
+    let Error(
+        Conflict,
+    ) = command.open_sender(mut tx, h.commands, route, local_target(), local_policy(), 2) else {
+        fail("two stream quotas")
+    }
+    let mut changed = local_policy()
+    changed.outstanding += 1
+    let Error(
+        Conflict,
+    ) = command.open_sender(mut tx, h.commands, route, local_target(), changed, 1) else {
+        fail("two policies")
+    }
+    let other = result.unwrap(command.target(code.describe(other_worker)))
+    let Error(
+        Conflict,
+    ) = command.open_sender(mut tx, h.commands, route, other, local_policy(), 1) else {
+        fail("two workers")
+    }
+    let mut alternate: command.Route = clone(route)
+    alternate.stream.channel = b"overflow"
+    let Error(
+        Exhausted,
+    ) = command.open_sender(mut tx, h.commands, alternate, local_target(), local_policy(), 1) else {
+        fail("stream quota")
+    }
+    let wrong: Result[
+        command.Contract[Bytes, u64, u64],
+        command.Error,
+    ] = command.contract(
+        "append",
+        1,
+        command.Limits(input: 8, outcome: 12, request_wire: 2048, reply_wire: 2048),
+    )
+    let swapped: command.Contract[Bytes, u64, u64] = result.unwrap(take wrong)
+    let binding = result
+        .unwrap(command.bind(digit_contract(), code.describe(digit_handler), b"append"))
+    let cb: Option[
+        StaticFn[
+            fn(mut store.Tx, Local, command.Ticket, Result[u64, u64]) -> Result[(), store.Error],
+        ],
+    ] = None
+    let Error(
+        Conflict,
+    ) = command.sender(
         h.commands,
-        h.workers,
-        targets(),
-        result.unwrap(command.operation(take route, code.describe(append_digit))),
-        command.Policy(outstanding: 2, attempts: 1, backoff_ms: 10),
-        None,
-    )
-}
-
-fn ticket(number: u64, missing: bool) -> command.Ticket {
-    let mut stream: command.Stream = clone(append_route().stream)
-    if missing {
-        stream.destination = "offline"
-    }
-    command.Ticket(stream: take stream, number)
-}
-
-fn observed(
-    db: store.Db,
-    h: Producer,
-    number: u64,
-    missing: bool,
-) -> Option[command.Status[u64, Denied]] waits {
-    let got = result
-        .unwrap(store.look(
-        result.unwrap(store.reader(db)),
-        store.snapshot(db),
-        None,
-        ((clone(h) : Producer), number, missing),
-        fn(tx, env) -> Result[Option[command.Status[u64, Denied]], ()] {
-            let dest = if env.2 {
-                offline(env.0)
-            } else {
-                sender(env.0)
-            }
-            Ok(command.status(tx, dest, ticket(env.1, env.2)) ?=> |_| ())
-        },
-    ))
-    let Seen(store.Seen(value: Ok(take saved), ..)) = take got else {
-        fail("command snapshot")
-    }
-    take saved
-}
-
-fn head_row(db: store.Db, h: Producer, number: u64, missing: bool) -> Option[delivery.Row] waits {
-    let got = result
-        .unwrap(store.look(
-        result.unwrap(store.reader(db)),
-        store.snapshot(db),
-        None,
-        ((clone(h) : Producer), ticket(number, missing)),
-        fn(tx, env) -> Result[Option[delivery.Row], store.Error] {
-            command.delivery_row(tx, env.0.workers, env.1)
-        },
-    ))
-    let Seen(store.Seen(value: Ok(take saved), ..)) = take got else {
-        fail("command head")
-    }
-    take saved
-}
-
-fn seed_commands(
-    dir: Dir,
-    c: Clock,
-    r: Random,
-    tasks: Tasks,
-) -> Result[delivery.Row, store.Error] waits {
-    let mut db = store.open(tasks, dir, c, r, settings())?
-    let h = store.bind_declaration(mut db, Migrate, producer_schema)?
-    let aborted = store.run(
-        mut db,
-        None,
-        h,
-        fn(mut tx, t) -> Result[(), delivery.Error] {
-            enqueue(mut tx, t)?
-            Error(Conflict)
-        },
-    )?
-    let Aborted(store.Undone(value: Conflict, ..)) = aborted else {
-        fail("sender rollback")
-    }
-    require(
-        store.get(store.reader(db)?, store.snapshot(db), h.totals, b"sent")? == None
-            && observed(db, h, 1, false) == None
-            && head_row(db, h, 1, false) == None,
-        "aborted send escaped",
-    )
-    let change = store.run(mut db, None, h, enqueue)
-    committed(mut db, take change)
-    let full = store.run(
-        mut db,
-        None,
-        h,
-        fn(mut tx, t) -> Result[command.Ticket, delivery.Error] {
-            command.send(mut tx, sender(t), Digit(value: 5))
-        },
-    )?
-    let Aborted(store.Undone(value: Exhausted, ..)) = full else {
-        fail("queue overflow")
-    }
-    require(
-        store.get(store.reader(db)?, store.snapshot(db), h.totals, b"sent")? == Some(4u64)
-            && observed(db, h, 4, false) == Some(Pending)
-            && observed(db, h, 5, false) == None
-            && head_row(db, h, 2, false) == None,
-        "queue did not commit atomically",
-    )
-    let first = option.unwrap(head_row(db, h, 1, false))
-    store.close(take db)?
-    Ok(take first)
-}
-
-fn sent_command(
-    c: Clock,
-    arrived: Receiver[Sent],
-    path: String,
-    number: u64,
-) -> (Bytes, delivery.Operation) waits {
-    let Ok(
-        Sent(headers: take raw, body: take body),
-    ) = channel.receive_until(
-        arrived,
-        At(c, std.clock.deadline_after_ms(host.mono_ns(c), 4000)),
+        local_target(),
+        limited_stream(),
+        swapped,
+        command.pin(binding),
+        cb,
+        b"",
     ) else {
-        fail("worker did not send command")
+        fail("wrong codec")
     }
-    let head = result.unwrap(string.from_utf8(take raw))
-    require(std.string.find(head, 0, path) != None, "wrong endpoint")
-    let prefix = "Idempotency-Key: \""
-    let start = option.unwrap(std.string.find(head, 0, prefix)) + list.len(string.as_bytes(prefix))
-    let end = option.unwrap(std.string.find(head, start, "\""))
-    let mut key: Bytes = list.new()
-    require(std.hex.decode(mut key, list.slice(string.as_bytes(head), start, end)), "key")
-    let wire: delivery.Wire = result
-        .unwrap(std.json.decode_typed(result.unwrap(std.json.typed()), take body, 262144))
-    {
-        let Invoke(req) = view wire.operation else {
-            fail("wrong command")
-        }
-        require(req.ticket == ticket(number, false), "wrong head")
-    }
-    let delivery.Wire(operation: take op) = take wire
-    (take key, take op)
+    Ok(())
 }
 
-fn assert_refusals(net: Net, c: Clock, server: Server, first: delivery.Row) waits {
-    let Invoke(req) = view first.job.op else {
-        fail("first command")
+fn fences(mut tx: store.Tx, h: Local) -> Result[(), command.Error] {
+    let run = option.unwrap(command.usage(tx, h.commands, limited_stream())?.run)
+    let p = option.unwrap(runner.triggers.fetch_pending(tx, h.triggers, run) ?=> Store)
+    let Body(stale) = runner.triggers.start(mut tx, h.triggers, p, b"first") ?=> Trigger else {
+        fail("start")
     }
-    let mut wrong: command.Request = clone(req)
-    wrong.ticket.stream.channel = b"other"
+    let Body(active) = runner.triggers.start(mut tx, h.triggers, p, b"first") ?=> Trigger else {
+        fail("restart")
+    }
+    let Error(StaleAttempt) = runner.triggers.fence(mut tx, h.triggers, stale) else {
+        fail("stale worker authorized")
+    }
+    runner.triggers.park_doubt(mut tx, h.triggers, active, 1, 1) ?=> Trigger
     require(
-        post(net, c, server.addr, "/receive", SESSION_ONE, first.wire_key, Invoke(take wrong))
-            .status
-            == 401,
-        "wrong producer scope",
+        command.status(tx, h.commands, local_ticket(1), digit_contract())? == Blocked(Parked, 0u64),
+        "lost operator hold",
     )
-    let mut later: command.Request = clone(req)
-    later.ticket.number = 2
+    let Error(Held) = command.retry(mut tx, h.commands, local_target(), local_ticket(1), 0) else {
+        fail("escaped hold")
+    }
+    runner.triggers.release(mut tx, h.triggers, run, None) ?=> Trigger
+    runner.triggers.cancel_obligation(mut tx, h.triggers, run) ?=> Trigger
     require(
-        post(net, c, server.addr, "/receive", SESSION_ONE, b"future", Invoke(take later)).status
-            == 409,
-        "gap accepted",
+        command.status(tx, h.commands, local_ticket(1), digit_contract())?
+            == Blocked(Cancelled, 0u64),
+        "lost cancellation",
     )
-    let mut bad: command.Request = clone(req)
-    bad.contract = b"incompatible"
+    let Error(Held) = command.retry(mut tx, h.commands, local_target(), local_ticket(1), 0) else {
+        fail("escaped cancel")
+    }
+    runner.triggers.finish_cancel(mut tx, h.triggers, p) ?=> Trigger
     require(
-        post(net, c, server.addr, "/receive", SESSION_ONE, b"wrong-schema", Invoke(take bad)).status
-            == 401,
-        "schema accepted",
+        command.status(tx, h.commands, local_ticket(1), digit_contract())?
+            == Blocked(Interrupted, 0u64),
+        "lost head",
     )
-    let result = post(net, c, server.addr, "/lookup", SESSION_ONE, b"absent", first.job.op)
-    require(result.proof == Some(NoProof), "refused command has receipt")
+    command.retry(mut tx, h.commands, local_target(), local_ticket(1), 0)?
+    let Error(Stale) = command.retry(mut tx, h.commands, local_target(), local_ticket(1), 0) else {
+        fail("stale repair")
+    }
+    let Error(Stale) = command.retry(mut tx, h.commands, local_target(), local_ticket(2), 1) else {
+        fail("overtook head")
+    }
+    Ok(())
 }
 
-fn interrupt_result(
+fn restored_writer(
+    root: Dir,
     dir: Dir,
     c: Clock,
     r: Random,
     tasks: Tasks,
-    first: delivery.Row,
-    proof: delivery.Proof,
+    run: runner.triggers.Id,
 ) -> Result[(), store.Error] waits {
-    let mut db = store.open(tasks, dir, c, r, settings())?
-    let h = store.bind_declaration(mut db, Open, producer_schema)?
-    let ack = evidence(first, proof)
-    let missing = store.run(
-        mut db,
-        None,
-        ((clone(h) : Producer), (clone(ack) : delivery.Ack)),
-        fn(mut tx, input) -> Result[(), delivery.Error] {
-            let t = view input.0
-            let changed: command.Sender[
-                Producer,
-                ReceiverTables,
-                Digit,
-                u64,
-                Denied,
-            ] = command.sender(
-                t.commands,
-                t.workers,
-                targets(),
-                append_operation(),
-                command.Policy(outstanding: 4, attempts: 2, backoff_ms: 60000),
-                None,
-            )
-            command.acknowledge(mut tx, changed, t, input.1)
-        },
-    )?
-    let Aborted(store.Undone(value: Conflict, ..)) = missing else {
-        fail("missing callback acknowledged")
+    let capture = directory(root)
+    let branch = directory(root)
+    let _ = result
+        .unwrap(store.backup_with_writer(
+        tasks,
+        dir,
+        capture,
+        c,
+        r,
+        settings(),
+        b"0123456789abcdef",
+    ))
+    let child = result
+        .unwrap(store.restore(
+        tasks,
+        capture,
+        branch,
+        c,
+        r,
+        settings(),
+        Latest,
+        store.restore_attempt(r),
+    ))
+    let mut db = store.open(tasks, branch, c, r, settings())?
+    let h = store.bind_declaration(mut db, Open, local_schema)?
+    require(
+        store.identity(db) == child.child && !runner.triggers.serving_origin(run, child.child),
+        "restored job gained authority",
+    )
+    let change = store.run(mut db, None, h, queue_change)?
+    let Aborted(store.Undone(value: Conflict, ..)) = change else {
+        fail("restored writer admitted")
     }
-    let aborted = store.run(
-        mut db,
-        None,
-        ((clone(h) : Producer), take ack),
-        fn(mut tx, input) -> Result[(), delivery.Error] {
-            command.acknowledge(mut tx, sender(input.0), input.0, input.1)?
-            require(
-                store.fetch(tx, input.0.totals, b"callbacks") ?=> Store == Some(1u64),
-                "callback not applied",
-            )
-            Error(Exhausted)
-        },
-    )?
-    let Aborted(store.Undone(value: Exhausted, ..)) = aborted else {
-        fail("interrupted callback")
-    }
-    require(
-        store.get(store.reader(db)?, store.snapshot(db), h.totals, b"callbacks")? == None
-            && head_row(db, h, 2, false) == None,
-        "interrupted callback escaped",
-    )
-    store.close(take db)
-}
-
-fn wrong_issuer(
-    sink: Dir,
-    c: Clock,
-    r: Random,
-    tasks: Tasks,
-    net: Net,
-    trace_sink: Telemetry,
-    auth_time: Clock,
-    first: delivery.Row,
-) -> Result[(), store.Error] waits {
-    let issuer = jwtbind.issuer_defaults("kit.test", "merchant", 8, std.jwt.allow(EdDsa))
-    let other = result.unwrap(jwtbind.static_verifier(take issuer, PUBLIC_KEYS, auth_time))
-    let grant = jwtbind.public_grant(other)
-    let identity = result.unwrap(jwtbind.verify_public(grant, string.as_bytes(SESSION_ONE)))
-    require(
-        identity.caller.issuer == 8 && identity.caller.subject == b"checkout",
-        "wrong-authority fixture",
-    )
-    let server = start_receiver(sink, c, r, tasks, net, grant, trace_sink)
-    require(
-        post(net, c, server.addr, "/receive", SESSION_ONE, first.wire_key, first.job.op).status
-            == 401,
-        "wrong issuer",
-    )
-    stop_receiver(take server)
-    let mut db = store.open(tasks, sink, c, r, settings())?
-    let h = store.bind_declaration(mut db, Open, receiver_schema)?
-    require(
-        store.get(store.reader(db)?, store.snapshot(db), h.effects, b"digits")? == None,
-        "wrong issuer wrote",
-    )
+    require(usage(db, h).pending == 2, "restored queue changed")
     store.close(take db)
 }
 
 @test
-fn ordered_commands(
-    root: Dir,
-    c: Clock,
-    r: Random,
-    tasks: Tasks,
-    net: Net,
-    trace_sink: Telemetry,
-) -> Result[(), store.Error] waits {
+fn ordered_commands(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Error] waits {
     let dir = directory(root)
-    let sink = directory(root)
-    let first = seed_commands(dir, c, r, tasks)?
-    let (auth_time, take auth_hand) = provide.clock(0, 1500000)
-    wrong_issuer(sink, c, r, tasks, net, trace_sink, auth_time, first)?
-    let valid = verifier(auth_time)
-    let mut lost: Option[delivery.Proof] = None
-    for cut in 0u64 .. 3u64 {
-        let server = start_receiver(sink, c, r, tasks, net, jwtbind.public_grant(valid), trace_sink)
-        if cut == 0 {
-            assert_refusals(net, c, server, first)
-        }
-        if cut == 1 {
-            let replay = post(
-                net,
-                c,
-                server.addr,
-                "/receive",
-                SESSION_ONE,
-                first.wire_key,
-                first.job.op,
-            )
-            require(
-                !replay.replayed && replay.proof == lost,
-                "business receipt after transport expiry",
-            )
-        }
-        let (outside, port) = provide.net(bytes 65536)
-        let (notify, arrived): (Sender[Sent], Receiver[Sent]) = channel.new(1)
-        let (reply, answers): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
-        let peer = task.spawn(
-            tasks,
-            bytes 1048576,
-            HeldReply(
-                port: take port,
-                seen: take notify,
-                replies: if cut == 1 {
-                    4u64
-                } else {
-                    1u64
-                },
-                reply: take answers,
-            ),
-            serve_reply,
-        )
-        let ProducerHostRun(
-            stop: take stop,
-            finished: take completed,
-            run: take run,
-        ) = start_producer(dir, c, r, tasks, net, outside, trace_sink)
-        if cut > 0 {
-            let (key, op) = sent_command(
-                c,
-                arrived,
-                "POST /lookup ",
-                if cut == 1 {
-                    1u64
-                } else {
-                    4u64
-                },
-            )
-            let found = post(net, c, server.addr, "/lookup", SESSION_TWO, key, op)
-            require(found.proof == lost, "recovery lost original outcome")
-            result.unwrap(channel.send(reply, response_bytes(option.unwrap(clone(found.proof)))))
-            require(result.unwrap(channel.receive(completed)), "lookup fold failed")
-        }
-        if cut == 1 {
-            for number in 2u64 .. 4u64 {
-                let (key, op) = sent_command(c, arrived, "POST /receive ", number)
-                let proof = send_proof(net, c, server, SESSION_TWO, key, op)
-                result.unwrap(channel.send(reply, response_bytes(proof)))
-                require(result.unwrap(channel.receive(completed)), "ordered fold failed")
-            }
-        }
-        if cut < 2 {
-            let (key, op) = sent_command(
-                c,
-                arrived,
-                "POST /receive ",
-                if cut == 0 {
-                    1u64
-                } else {
-                    4u64
-                },
-            )
-            if cut == 0 {
-                require(key == first.wire_key && op == first.job.op, "initial durable identity")
-            }
-            let proof = send_proof(net, c, server, SESSION_TWO, key, op)
-            require(
-                send_proof(
-                    net,
-                    c,
-                    server,
-                    SESSION_ONE,
-                    if cut == 0 {
-                        b"duplicate"
-                    } else {
-                        b"again"
-                    },
-                    op,
-                )
-                    == proof,
-                "duplicate outcome",
-            )
-            if cut == 0 {
-                let Invoke(req) = view op else {
-                    fail("missing request")
-                }
-                let mut changed: command.Request = clone(req)
-                changed.payload = delivery.encode_key(Digit(value: 2))?
-                require(
-                    post(
-                        net,
-                        c,
-                        server.addr,
-                        "/receive",
-                        SESSION_ONE,
-                        b"changed",
-                        Invoke(take changed),
-                    )
-                        .status
-                        == 409,
-                    "changed duplicate",
-                )
-                let mut wrong: command.Request = clone(req)
-                wrong.ticket.stream.producer = b"other"
-                require(
-                    post(net, c, server.addr, "/receive", SESSION_ONE, key, Invoke(take wrong))
-                        .status
-                        == 401,
-                    "wrong producer replay",
-                )
-            }
-            let _ = task.cancel_join(take run)
-            let _ = task.cancel_join(take peer)
-            let Server(head: take receiver, ..) = take server
-            let _ = task.cancel_join(take receiver)
-            if cut == 0 {
-                interrupt_result(dir, c, r, tasks, first, proof)?
-                let revised = receiver_with(
-                    sink,
-                    c,
-                    r,
-                    tasks,
-                    net,
-                    jwtbind.public_grant(valid),
-                    trace_sink,
-                    code.describe(revised_schema),
-                )
-                let Invoke(original) = view first.job.op else {
-                    fail("missing command")
-                }
-                let mut next: command.Request = clone(original)
-                next.ticket.number = 2
-                require(
-                    post(
-                        net,
-                        c,
-                        revised.addr,
-                        "/receive",
-                        SESSION_ONE,
-                        b"revised",
-                        Invoke(take next),
-                    )
-                        .status
-                        == 409,
-                    "revised handler consumed old signature",
-                )
-                stop_receiver(take revised)
-                host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 1501))
-            }
-            lost = Some(take proof)
-        } else {
-            result.unwrap(channel.send(stop, ()))
-            let Ok(Ok(Stopped(_))) = task.join(take run) else {
-                fail("producer stop")
-            }
-            result.unwrap(task.join(take peer))
-            stop_receiver(take server)
-        }
-    }
     let mut db = store.open(tasks, dir, c, r, settings())?
-    let h = store.bind_declaration(mut db, Open, producer_schema)?
-    let original = option.unwrap(head_row(db, h, 1, false))
-    let Confirmed(receipt) = view original.disposition else {
-        fail("missing original receipt")
-    }
-    act(mut db, h, Acknowledge(evidence(first, receipt)))
-    require(
-        observed(db, h, 1, false) == Some(Confirmed(3u64))
-            && observed(db, h, 2, false) == Some(Confirmed(31u64))
-            && observed(db, h, 3, false) == Some(Confirmed(314u64))
-            && observed(db, h, 4, false) == Some(Refused(NotDigit(10))),
-        "sender receipts",
-    )
-    require(
-        store.get(store.reader(db)?, store.snapshot(db), h.totals, b"callbacks")? == Some(1234u64)
-            && store.get(store.reader(db)?, store.snapshot(db), h.totals, b"result")?
-                == Some(314u64),
-        "result handler repeated or skipped",
-    )
-    require(
-        observed(db, h, 1, true) == Some(Blocked(0u64)) && head_row(db, h, 2, true) == None,
-        "blocked head overtaken",
-    )
-    let blocked = option.unwrap(head_row(db, h, 1, true))
-    let retry = store.run(
+    let h = store.bind_declaration(mut db, Migrate, local_schema)?
+    let change = store.run(mut db, None, h, register_local)
+    committed(mut db, take change)
+    let aborted = store.run(
         mut db,
         None,
         h,
-        fn(mut tx, t) -> Result[(), delivery.Error] {
-            command.retry(mut tx, offline(t), ticket(1, true), 0)
+        fn(mut tx, t) -> Result[(), command.Error] {
+            let _ = queue_change(mut tx, t)?
+            Error(Conflict)
+        },
+    )?
+    let Aborted(store.Undone(value: Conflict, ..)) = aborted else {
+        fail("rollback")
+    }
+    require(
+        usage(db, h).pending == 0
+            && usage(db, h).charged == 0
+            && store.get(store.reader(db)?, store.snapshot(db), h.business, b"changed")? == None,
+        "aborted send escaped",
+    )
+    let mut observed: List[u64] = list.new()
+    for number in [1u64, 2u64] {
+        let change = store.run(mut db, None, h, queue_change)
+        let actual = committed(mut db, take change)
+        require(actual == local_ticket(number), "ticket order")
+        list.push(mut observed, actual.number)
+    }
+    observed_trace(observed)
+    let full = store.run(mut db, None, h, queue_change)?
+    let Aborted(store.Undone(value: Exhausted, ..)) = full else {
+        fail("queue overflow")
+    }
+    let guarded = store.run(mut db, None, h, fences)
+    committed(mut db, take guarded)
+    let before = usage(db, h)
+    let run = option.unwrap(before.run)
+    let launched = store.run(
+        mut db,
+        None,
+        ((clone(h) : Local), run),
+        fn(mut tx, env) -> Result[(), runner.triggers.Error] {
+            let p = option.unwrap(
+                runner.triggers.fetch_pending(tx, env.0.triggers, env.1) ?=> Store,
+            )
+            let Body(
+                attempt,
+            ) = runner.triggers.start(mut tx, env.0.triggers, p, b"revision")? else {
+                fail("trigger held")
+            }
+            runner.triggers.finish_launch_refused(mut tx, env.0.triggers, attempt, 8192, 4096)
         },
     )
-    committed(mut db, take retry)
-    let retrying = option.unwrap(head_row(db, h, 1, true))
-    require(
-        retrying.wire_key == blocked.wire_key
-            && retrying.job.op == blocked.job.op
-            && retrying.job.generation == 1
-            && observed(db, h, 1, true) == Some(Uncertain)
-            && head_row(db, h, 2, true) == None,
-        "retry changed command",
-    )
+    committed(mut db, take launched)
     store.close(take db)?
-    let mut receiver = store.open(tasks, sink, c, r, settings())?
-    let rs = store.bind_declaration(mut receiver, Open, receiver_schema)?
+    restored_writer(root, dir, c, r, tasks, run)?
+    let mut reopened = store.open(tasks, dir, c, r, settings())?
+    let v = store.bind_declaration(mut reopened, Open, local_schema)?
+    require(usage(reopened, v) == before, "restart changed pending reservations")
+    for _i in 0u64 .. 10u64 {
+        let retry = store.run(
+            mut reopened,
+            None,
+            v,
+            fn(mut tx, t) -> Result[(), command.Error] {
+                require(
+                    command.status(tx, t.commands, local_ticket(1), digit_contract())?
+                        == Blocked(Launch, 1u64),
+                    "launch refusal",
+                )
+                require(
+                    command.status(tx, t.commands, local_ticket(2), digit_contract())? == Pending,
+                    "head overtaken",
+                )
+                require(
+                    command.status(tx, t.commands, local_ticket(3), digit_contract())? == Unknown,
+                    "unissued",
+                )
+                command.retry(mut tx, t.commands, local_target(), local_ticket(1), 1)
+            },
+        )?
+        let Aborted(store.Undone(value: Held, ..)) = retry else {
+            fail("retried while outstanding refusal retained")
+        }
+    }
     require(
-        store.get(store.reader(receiver)?, store.snapshot(receiver), rs.effects, b"digits")?
-            == Some(314u64),
-        "receiver updates out of order or repeated",
+        runner.triggers.count_outcomes(
+            store.reader(reopened)?,
+            store.snapshot(reopened),
+            v.triggers,
+        )?
+            == 1,
+        "exceptional history",
     )
-    require(
-        store.get(store.reader(receiver)?, store.snapshot(receiver), rs.effects, b"revised")?
-            == None,
-        "incompatible handler wrote",
-    )
-    let _ = take auth_hand
-    store.close(take receiver)
+    store.close(take reopened)
 }

@@ -1,95 +1,158 @@
 # Ordered commands
 
 Use `command` when every operation matters. A stream is one producer, channel
-and destination Place. Two operations on that stream share the same sequence.
-Use `outbox` for the latest value of a key and `fanout` for independent
+and destination Place. Operations on that stream share a sequence. Use
+`outbox` to replace the latest value of a key and `fanout` for independent
 recipient obligations.
 
 ## Send a digit
 
-This example uses the declarations in [the executable consumer](command-laws.hirsel).
-The receiver appends a digit to a number and returns the new number. Define
-the operation once for both Places. The issuer and subject identify the
-authorized producer. The two operation names resolve at the destination.
+The [shared declarations](../ci/commands/shared.hirsel) specify a name,
+semantic version, request type, success type, refusal type and limits.
 
 ```hirsel
-fn append_operation() -> command.Operation[ReceiverTables, Digit, u64, Denied] {
-    let route = command.Route(
-        stream: command.Stream(producer: b"checkout", channel: b"digits", destination: "merchant"),
-        issuer: 9,
-        operation: "append",
-        lookup: "lookup",
-    )
-    result.unwrap(command.operation(take route, code.describe(append_digit)))
-}
-
-fn sender(h: Producer) -> command.Sender[Producer, ReceiverTables, Digit, u64, Denied] {
-    command.sender(
-        h.commands,
-        h.workers,
-        targets(),
-        append_operation(),
-        command.Policy(outstanding: 4, attempts: 2, backoff_ms: 60000),
-        Some(code.describe(collect)),
-    )
-}
-
-fn submit_digit(mut tx: store.Tx, h: Producer) -> Result[command.Ticket, delivery.Error] {
-    store.put(mut tx, h.totals, b"sent", 1u64) ?=> Store
-    command.send(mut tx, sender(h), Digit(value: 3))
+fn digit(version: u64) -> command.Contract[u64, u64, u64] {
+    result.unwrap(command.contract(
+        "append",
+        version,
+        command.Limits(input: 8, outcome: 12, request_wire: 2048, reply_wire: 2048),
+    ))
 }
 ```
 
-Propagate errors out of the transaction. The ticket becomes durable with
-the business write. The sender schedules only the head, after commit.
-The worker resolves fresh endpoint and credential grants outside Store.
+The [receiver](../ci/commands/receiver.hirsel) binds its own function and
+exports `command.pin(binding)` as deployment data. The producer needs only
+the contract and the trusted pin. Include the same shared application types
+on both sides when using nominal records.
 
-## Bind both Places
+```hirsel
+let binding = command.bind(digit(1), code.describe(append), b"append")?
+```
 
-* Declare `command.declare_tables(mut d)?` on each Place. The
-  [producer](producer-laws.hirsel) also declares delivery, triggers and
-  steps, registers the worker, supervisor and fold with `delivery.register`,
-  and allows both trigger targets. Grant only the declared destination's
-  send and lookup routes to the worker. Use `delivery.run_worker` and
-  `delivery.drive`. The `Invoke` fold calls
-  `command.acknowledge(mut tx, sender(h), h, ack)`.
-* On the [receiver](receiver-laws.hirsel), use `delivery.bind` for both
-  endpoints. Use `delivery.claim` with the trusted issuer and audience.
-  Check `command.authorized(append_operation(), caller, request)` for
-  `Invoke(request)` before keyed replay and in the transaction verifier.
-  Pass the resulting `inbox.Verified` to `command.receive` or
-  `command.lookup`. Select the operation from trusted local declarations.
-* The handler returns `Ok(value)`, `Error(Refuse(reason))` or
-  `Error(Abort(problem))`. Success commits the writes and receipt together.
-  A refusal rolls back the handler's writes and commits the refusal as the
-  original outcome. An abort leaves the ticket unresolved. The receiver
-  pins the originating Store on first acceptance, rejects gaps and changed
-  duplicates, and retains exact receipts beyond transport key expiry.
-* The optional result handler receives the ticket and `Result[R, E]`.
-  Pass `None` to omit it. The handler's writes, acknowledgement and release
-  of the next head commit together. A failed fold leaves the head open.
-  Keep both handlers available for outstanding tickets. The operation
-  binds the static function identity, codec schemas and storage fingerprint.
-  Function revisions participate when the build provides them. A changed
-  contract or missing callback cannot settle an earlier ticket.
+Prepare the sender once. In the [producer](../ci/commands/producer.hirsel)
+the callback is `collect`. Pass a typed `None` to omit a callback.
 
-## Inspect and retry
+```hirsel
+let dest = command.sender(
+    h.commands, target(), stream("ledger"), digit(1), pin,
+    Some(code.describe(collect)), b"collect",
+)?
+let ticket = command.send(mut tx, dest, 3u64)?
+```
 
-`command.status(tx, sender(h), ticket)` returns `None` for an unknown ticket.
-`Pending` includes queued successors. `Uncertain` means an attempt may have
-reached the receiver. `Confirmed(value)` and `Refused(reason)` are final.
-`Blocked(generation)` means the automatic attempt budget ran out without
-proof. Inspect `command.delivery_row` for the active run and retry history.
-After repair, call `command.retry(mut tx, sender(h), ticket, generation)`
-from an authorized transaction. This preserves the request and original
-transport key. Runner administrative holds still require operator repair.
+Propagate errors out of the transaction. Each successful send allocates a new
+ticket. To tolerate a lost response to an application request, see `submit`
+in the producer. Save the authenticated caller, stable intent ID, exact plan
+and ticket with the business write. On retry, return the saved ticket before
+any mutation and reject changed input. The example retains intents for the
+life of the application. In production retain them throughout the promised
+retry horizon and budget that application history separately.
 
-`outstanding` bounds unsettled commands per stream. A full stream returns
-`Exhausted` without dropping or coalescing any ticket. `attempts` bounds
-scheduled runs per generation, with supervisor checks every `backoff_ms`.
-An unresolved head blocks only its own stream. Size the Store for retained
-ticket history and both endpoints for the largest request and echoed
-receipt. The library never expires business receipts.
+## Configure the Places
 
-Run the consumer with
-`hirsel test coordination --frozen --rerun --exact hirsel.ai/coordination@1/laws/ordered_commands`.
+1. Declare Runner trigger tables and pass them to `command.declare_tables`.
+   Agree on a `Route` with the producer subject and issuer, channel, destination,
+   both Store identities and two logical operation names. Configure a finite
+   stream quota. Bind each stream once with `open_receiver` and `open_sender`
+   in trusted transactions. Keep the route, worker target and policy fixed.
+   Deploy receiver support for each contract and distribute its pin before
+   sending that version.
+2. On the receiver register two keyed `command.endpoint` bindings. Use
+   `command.claim` with a trusted issuer and audience. Check the caller and
+   allowed route with `command.authorized` against a trusted grant before
+   keyed replay. Use `command.verify` in the transaction against the saved
+   route. Decode with `command.request`. Select the exact
+   local binding for `command.receive` and return a `command.packet` containing
+   the request and its answer. The separate `command.lookup` path needs
+   only current authority and the saved request. Keep it available when
+   retiring executable handlers.
+3. On the producer register the granted worker and result dispatcher with
+   `command.register`, allow the same target with `command.allow` and set
+   Runner's trigger tables. Grant only the designated endpoints and current
+   credentials. Call `command.drive` in the worker. Use `command.operation`
+   to dispatch the completion to `command.apply_result` with its original
+   contract and callback. Keep those callback versions until settled.
+4. Contracts bind the codec schemas and storage fingerprint. Execution and
+   callback pins include static function identity, build revision when
+   available and a reviewed identity. Where a build supplies no revision,
+   a nonempty reviewed identity is required. Change it for every behavior
+   change, including changes to dependencies. A version number alone cannot
+   authorize a replacement.
+
+## Commit and recovery rules
+
+A send commits with the business writes. Only the head runs after durability.
+The worker commits a dispatch marker before network I/O. After interruption
+it asks for the original outcome before resending the identical request with
+the same execution key. A missing reply proves nothing about execution.
+
+The receiver commits a successful handler's writes and the latest receipt
+together. `Error(Refuse(reason))` discards handler writes and commits the
+refusal. `Error(Abort(problem))` aborts the whole operation. Only the exact
+latest request can recover its outcome from the command inbox. Gaps,
+altered duplicates and older requests cannot execute. Transport replay
+may return a still-cached older response without executing again.
+
+The HTTP example rejects a wrong caller or route with 401 before transport
+replay. Reusing an existing transport key with a different request returns
+Runner's 422 request mismatch. With a fresh transport key, a gap or changed
+duplicate reaching `command.receive` returns `Error(Conflict)`. The receive
+endpoint propagates that error as HTTP 409. Lookup reports `Gap` or `Changed`
+without executing the operation. None of these failures settles a ticket.
+
+The producer commits callback writes, acknowledgement and release of the
+successor together. An unsuccessful callback keeps the proof for local
+repair. A blocked stream leaves other destinations free to proceed.
+
+**One durable writer per stream is essential.** The next request proves that
+the producer finished handling the preceding reply. This lets the receiver
+keep only the latest receipt, even across long idle periods. Never send
+commands directly with the worker's credential, clone a live writer or
+rewind either Store. The library checks Store identity and main branch.
+Fence old processes and reconcile outstanding work before resuming after
+a restore. A fresh Store identity cannot reconstruct a lost callback.
+
+## Inspect and repair
+
+`command.status(tx, tables, ticket, contract)` checks the typed contract
+without requiring a callback.
+
+| Status | Meaning |
+| --- | --- |
+| `Unknown`, `Retired` | Never issued, or settled outside the retained history |
+| `Pending`, `Uncertain` | Queued, or dispatched with no durable answer yet |
+| `Blocked(reason, generation)` | Execution or recovery needs attention. The remote effect may have committed. |
+| `AwaitingCallback(outcome, generation)` | Remote proof is durable and local settlement remains |
+| `Confirmed(value)`, `Refused(reason)` | Settled success or committed application refusal |
+
+After repair call `command.retry(mut tx, tables, target, ticket, generation)`
+from an authorized transaction. Live runs, cancellation and administrative
+holds must finish or be resolved in Runner first. A launch refusal retains
+one exceptional Runner outcome and prevents further retries while it exists.
+Coordinate its retirement with the Store operator. Runner's outcome pruning
+affects a global prefix, so the library never prunes other users' history.
+
+`Policy` limits outstanding count, reserved bytes, recent result count and
+bytes, attempts and retry delay. Admission charges the item, job argument,
+maximum outcome and encoded request and reply with framing. Configure the
+Store for the sum of stream budgets plus fixed metadata, trigger definitions
+and transport key policies. Size both endpoints and the worker for the
+declared wire, decoding, transaction and response limits. An oversized
+outcome rolls back and blocks with `Size`. Inspect `command.usage` and
+`command.inbox_bytes` for live command records. Save permanent business
+history separately if needed.
+
+## Run the consumers
+
+Run `hirsel test coordination --frozen --rerun --exact hirsel.ai/coordination@1/laws/ordered_commands`.
+The [loopback test](../ci/commands/flow.py) builds two programs in independent
+workspaces. From the repository root with Hirsel, OpenSSL and Python on Linux,
+use a new absolute scratch directory for the ephemeral certificates and Stores.
+
+```sh
+work=$(mktemp -d)
+bash ci/commands/build.sh "$work" receiver
+bash ci/commands/build.sh "$work" producer
+python3 ci/commands/flow.py "$work"
+bash ci/commands/trace.sh "$work"
+```

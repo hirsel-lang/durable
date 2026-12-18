@@ -1,0 +1,267 @@
+type History: key {
+    tail: u64,
+    settled: u64,
+    received: u64,
+    generation: u64,
+    callback: u64,
+    sent: bool,
+    blocked: bool,
+    other: u64
+}
+
+type Event: key =
+    Initial
+    | Submit
+    | Send
+    | Apply
+    | Fold
+    | Lose
+    | Retry
+    | FailCallback
+    | AdmitOther
+    | DeliverOther
+    | FoldOther
+
+fn enabled(s: History, mut actions: List[Event]) {
+    match s.other {
+        0 => if command.admits(0, 0, 1024, local_policy()) {
+            list.push(mut actions, AdmitOther)
+        },
+        1 => if command.replay(0, 1, false) == None {
+            list.push(mut actions, DeliverOther)
+        },
+        2 => if command.head(0, 1, 1, 0, 0) {
+            list.push(mut actions, FoldOther)
+        },
+        _ => (),
+    }
+    if s.tail < 2
+        && command.admits(s.tail - s.settled, (s.tail - s.settled) * 1024, 1024, local_policy()) {
+        list.push(mut actions, Submit)
+    }
+    if s.blocked {
+        list.push(mut actions, Retry)
+    } else if s.settled < s.tail {
+        if !s.sent {
+            list.push(mut actions, Send)
+        } else {
+            if s.generation == 0 {
+                list.push(mut actions, Lose)
+            }
+            if s.received == s.settled {
+                require(command.replay(s.received, s.settled + 1, false) == None, "next refused")
+                list.push(mut actions, Apply)
+            } else {
+                require(command.replay(s.received, s.received, true) == None, "replay refused")
+                if command.head(s.settled, s.tail, s.received, s.generation, s.generation) {
+                    list.push(mut actions, Fold)
+                    if s.generation == 0 {
+                        list.push(mut actions, FailCallback)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn advance(s: History, a: Event) -> History {
+    let mut next: History = clone(s)
+    match a {
+        Initial => (),
+        Submit => {
+            next.tail += 1
+        },
+        Send => {
+            next.sent = true
+        },
+        Apply => {
+            next.received += 1
+        },
+        Fold => {
+            next.callback = s.callback * 100
+                + if s.received == 2 {
+                    10u64
+                } else {
+                    3u64
+                }
+            next.settled += 1
+            next.generation = 0
+            next.sent = false
+        },
+        Lose => {
+            next.blocked = true
+        },
+        FailCallback => {
+            next.blocked = true
+        },
+        Retry => {
+            next.blocked = false
+            next.generation += 1
+            next.sent = false
+        },
+        AdmitOther => {
+            next.other = 1
+        },
+        DeliverOther => {
+            next.other = 2
+        },
+        FoldOther => {
+            next.other = 3
+        },
+    }
+    take next
+}
+
+fn observed_trace(observed: List[u64]) {
+    let m: std.model.Model[
+        History,
+        Event,
+    ] = std.model.Model(
+        init: [
+            History(
+                tail: 0,
+                settled: 0,
+                received: 0,
+                generation: 0,
+                callback: 0,
+                sent: false,
+                blocked: false,
+                other: 0,
+            ),
+        ],
+        start: Initial,
+        actions: enabled,
+        step: advance,
+        done: fn(s: History) -> bool {
+            s.other == 3 && s.settled == 2
+        },
+        always: [
+            std.model.Always(
+                label: "prefix",
+                holds: fn(_before: History, _a: Event, s: History) -> bool {
+                    s.settled <= s.received
+                        && s.received <= s.tail
+                        && s.received <= s.settled + 1
+                        && (s.settled != 2 || s.callback == 310)
+                        && !command.head(
+                            s.settled,
+                            s.tail,
+                            s.settled + 1,
+                            s.generation,
+                            s.generation + 1,
+                        )
+                },
+            ),
+        ],
+        sometimes: [
+            std.model.Sometimes(
+                label: "progress",
+                holds: fn(s: History) -> bool {
+                    s.other == 3 && s.blocked
+                },
+            ),
+        ],
+        sometimes_step: [
+            std.model.SometimesStep(
+                label: "abort",
+                holds: fn(s: History, a: Event, n: History) -> bool {
+                    a == FailCallback && n.callback == s.callback && s.received > s.settled
+                },
+            ),
+        ],
+        show: fn(_a: Event, mut text: String) {
+            string.push(mut text, "event")
+        },
+    )
+    let bounds = std.model.Bounds(depth: 32, states: 512, step_bytes: 65536, step_steps: 100000)
+    let Closed(_) = std.model.explore(m, bounds) else {
+        fail("incomplete command exploration")
+    }
+    let path: List[
+        Event,
+    ] = [
+        Submit,
+        Submit,
+        Send,
+        Apply,
+        FailCallback,
+        AdmitOther,
+        DeliverOther,
+        FoldOther,
+        Retry,
+        Send,
+        Fold,
+        Send,
+        Apply,
+        Lose,
+        Retry,
+        Send,
+        Fold,
+    ]
+    let FollowedTrace(witnesses) = std.model.follow(m, bounds, path) else {
+        fail("missing recovery path")
+    }
+    require(list.len(witnesses) == 2, "missing goals")
+    let boundary: std.model.Boundary[
+        History,
+        Event,
+        Event,
+        u64,
+    ] = std.model.Boundary(
+        label: fn(a: Event) -> Event {
+            clone(a)
+        },
+        observe: fn(_s: History, a: Event, n: History) -> Option[u64] {
+            match a {
+                Submit => Some(n.tail),
+                Send => Some(n.settled + 1),
+                Apply => Some(
+                    if n.received == 1 {
+                        3u64
+                    } else {
+                        10u64
+                    },
+                ),
+                Fold => Some(n.callback % 100),
+                _ => None
+            }
+        },
+        show: fn(_a: Event, n: u64, mut text: String) {
+            string.push(mut text, "\(n)")
+        },
+    )
+    let hints: List[Event] = [Submit, Submit, Send, Apply, Fold, Send, Apply, Fold]
+    let mut trace: List[std.model.Seen[Event, u64]] = list.new()
+    for i in 0u64 .. list.len(observed) {
+        list.push(mut trace, std.model.Seen(hint: clone(hints[i]), seen: observed[i]))
+    }
+    let Conforms(n, _) = std.model.conforms(m, bounds, boundary, trace) else {
+        fail("implementation diverged")
+    }
+    require(n == list.len(observed), "partial observation")
+    if n == 8 {
+        return
+    }
+    require(n == 2, "missing admissions")
+    list.push(mut trace, std.model.Seen(hint: Send, seen: 1))
+    list.push(mut trace, std.model.Seen(hint: Apply, seen: 3))
+    list.push(mut trace, std.model.Seen(hint: Send, seen: 2))
+    let Diverged(4, ..) = std.model.conforms(m, bounds, boundary, trace) else {
+        fail("premature successor")
+    }
+    trace[4] = std.model.Seen(hint: Fold, seen: 3)
+    list.push(mut trace, std.model.Seen(hint: Fold, seen: 3))
+    let Diverged(5, ..) = std.model.conforms(m, bounds, boundary, trace) else {
+        fail("double callback")
+    }
+    trace[5] = std.model.Seen(hint: Send, seen: 2)
+    list.push(mut trace, std.model.Seen(hint: Apply, seen: 10))
+    list.push(mut trace, std.model.Seen(hint: Fold, seen: 3))
+    let Diverged(7, ..) = std.model.conforms(m, bounds, boundary, trace) else {
+        fail("missing refusal")
+    }
+    trace[7] = std.model.Seen(hint: Fold, seen: 10)
+    let Conforms(8, _) = std.model.conforms(m, bounds, boundary, trace) else {
+        fail("recovery rejected")
+    }
+}

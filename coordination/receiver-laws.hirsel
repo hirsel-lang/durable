@@ -3,8 +3,6 @@ type ReceiverTables: shareable + send {
     effects: store.Table[Bytes, u64],
     reservations: coordination.reservation.Tables,
     messages: fanout.Tables,
-    commands: command.Tables,
-    revised: bool,
     publications: outbox.Tables
 }
 
@@ -20,29 +18,26 @@ fn receiver_schema(mut d: store.Declare) -> Result[ReceiverTables, store.Error] 
         effects: store.finish(mut d, take effects)?,
         reservations: coordination.reservation.declare_tables(mut d)?,
         messages: fanout.declare_tables(mut d)?,
-        commands: command.declare_tables(mut d)?,
-        revised: false,
         publications: outbox.declare_tables(mut d)?,
     ))
 }
 
 fn authorized(caller: runner.Caller, op: delivery.Operation) -> bool {
-    let checkout = caller.issuer == 9 && caller.subject == b"checkout"
+    if caller.issuer != 9 || caller.subject != b"checkout" {
+        return false
+    }
     match op {
-        Invoke(req) => command.authorized(append_operation(), caller, req),
         Participant(
             req,
-        ) => checkout
-            && caller.subject == req.terms.id.coordinator
+        ) => caller.subject == req.terms.id.coordinator
             && req.terms.participant == b"merchant"
             && req.terms.unit == b"USD"
             && req.terms.resource_key == b"cash",
         Notify(
             req,
-        ) => checkout
-            && caller.subject == req.producer
+        ) => caller.subject == req.producer
             && (req.target == b"A" || req.target == b"B" || req.target == b"C"),
-        Publish(req) => checkout && caller.subject == req.writer && req.key == b"statement",
+        Publish(req) => caller.subject == req.writer && req.key == b"statement",
     }
 }
 
@@ -78,19 +73,6 @@ fn receive(
     take req: delivery.Wire,
 ) -> Result[delivery.Proof, ()] {
     match req.operation {
-        Invoke(request) => {
-            if h.revised {
-                let revised = command.operation(append_route(), code.describe(revised_handler))
-                    ?=> |_| ()
-                return Ok(
-                    command.receive(mut tx, h.commands, proof, revised, h, request) ?=> |_| (),
-                )
-            }
-            Ok(
-                command.receive(mut tx, h.commands, proof, append_operation(), h, request)
-                    ?=> |_| (),
-            )
-        },
         Participant(cmd) => {
             let receipt = coordination.reservation.accept(
                 mut tx,
@@ -158,9 +140,6 @@ fn lookup(
     take req: delivery.Wire,
 ) -> Result[delivery.Proof, ()] {
     match req.operation {
-        Invoke(
-            request,
-        ) => Ok(command.lookup(tx, h.commands, proof, append_operation(), request) ?=> |_| ()),
         Participant(
             cmd,
         ) => Ok(
@@ -329,19 +308,6 @@ fn start_receiver(
     g: jwtbind.PublicGrant,
     trace_sink: Telemetry,
 ) -> Server waits {
-    receiver_with(dir, c, r, tasks, n, g, trace_sink, code.describe(receiver_schema))
-}
-
-fn receiver_with(
-    dir: Dir,
-    c: Clock,
-    r: Random,
-    tasks: Tasks,
-    n: Net,
-    g: jwtbind.PublicGrant,
-    trace_sink: Telemetry,
-    schema: StaticFn[fn(mut store.Declare) -> Result[ReceiverTables, store.Error]],
-) -> Server waits {
     let grants: runner.Grants[
         jwtbind.PublicGrant,
         ReceiverTables,
@@ -398,7 +364,7 @@ fn receiver_with(
         selection: Reopen,
         place: code.describe(receiver_register),
         n_place: 4194304,
-        schema,
+        schema: code.describe(receiver_schema),
         session: runner.wire_defaults(262144u64, std.http_origin.native_origin()),
         max_sessions: 2u64,
         proxies: list.new(),
