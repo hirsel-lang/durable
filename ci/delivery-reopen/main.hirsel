@@ -1,0 +1,167 @@
+type Probe: shareable + send {
+    triggers: runner.triggers.Tables,
+    workers: coordination.delivery.Tables,
+    messages: coordination.fanout.Tables
+}
+
+fn schema(mut d: store.Declare) -> Result[Probe, store.Error] {
+    let triggers = runner.triggers.declare_tables(mut d)?
+    let steps = runner.steps.declare_tables(mut d, clone(triggers))?
+    let workers = coordination.delivery.declare_tables(mut d, clone(triggers), steps)?
+    Ok(Probe(
+        triggers: take triggers,
+        workers: take workers,
+        messages: coordination.fanout.declare_tables(mut d)?,
+    ))
+}
+
+fn worker(
+    _g: u64,
+    _caller: runner.Caller,
+    take _job: coordination.delivery.Job,
+) -> Result[(), Capacity] waits {
+    Ok(())
+}
+
+fn supervisor(
+    mut _tx: store.Tx,
+    _h: u64,
+    _caller: runner.Caller,
+    take _wake: coordination.delivery.Wake,
+) -> Result[(), ()] {
+    Ok(())
+}
+
+fn targets() -> coordination.delivery.Targets {
+    result.unwrap(coordination.delivery.targets(code.describe(worker), code.describe(supervisor)))
+}
+
+fn place(take name: String) -> effect.place.PlaceRef {
+    effect.place.PlaceRef(place: name, operation: string.from("receive"))
+}
+
+fn notice(id: String) -> coordination.delivery.Notice {
+    coordination.delivery.Notice(
+        producer: clone(b"producer"),
+        message: clone(string.as_bytes(id)),
+        target: clone(b"A"),
+        payload: clone(b"payload"),
+    )
+}
+
+fn stage(
+    mut tx: store.Tx,
+    p: Probe,
+    id: String,
+) -> Result[coordination.delivery.Row, coordination.delivery.Error] {
+    coordination.delivery.stage(
+        mut tx,
+        p.workers,
+        targets(),
+        clone(string.as_bytes(id)),
+        place("receiver"),
+        place("lookup"),
+        Notify(notice(id)),
+        1000,
+    )
+}
+
+// Exhaustive matches compile the same published client against each revision.
+fn agrees(op: coordination.delivery.Operation, n: coordination.delivery.Notice) -> bool {
+    match op {
+        Notify(actual) => actual == n,
+        Participant(_) => false,
+        Publish(_) => false,
+    }
+}
+
+fn delivered(proof: coordination.delivery.Proof, n: coordination.delivery.Notice) -> bool {
+    match proof {
+        Delivered(actual) => actual == n,
+        NoProof => false,
+        Phase(_) => false,
+        Refused(..) => false,
+        Published(_) => false,
+    }
+}
+
+fn verify(tx: store.Tx, p: Probe, id: String, confirmed: bool) -> Result[(), store.Error] {
+    let slot = string.as_bytes(id)
+    let Some(row) = coordination.delivery.row(tx, p.workers, slot)? else {
+        fail("missing delivery")
+    }
+    if row.job.slot != slot || !agrees(row.job.op, notice(id)) {
+        fail("delivery changed")
+    }
+    let valid = match row.disposition {
+        Open => !confirmed,
+        Confirmed(proof) => confirmed && delivered(proof, notice(id)),
+        _ => false,
+    }
+    if !valid {
+        fail("delivery outcome changed")
+    }
+    let key = runner.steps.outside_key(runner.steps.StepId(run: row.run, index: 0))?
+    if key != row.wire_key {
+        fail("delivery key changed")
+    }
+    let Some(pending) = runner.triggers.fetch_pending(tx, p.triggers, row.run)? else {
+        fail("missing worker")
+    }
+    let mut allowed = runner.triggers.empty_entries()
+    result.unwrap(coordination.delivery.allow(mut allowed, targets()))
+    if !runner.triggers.is_allowed(pending, allowed) {
+        fail("worker registration changed")
+    }
+    Ok(())
+}
+
+pub fn main(d: Dir, r: Random, tasks: Tasks, argv: Args, out: Stdout) -> Result[(), Exit] waits {
+    let phase = option.unwrap(args.get(argv, 0))
+    let (clock, take wall) = provide.clock(0, 1000000)
+    let mut options = store.writer_opening(Directory, 268435456, store.default_settings())
+    options.settings.create = Some(phase == "seed")
+    let mut db = result.unwrap(store.open(tasks, d, clock, r, options))
+    let mode: store.Mode = if phase == "seed" || phase == "upgrade" {
+        Migrate
+    } else {
+        Open
+    }
+    let p = result.unwrap(store.bind_declaration(mut db, mode, schema))
+    let outcome = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        (take p, clone(phase)),
+        fn(mut tx: store.Tx, env: (Probe, String)) -> Result[(), coordination.delivery.Error] {
+            let h = view env.0
+            if env.1 == "seed" {
+                let _ = stage(mut tx, h, "open")?
+                let done = stage(mut tx, h, "confirmed")?
+                let ack = coordination.delivery.Ack(
+                    job: clone(done.job),
+                    run: done.run,
+                    proof: Delivered(notice("confirmed")),
+                )
+                coordination.fanout.acknowledge(mut tx, h.messages, h.workers, ack)?
+            }
+            verify(tx, h, "open", false) ?=> Store
+            verify(tx, h, "confirmed", true) ?=> Store
+            if env.1 == "upgrade" {
+                let _ = stage(mut tx, h, "candidate")?
+            }
+            if env.1 == "rollback" {
+                verify(tx, h, "candidate", false) ?=> Store
+            }
+            Ok(())
+        },
+    ))
+    let Committed(done) = outcome else {
+        fail("delivery transaction failed")
+    }
+    result.unwrap(store.durable(mut db, done.ticket))
+    result.unwrap(store.close(take db))
+    let _ = take wall
+    result.unwrap(stdout.write(out, "delivery \(phase) passed\n"))
+    Ok(())
+}

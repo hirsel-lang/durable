@@ -13,3 +13,14 @@ This workspace contains five packages for durable Places. They require Hirsel
 
 Run the laws with `hirsel test <member> --locked --backend cranelift` or
 `hirsel test <member> --locked --backend llvm`.
+
+## Checking delivery upgrades
+
+Run `bash ci/check-delivery-reopen.sh PREVIOUS_COMMIT CANDIDATE_COMMIT` with
+both revisions available locally. For example, use `3cc5aae3` as the published
+coordination 1.0.3 baseline. Use a Hirsel toolchain compatible with both
+revisions. The check compiles the same external client against each revision,
+opens existing deliveries before migration, writes a new delivery after
+migration and reopens it with the original library. It checks pending worker
+registrations, delivery keys and confirmed outcomes on disk. It does not
+start a network service.
