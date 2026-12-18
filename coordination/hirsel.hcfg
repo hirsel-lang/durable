@@ -2,11 +2,12 @@ pkg_v1.Package(
     name: "hirsel.ai/coordination",
     version: "1.0.3",
     min_hirsel: "0.5.2",
-    description: Some("Durable delivery, reservations, quotas, fanout, and rollups."),
+    description: Some("Ordered commands, delivery, reservations, quotas, fanout, and rollups."),
     topics: Some(["durable", "coordination", "outbox", "quotas", "places"]),
     charge: ChargeV1,
     sources: [
         ("delivery.hirsel", "delivery"),
+        ("command.hirsel", "command"),
         ("reservation.hirsel", "coordination.reservation"),
         ("quota.hirsel", "coordination.quota"),
         ("fanout.hirsel", "fanout"),
@@ -57,6 +58,7 @@ pkg_v1.Package(
             ("producer-laws.hirsel", "laws"),
             ("checkout-laws.hirsel", "laws"),
             ("worker-laws.hirsel", "laws"),
+            ("command-laws.hirsel", "laws"),
         ],
         root_limit: Some(268435456),
         grants: [
@@ -69,6 +71,10 @@ pkg_v1.Package(
             Net(Connect(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535)),
         ],
         runs: [
+            (
+                "hirsel.ai/coordination@1/laws/ordered_commands",
+                TestRun(root_limit: Some(1342177280)),
+            ),
             (
                 "hirsel.ai/coordination@1/laws/participant_persistence",
                 TestRun(root_limit: Some(1342177280)),

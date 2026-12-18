@@ -20,6 +20,7 @@ pub type Operation: codec + key + send =
     Participant(coordination.reservation.Command)
     | Notify(Notice)
     | Publish(Publication)
+    | Invoke(command.Request)
 
 pub type Wire: codec + send {
     operation: Operation
@@ -37,6 +38,7 @@ pub type Proof: codec + key + send =
     | Delivered(Notice)
     | Refused(Notice, Bytes)
     | Published(Publication)
+    | Executed(command.Receipt)
 
 pub type Job: codec + key + send {
     slot: Bytes,
@@ -239,6 +241,7 @@ pub fn stage(
         Participant(cmd) => owning_writer(mut tx, tables, cmd.terms.id.coordinator)?,
         Notify(notice) => owning_writer(mut tx, tables, notice.producer)?,
         Publish(item) => owning_writer(mut tx, tables, item.writer)?,
+        Invoke(req) => owning_writer(mut tx, tables, req.ticket.stream.producer)?,
     }
     if let Some(prior) = row(tx, tables, slot) ?=> Store {
         if prior.job.op != op || prior.job.target != address || prior.job.lookup != lookup {
@@ -358,6 +361,12 @@ pub fn supervise(
                 return Ok(())
             }
         }
+        if let Invoke(req) = view saved.job.op {
+            if saved.attempts >= req.attempt_limit {
+                finish(mut tx, tables, saved, Dead(NoProof)) ?=> Store
+                return Ok(())
+            }
+        }
         let _ = retry(mut tx, tables, target, saved, saved.job.generation, false)?
         return Ok(())
     }
@@ -404,6 +413,7 @@ fn exchange(grant: Grant, key: Bytes, address: effect.place.PlaceRef, job: Job) 
             Participant(command),
             Phase(receipt),
         ) if command.terms == receipt.terms && command.phase == receipt.phase => clone(proof),
+        (Invoke(request), Executed(receipt)) if request == receipt.request => clone(proof),
         (Notify(request), Delivered(receipt)) if request == receipt => clone(proof),
         (Notify(request), Refused(receipt, _)) if request == receipt => clone(proof),
         (
@@ -604,4 +614,20 @@ pub fn bind[G: send, H: shareable + inert + send](
         endpoint.arg_max,
         endpoint.steps,
     )
+}
+
+pkg fn unsettled(tx: store.Tx, tables: Tables, saved: Row) -> Result[bool, store.Error] {
+    if saved.attempts > 1 || saved.job.generation > 0 {
+        return Ok(true)
+    }
+    if let Some(_) = runner.triggers.fetch_outcome(tx, tables.triggers, saved.run)? {
+        return Ok(true)
+    }
+    let Some(pending) = runner.triggers.fetch_pending(tx, tables.triggers, saved.run)? else {
+        return Error(NotFound)
+    }
+    if let Some(_) = runner.triggers.parked_by(pending) {
+        return Ok(true)
+    }
+    Ok(runner.triggers.attempts(pending) > 0)
 }

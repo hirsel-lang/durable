@@ -91,17 +91,25 @@ fn start_producer(
     ProducerHostRun(stop: take stop, finished: take seen, run: take run)
 }
 
+type Sent: send {
+    headers: Bytes,
+    body: Bytes
+}
+
 type HeldReply: send {
     port: Served[NetOp],
-    seen: Sender[Bytes],
+    seen: Sender[Sent],
+    replies: u64,
     reply: Receiver[Bytes]
 }
 
 fn serve_reply(take job: HeldReply) waits {
-    let HeldReply(port: take incoming, seen: take seen, reply: take reply) = take job
+    let HeldReply(port: take incoming, seen: take seen, replies, reply: take reply) = take job
     let mut port = take incoming
     let mut headers: Bytes = list.with_capacity(4096)
+    let mut body: Bytes = list.with_capacity(16384)
     let mut response: Option[Bytes] = None
+    let mut answered = 0u64
     let mut offset = 0u64
     while let Some(take call) = provide.next(mut port) {
         let mut request = take call
@@ -119,10 +127,18 @@ fn serve_reply(take job: HeldReply) waits {
                 provide.payload(request, 1, mut headers);
                 Done
             },
-            Send(prefix, tail, ..) => Count(prefix + tail),
+            Send(prefix, tail, ..) => {
+                provide.payload(request, 1, mut body)
+                provide.payload(request, 2, mut body)
+                Count(prefix + tail)
+            },
             Recv(room: room, max: limit, ..) => {
                 if let None = response {
-                    result.unwrap(channel.send(seen, (clone(headers) : Bytes)))
+                    result
+                        .unwrap(channel.send(
+                        seen,
+                        Sent(headers: clone(headers), body: clone(body)),
+                    ))
                     let Ok(take data) = channel.receive(reply) else {
                         return ()
                     }
@@ -140,15 +156,24 @@ fn serve_reply(take job: HeldReply) waits {
             _ => fail("unexpected recovery peer operation"),
         }
         let _ = provide.reply(mut port, take request, provide.net_reply(answer))
-        if let Some(data) = view response {
-            if offset == list.len(data) {
+        let delivered = match response {
+            Some(data) => offset == list.len(data),
+            None => false
+        }
+        if delivered {
+            answered += 1
+            if answered == replies {
                 return ()
             }
+            response = None
+            offset = 0
+            list.clear(mut headers)
+            list.clear(mut body)
         }
     }
 }
 
-fn request_at(c: Clock, from: Receiver[Bytes], path: String) -> bool waits {
+fn request_at(c: Clock, from: Receiver[Sent], path: String) -> bool waits {
     let Ok(
         take raw,
     ) = channel.receive_until(
@@ -157,7 +182,7 @@ fn request_at(c: Clock, from: Receiver[Bytes], path: String) -> bool waits {
     ) else {
         return false
     }
-    let head = result.unwrap(string.from_utf8(take raw))
+    let head = result.unwrap(string.from_utf8(clone(raw.headers)))
     require(std.string.find(head, 0, path) != None, "wrong recovery endpoint")
     true
 }
@@ -191,12 +216,12 @@ fn worker_recovery(
     store.close(take db)?
     for boundary in 0u64 .. 2u64 {
         let (net, port) = provide.net(bytes 65536)
-        let (notify, arrived): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+        let (notify, arrived): (Sender[Sent], Receiver[Sent]) = channel.new(1)
         let (reply, receive_reply): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
         let peer = task.spawn(
             tasks,
             bytes 1048576,
-            HeldReply(port: take port, seen: take notify, reply: take receive_reply),
+            HeldReply(port: take port, seen: take notify, replies: 1, reply: take receive_reply),
             serve_reply,
         )
         let host = start_producer(dir, c, r, tasks, n, net, trace_sink)
@@ -248,23 +273,7 @@ fn worker_recovery(
             let _ = take reply
             let _ = task.cancel_join(take peer)
         } else {
-            let mut text = string.new()
-            let mut scratch: Bytes = list.new()
-            result
-                .unwrap(std.json.push_typed(
-                mut text,
-                (result.unwrap(std.json.typed()) : std.json.Format[delivery.Proof]),
-                verified,
-                mut scratch,
-            ))
-            let body = string.into_bytes(take text)
-            let mut response = string.from(
-                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ",
-            )
-            string.push(mut response, "\(list.len(body))")
-            string.push(mut response, "\r\n\r\n")
-            let mut bytes_out = string.into_bytes(take response)
-            list.append(mut bytes_out, body)
+            let bytes_out = response_bytes(verified)
             result.unwrap(channel.send(reply, take bytes_out))
             require(result.unwrap(channel.receive(completed)), "recorded worker fold failed")
             result.unwrap(channel.send(stop, ()))
@@ -313,4 +322,23 @@ fn worker_recovery(
         store.close(take inspected)?
     }
     Ok(())
+}
+
+fn response_bytes(verified: delivery.Proof) -> Bytes {
+    let mut text = string.new()
+    let mut scratch: Bytes = list.new()
+    result
+        .unwrap(std.json.push_typed(
+        mut text,
+        (result.unwrap(std.json.typed()) : std.json.Format[delivery.Proof]),
+        verified,
+        mut scratch,
+    ))
+    let body = string.into_bytes(take text)
+    let mut response = string.from("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ")
+    string.push(mut response, "\(list.len(body))")
+    string.push(mut response, "\r\n\r\n")
+    let mut bytes_out = string.into_bytes(take response)
+    list.append(mut bytes_out, body)
+    take bytes_out
 }
