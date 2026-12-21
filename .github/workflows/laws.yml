@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@f62b2895726aa19c412022ad9fd373a677df5f8f
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@7d85b066bb2c0748cc04f6eebf549bb0210d7cbd
     with:
       paths: |-
         effect
@@ -73,7 +73,7 @@ jobs:
           ref: ac3b82934a11fe045881be7056ff4d39f907f2f7
           path: ci-testing
           persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@f62b2895726aa19c412022ad9fd373a677df5f8f
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@7d85b066bb2c0748cc04f6eebf549bb0210d7cbd
       - run: |
           hirsel run ci-testing/tools/consumer --frozen --dir . -- init source/auth/tests/escape
           hirsel pack source/auth --frozen -o consumer/auth.hpkg > consumer/AUTH.pack
@@ -96,7 +96,7 @@ jobs:
           ref: ac3b82934a11fe045881be7056ff4d39f907f2f7
           path: ci-testing
           persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@f62b2895726aa19c412022ad9fd373a677df5f8f
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@7d85b066bb2c0748cc04f6eebf549bb0210d7cbd
       - run: |
           hirsel run ci-testing/tools/consumer --frozen --dir . -- init source/auth/tests/reopen
           hirsel run source/ci/prepare --frozen --dir . -- previous
