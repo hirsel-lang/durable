@@ -594,13 +594,6 @@ fn never_retire(_unit: ()) -> bool {
 
 fn retire_nothing(take _unit: ()) {}
 
-fn required(e: Env, name: String) -> String {
-    let Ok(Some(value)) = env.get(e, name) else {
-        fail("missing interop environment variable")
-    }
-    string.from(value)
-}
-
 fn port_of(text: String) -> u16 {
     let mut value = 0u64
     for byte in string.as_bytes(text) {
@@ -618,13 +611,13 @@ pub fn main(
     c: Clock,
     r: Random,
     tasks: Tasks,
-    e: Env,
+    config: Args,
     out: Stdout,
 ) -> Result[(), ()] waits {
-    let issuer = required(e, "INTEROP_ISSUER")
-    let origin_text = required(e, "INTEROP_ORIGIN")
-    let port = port_of(required(e, "INTEROP_PORT"))
-    let client_id = required(e, "INTEROP_CLIENT_ID")
+    let issuer = string.from(option.unwrap(args.get(config, 0)))
+    let origin_text = string.from(option.unwrap(args.get(config, 1)))
+    let port = port_of(option.unwrap(args.get(config, 2)))
+    let client_id = string.from(option.unwrap(args.get(config, 3)))
     let mut roots: Bytes = list.new()
     result.unwrap(std.file.read(d, mut roots, "dex-ca.pem"))
     let mut redirect = string.from(origin_text)

@@ -27,7 +27,9 @@ apps=()
 
 cleanup() {
   for pid in "${apps[@]}"; do
-    kill -TERM -- "-$pid" 2>/dev/null || true
+    if [[ $(ps -o comm= -p "$pid") == hirsel ]]; then
+      kill -TERM -- "-$pid" 2>/dev/null || true
+    fi
   done
   docker rm -f "$tag-live" "$tag-expired" >/dev/null 2>&1 || true
   if [[ $keep == 0 ]]; then
@@ -74,11 +76,11 @@ start_dex live 5556 5600 10m dex_session
 start_dex expired 5557 5601 -1h dex_expired_session
 
 # Direct binds the two app instances to the same executable. Each --dir .
-# grant resolves in its own launch directory. Keep the ephemeral CA pin and
-# the exact network and environment permissions of the interop fixture.
+# grant resolves in its own launch directory. The launcher supplies the
+# resolver channel. Only the four public fixture settings are arguments.
 roots=$(sha256sum "$work/ca.pem" | awk '{ print $1 }')
 hirsel build consumer --frozen --dir . --grant Clock --grant Random --grant Tasks --grant Stdout \
-  --grant Env=INTEROP_ISSUER,INTEROP_ORIGIN,INTEROP_PORT,INTEROP_CLIENT_ID \
+  --grant Args \
   --grant "Net=Listen 127.0.0.1/32 1-65535;Connect 127.0.0.1/32 1-65535;Resolve localhost;Tls localhost 1-65535 Roots=sha256:$roots" \
   --set build.root_limit=536870912 -o interop
 app=$PWD/interop
@@ -88,8 +90,8 @@ for dex in live expired; do
     { docker logs "$tag-$dex"; exit 1; }
 done
 
-wait_for() { # file pattern seconds
-  timeout "$3" grep -m1 -q -- "$2" <(tail -n +1 -F "$1" 2>/dev/null)
+wait_for() { # file pattern seconds pid
+  timeout "$3" grep -m1 -q -- "$2" <(tail --pid="$4" -n +1 -F "$1" 2>/dev/null)
 }
 
 start_app() { # name dex_port app_port
@@ -98,12 +100,14 @@ start_app() { # name dex_port app_port
   cp "$work/ca.pem" "$dir/dex-ca.pem"
   (
     cd "$dir"
-    INTEROP_ISSUER=https://localhost:$2/dex INTEROP_ORIGIN=https://localhost:$3 INTEROP_PORT=$3 \
-      INTEROP_CLIENT_ID=interop-app setsid "$app" > app.log 2>&1 &
+    setsid hirsel launcher run "$app" -- "https://localhost:$2/dex" "https://localhost:$3" \
+      "$3" interop-app > app.log 2>&1 &
     echo $! > app.pid
   )
-  apps+=("$(cat "$dir/app.pid")")
-  wait_for "$dir/app.log" "auth-interop listening on $3" 600 || { cat "$dir/app.log"; exit 1; }
+  local pid
+  pid=$(cat "$dir/app.pid")
+  apps+=("$pid")
+  wait_for "$dir/app.log" "auth-interop listening on $3" 600 "$pid" || { cat "$dir/app.log"; exit 1; }
 }
 start_app live 5556 5600
 start_app expired 5557 5601
