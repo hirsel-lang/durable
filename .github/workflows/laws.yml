@@ -102,11 +102,11 @@ jobs:
           hirsel run source/ci/prepare --frozen --dir . -- previous
           hirsel run ci-testing/tools/consumer --frozen --dir consumer -- stage AUTH
           hirsel lock consumer --offline
-          hirsel build consumer --frozen --grant LaunchDir=data --grant Random --grant Tasks --grant Stdout -o seed
-          ./seed --hirsel-dir=data "$PWD/data" -- seed >data/seeded
+          hirsel build consumer --frozen --dir data --grant Args --grant Random --grant Tasks --grant Stdout -o seed
+          hirsel launcher run ./seed -- seed >data/seeded
           hirsel pack source/auth --frozen -o consumer/auth.hpkg > consumer/AUTH.pack
           hirsel run source/ci/prepare --frozen --dir . -- reopen
           hirsel run ci-testing/tools/consumer --frozen --dir consumer -- stage AUTH
           hirsel lock consumer --offline
-          hirsel build consumer --frozen --grant LaunchDir=data --grant Random --grant Tasks --grant Stdout -o reopen
-          ./reopen --hirsel-dir=data "$PWD/data" -- reopen
+          hirsel build consumer --frozen --dir data --grant Args --grant Random --grant Tasks --grant Stdout -o reopen
+          hirsel launcher run ./reopen -- reopen

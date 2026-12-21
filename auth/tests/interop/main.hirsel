@@ -232,6 +232,7 @@ fn serve_store(take env: StoreEnv) waits {
 }
 
 type App: send {
+    out: Stdout,
     cfg: auth.edge.EdgeConfig,
     oidc: auth.oidc_client.OidcClient,
     passkey_cookie: auth.cookie.CookieSpec,
@@ -268,10 +269,13 @@ fn html_reply(take body: String) -> Result[std.http.Response, auth.Error] {
     Ok(take res)
 }
 
-fn form_field(req: std.http.Request, name: Bytes) -> Result[Bytes, auth.Error] {
-    let Some(body) = std.http.inline_body(req) else {
-        return Error(Rejected)
-    }
+fn passkey_body(mut responder: std.http.Responder) -> Result[Bytes, auth.Error] waits {
+    let mut body: Bytes = list.new()
+    std.http.read_body(mut responder, mut body) ?=> |_| Rejected
+    Ok(take body)
+}
+
+fn form_field(body: Bytes, name: Bytes) -> Result[Bytes, auth.Error] {
     let mut at = 0u64
     let mut key: Bytes = list.new()
     let mut value: Bytes = list.new()
@@ -284,12 +288,12 @@ fn form_field(req: std.http.Request, name: Bytes) -> Result[Bytes, auth.Error] {
     Error(Rejected)
 }
 
-fn form_text(req: std.http.Request, name: Bytes) -> Result[String, auth.Error] {
-    Ok(string.from_utf8(form_field(req, name)?) ?=> |_| Rejected)
+fn form_text(body: Bytes, name: Bytes) -> Result[String, auth.Error] {
+    Ok(string.from_utf8(form_field(body, name)?) ?=> |_| Rejected)
 }
 
-fn form_binary(req: std.http.Request, name: Bytes) -> Result[Bytes, auth.Error] {
-    let raw = form_field(req, name)?
+fn form_binary(body: Bytes, name: Bytes) -> Result[Bytes, auth.Error] {
+    let raw = form_field(body, name)?
     let mut out: Bytes = list.new()
     if !std.base64.decode_url(mut out, raw, false) {
         return Error(Rejected)
@@ -326,7 +330,11 @@ fn begin_ceremony(
     Ok(take res)
 }
 
-fn refused(take why: auth.Error) -> Result[std.http.Response, auth.Error] {
+type PasskeyError = (auth.Error, String)
+
+fn refused(out: Stdout, take failure: PasskeyError) -> Result[std.http.Response, auth.Error] waits {
+    let (why, take check) = take failure
+    result.unwrap(stdout.write(out, "auth-interop refused \(check)\n"))
     match why {
         Rejected => text_reply(403, "rejected"),
         Unavailable => text_reply(503, "unavailable"),
@@ -340,54 +348,70 @@ fn session_cookie_value(req: std.http.Request, state: App) -> Result[String, aut
     Ok(take value)
 }
 
-fn enroll_finish(req: std.http.Request, state: App) -> Result[std.http.Response, auth.Error] waits {
-    let session = session_cookie_value(req, state)?
-    let browser = auth.cookie.read_cookie(req, state.passkey_cookie) ?=> |_| Rejected
+fn enroll_finish(
+    req: std.http.Request,
+    mut responder: std.http.Responder,
+    state: App,
+) -> Result[std.http.Response, PasskeyError] waits {
+    let session = session_cookie_value(req, state) ?=> |why| (why, "register session cookie")
+    let browser = auth.cookie.read_cookie(req, state.passkey_cookie)
+        ?=> |_| (Rejected, "passkey cookie")
+    let data = passkey_body(mut responder) ?=> |why| (why, "passkey request body")
     let e = Enrollment(
-        state: form_text(req, b"state")?,
+        state: form_text(data, b"state") ?=> |why| (why, "passkey form state"),
         browser: take browser,
-        raw_id: form_binary(req, b"id")?,
-        client_data: form_binary(req, b"client")?,
-        attestation: form_binary(req, b"attestation")?,
+        raw_id: form_binary(data, b"id") ?=> |why| (why, "passkey form id"),
+        client_data: form_binary(data, b"client") ?=> |why| (why, "passkey form client"),
+        attestation: form_binary(data, b"attestation") ?=> |why| (why, "passkey form attestation"),
     )
-    let Enrolled = ask(state, EnrollFinish(take session, take e))? else {
-        return Error(Rejected)
+    let Enrolled = ask(state, EnrollFinish(take session, take e))
+        ?=> |why| (why, "registration transaction") else {
+        return Error((Rejected, "passkey transaction reply"))
     }
-    let mut res = text_reply(204, "")?
-    auth.cookie.clear_cookie(mut res, state.passkey_cookie)?
+    let mut res = text_reply(204, "") ?=> |why| (why, "registration response")
+    auth.cookie.clear_cookie(mut res, state.passkey_cookie) ?=> |why| (why, "clear passkey cookie")
     Ok(take res)
 }
 
-fn assert_finish(req: std.http.Request, state: App) -> Result[std.http.Response, auth.Error] waits {
-    let browser = auth.cookie.read_cookie(req, state.passkey_cookie) ?=> |_| Rejected
+fn assert_finish(
+    req: std.http.Request,
+    mut responder: std.http.Responder,
+    state: App,
+) -> Result[std.http.Response, PasskeyError] waits {
+    let browser = auth.cookie.read_cookie(req, state.passkey_cookie)
+        ?=> |_| (Rejected, "passkey cookie")
+    let data = passkey_body(mut responder) ?=> |why| (why, "passkey request body")
     let a = Assertion(
-        state: form_text(req, b"state")?,
+        state: form_text(data, b"state") ?=> |why| (why, "passkey form state"),
         browser: take browser,
-        raw_id: form_binary(req, b"id")?,
-        user_handle: form_binary(req, b"user")?,
-        client_data: form_binary(req, b"client")?,
-        authenticator_data: form_binary(req, b"authenticator")?,
-        signature: form_binary(req, b"signature")?,
+        raw_id: form_binary(data, b"id") ?=> |why| (why, "passkey form id"),
+        user_handle: form_binary(data, b"user") ?=> |why| (why, "passkey form user"),
+        client_data: form_binary(data, b"client") ?=> |why| (why, "passkey form client"),
+        authenticator_data: form_binary(data, b"authenticator")
+            ?=> |why| (why, "passkey form authenticator"),
+        signature: form_binary(data, b"signature") ?=> |why| (why, "passkey form signature"),
     )
     let (take value, take reg) = auth.fresh(state.random)
-    let Asserted(take subject) = ask(state, AssertFinish(take a, take reg))? else {
-        return Error(Rejected)
+    let Asserted(
+        take subject,
+    ) = ask(state, AssertFinish(take a, take reg)) ?=> |why| (why, "assertion transaction") else {
+        return Error((Rejected, "passkey transaction reply"))
     }
     let mut body = string.from("{\"subject\":")
     std.json.push_quoted(mut body, subject)
     string.push(mut body, "}")
-    let mut res = json_reply(200, take body)?
-    auth.cookie.set_cookie(
-        mut res,
-        state.cfg.session_cookie,
-        value,
-        int.narrow(SESSION_TTL / 1000),
-    )?
-    auth.cookie.clear_cookie(mut res, state.passkey_cookie)?
+    let mut res = json_reply(200, take body) ?=> |why| (why, "assertion response")
+    auth.cookie.set_cookie(mut res, state.cfg.session_cookie, value, int.narrow(SESSION_TTL / 1000))
+        ?=> |why| (why, "set session cookie")
+    auth.cookie.clear_cookie(mut res, state.passkey_cookie) ?=> |why| (why, "clear passkey cookie")
     Ok(take res)
 }
 
-fn passkey_route(req: std.http.Request, state: App) -> Result[std.http.Response, auth.Error] waits {
+fn passkey_route(
+    req: std.http.Request,
+    mut responder: std.http.Responder,
+    state: App,
+) -> Result[std.http.Response, PasskeyError] waits {
     let path = std.http.path(req)
     let checked = if path == b"/auth/passkey/assert/begin"
         || path == b"/auth/passkey/assert/finish" {
@@ -395,32 +419,33 @@ fn passkey_route(req: std.http.Request, state: App) -> Result[std.http.Response,
     } else {
         auth.check_csrf(req, state.cfg.origin)
     }
-    if let Error(why) = checked {
-        return refused(why)
-    }
-    let outcome = match path {
+    checked ?=> |why| (why, "passkey csrf")
+    match path {
         b"/auth/passkey/register/begin" => {
-            let session = session_cookie_value(req, state)?
+            let session = session_cookie_value(req, state)
+                ?=> |why| (why, "register session cookie")
+            Ok(
+                begin_ceremony(
+                    state,
+                    scoped fn(take seed: auth.ChallengeSeed) -> Action {
+                        EnrollBegin(clone(session), take seed)
+                    },
+                )
+                    ?=> |why| (why, "begin registration"),
+            )
+        },
+        b"/auth/passkey/register/finish" => enroll_finish(req, mut responder, state),
+        b"/auth/passkey/assert/begin" => Ok(
             begin_ceremony(
                 state,
                 scoped fn(take seed: auth.ChallengeSeed) -> Action {
-                    EnrollBegin(clone(session), take seed)
+                    AssertBegin(take seed)
                 },
             )
-        },
-        b"/auth/passkey/register/finish" => enroll_finish(req, state),
-        b"/auth/passkey/assert/begin" => begin_ceremony(
-            state,
-            scoped fn(take seed: auth.ChallengeSeed) -> Action {
-                AssertBegin(take seed)
-            },
+                ?=> |why| (why, "begin assertion"),
         ),
-        b"/auth/passkey/assert/finish" => assert_finish(req, state),
-        _ => text_reply(404, ""),
-    }
-    match take outcome {
-        Ok(take res) => Ok(take res),
-        Error(why) => refused(why),
+        b"/auth/passkey/assert/finish" => assert_finish(req, mut responder, state),
+        _ => Ok(text_reply(404, "") ?=> |why| (why, "unknown passkey route")),
     }
 }
 
@@ -451,7 +476,7 @@ fn callback_status(e: auth.edge.CallbackError) -> (u16, String) {
 fn app_route(
     req: std.http.Request,
     _scratch: Region,
-    mut _out: std.http.Responder,
+    mut out: std.http.Responder,
     state: App,
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let path = std.http.path(req)
@@ -459,7 +484,10 @@ fn app_route(
         result.unwrap(string.from_utf8(clone(path))),
         "/auth/passkey/",
     ) {
-        result.unwrap(passkey_route(req, state))
+        match passkey_route(req, mut out, state) {
+            Ok(take reply) => take reply,
+            Error(take why) => result.unwrap(refused(state.out, take why)),
+        }
     } else {
         match path {
             b"/" => result
@@ -495,55 +523,70 @@ fn app_route(
                 },
             ) {
                 Ok(take res) => take res,
-                Error(_) => result.unwrap(text_reply(400, "login refused")),
+                Error(_) => {
+                    result.unwrap(stdout.write(state.out, "auth-interop refused login\n"))
+                    result.unwrap(text_reply(400, "login refused"))
+                },
             },
-            b"/auth/callback" => result
-                .unwrap(auth.edge.handle_callback(
-                req,
-                state.cfg,
-                state.oidc,
-                state.random,
-                state.clock,
-                scoped fn(
-                    s: String,
-                    take proof: auth.ChallengeProof,
-                    iss: Option[String],
-                ) -> Result[auth.ClaimedOidc, auth.edge.CallbackError] waits {
-                    let Spent(
-                        take row,
-                    ) = ask(state, Claim(clone(s), take proof, clone(iss)))
-                        ?=> |_| ExpiredOrReplayed else {
-                        return Error(Internal)
-                    }
-                    Ok(take row)
-                },
-                scoped fn(
-                    client: auth.oidc_client.OidcClient,
-                    row: auth.ClaimedOidc,
-                    tokens: auth.oidc_client.TokenReply,
-                    deadline: u64,
-                ) -> Result[auth.oidc_client.VerifiedIdentity, auth.Error] waits {
-                    auth.oidc_client.verify(client, row, tokens, deadline)
-                },
-                scoped fn(
-                    _row: auth.ClaimedOidc,
-                    who: auth.oidc_client.VerifiedIdentity,
-                    take reg: auth.Registration,
-                ) -> Result[auth.edge.CallbackCommit, auth.edge.CallbackError] waits {
-                    let Created(
-                        _,
-                        _,
-                    ) = ask(state, Complete(clone(who.subject), take reg, clone(who.logout_hint)))
-                        ?=> |_| Internal else {
-                        return Error(Internal)
-                    }
-                    Ok(Committed(None))
-                },
-                scoped fn(e: auth.edge.CallbackError) -> Result[std.http.Response, auth.Error] {
-                    let (status, take body) = callback_status(e)
-                    text_reply(status, take body)
-                },
-            )),
+            b"/auth/callback" => {
+                let (refusal, notice): (Sender[String], Receiver[String]) = channel.new(1)
+                let response = result
+                    .unwrap(auth.edge.handle_callback(
+                    req,
+                    state.cfg,
+                    state.oidc,
+                    state.random,
+                    state.clock,
+                    scoped fn(
+                        s: String,
+                        take proof: auth.ChallengeProof,
+                        iss: Option[String],
+                    ) -> Result[auth.ClaimedOidc, auth.edge.CallbackError] waits {
+                        let Spent(
+                            take row,
+                        ) = ask(state, Claim(clone(s), take proof, clone(iss)))
+                            ?=> |_| ExpiredOrReplayed else {
+                            return Error(Internal)
+                        }
+                        Ok(take row)
+                    },
+                    scoped fn(
+                        client: auth.oidc_client.OidcClient,
+                        row: auth.ClaimedOidc,
+                        tokens: auth.oidc_client.TokenReply,
+                        deadline: u64,
+                    ) -> Result[auth.oidc_client.VerifiedIdentity, auth.Error] waits {
+                        auth.oidc_client.verify(client, row, tokens, deadline)
+                    },
+                    scoped fn(
+                        _row: auth.ClaimedOidc,
+                        who: auth.oidc_client.VerifiedIdentity,
+                        take reg: auth.Registration,
+                    ) -> Result[auth.edge.CallbackCommit, auth.edge.CallbackError] waits {
+                        let Created(
+                            _,
+                            _,
+                        ) = ask(
+                            state,
+                            Complete(clone(who.subject), take reg, clone(who.logout_hint)),
+                        )
+                            ?=> |_| Internal else {
+                            return Error(Internal)
+                        }
+                        Ok(Committed(None))
+                    },
+                    scoped fn(e: auth.edge.CallbackError) -> Result[std.http.Response, auth.Error] {
+                        let (status, take body) = callback_status(e)
+                        result.unwrap(channel.try_send(refusal, clone(body)))
+                        text_reply(status, take body)
+                    },
+                ))
+                if let Ok(take check) = channel.try_receive(notice) {
+                    result
+                        .unwrap(stdout.write(state.out, "auth-interop refused callback \(check)\n"))
+                }
+                take response
+            },
             b"/auth/session" => result
                 .unwrap(auth.edge.handle_session(
                 req,
@@ -581,6 +624,13 @@ fn app_route(
                 },
             )),
             _ => result.unwrap(text_reply(404, "")),
+        }
+    }
+    if std.http.response_status(reply) >= 400 {
+        if path == b"/auth/session" {
+            result.unwrap(stdout.write(state.out, "auth-interop refused session inspection\n"))
+        } else if path == b"/auth/logout" {
+            result.unwrap(stdout.write(state.out, "auth-interop refused logout\n"))
         }
     }
     Ok(Reply(take reply))
@@ -682,6 +732,7 @@ pub fn main(
     let server = option.unwrap(std.https.server([take identity]))
     let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(port), 64))
     let state = App(
+        out: out,
         cfg: take cfg,
         oidc: auth.oidc_client.client(runtime),
         passkey_cookie: auth.cookie.preauth_cookie("passkey", true),
@@ -706,7 +757,12 @@ pub fn main(
         ("POST", "/auth/passkey/assert/begin"),
         ("POST", "/auth/passkey/assert/finish"),
     ] {
-        result.unwrap(std.router.add(mut routes, method, path, std.router.raw(app_route)))
+        let mut route: std.router.Route[App] = std.router.raw(app_route)
+        // Accept fragmented forms within the original inline size bound.
+        if path == "/auth/passkey/register/finish" || path == "/auth/passkey/assert/finish" {
+            route.body_max = Some(std.http.defaults().body_inline)
+        }
+        result.unwrap(std.router.add(mut routes, method, path, take route))
     }
     let mut sockets: List[Listener] = list.with_capacity(1)
     list.push(mut sockets, take listener)
@@ -721,6 +777,7 @@ pub fn main(
     ] = fn() -> std.http.ConnectionPlan[App, ()] {
         std.http.ConnectionPlan(
             state: App(
+                out: state.out,
                 cfg: clone(state.cfg),
                 oidc: auth.oidc_client.share_client(state.oidc),
                 passkey_cookie: clone(state.passkey_cookie),

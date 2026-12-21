@@ -51,5 +51,17 @@ jobs:
           hirsel run ci-testing/tools/consumer --frozen --dir consumer -- stage AUTH
           hirsel lock consumer --offline
           hirsel check consumer --frozen
+      - name: Check streamed passkey forms
+        run: hirsel test consumer --all --frozen --rerun --test-timeout 300 -j 2 --grant Tasks --grant Clock --grant Net
       - name: Drive the packed auth library against dex in Chromium
+        env:
+          AUTH_INTEROP_FAILURE_LOGS: ${{ runner.temp }}/auth-interop-logs
         run: bash source/ci/auth-interop.sh
+      - name: Retain interop app diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: auth-interop-logs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/auth-interop-logs/*.log
+          retention-days: 7
+          if-no-files-found: warn

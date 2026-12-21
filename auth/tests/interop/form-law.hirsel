@@ -1,0 +1,81 @@
+fn form_route(
+    req: std.http.Request,
+    _scratch: Region,
+    mut responder: std.http.Responder,
+    _state: (),
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    assert(std.http.inline_body(req) == None)
+    let data = result.unwrap(passkey_body(mut responder))
+    let ok = match (
+        form_text(data, b"state"),
+        form_binary(data, b"id"),
+        form_binary(data, b"client"),
+    ) {
+        (
+            Ok(state),
+            Ok(id),
+            Ok(client),
+        ) => state == "first value" && id == b"second" && client == b"third",
+        _ => false,
+    }
+    Ok(Reply(
+        std.http.response(
+            if ok {
+                204
+            } else {
+                403
+            },
+            b"",
+            true,
+        )?,
+    ))
+}
+
+fn form_server(take job: (Listener, Clock, Tasks, Receiver[u64])) waits {
+    let (take listener, c, tasks, take stop) = take job
+    let mut routes: std.router.Builder[()] = std.router.builder()
+    result.unwrap(std.router.add(mut routes, "POST", "/", std.router.raw(form_route)))
+    let mut cfg = std.http.defaults()
+    cfg.body_inline = 0
+    let (errors, _) = provide.stderr(bytes 0, None)
+    result
+        .unwrap(std.http.serve_with_stop(
+        Listeners([take listener], None),
+        c,
+        tasks,
+        errors,
+        take cfg,
+        result.unwrap(std.router.build(take routes)),
+        (),
+        take stop,
+    ))
+}
+
+@test
+fn streamed_passkey_form(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let (stop, ending): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let server = task.spawn(
+        tasks,
+        bytes 33554432,
+        (take listener, c, tasks, take ending),
+        form_server,
+    )
+    let data = b"state=first+value&id=c2Vjb25k&client=dGhpcmQ"
+    let req = std.http_client.Request(
+        method: "POST",
+        target: "/",
+        headers: [],
+        body: Fixed(list.len(data)),
+    )
+    let until = std.clock.deadline_after_ms(host.mono_ns(c), 4000)
+    let mut client = result.unwrap(std.http_client.dial(n, addr, "localhost", c, req, until))
+    result.unwrap(std.http_client.write(mut client, data))
+    result.unwrap(std.http_client.finish_request(mut client, 4096))
+    let status = std.http_client.status(std.http_client.head(client))
+    std.http_client.close(take client)
+    result.unwrap(channel.send(stop, until))
+    result.unwrap(task.join(take server))
+    assert(status == 204)
+    Ok(())
+}

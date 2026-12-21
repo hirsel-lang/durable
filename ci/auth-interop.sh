@@ -8,6 +8,7 @@
 #   AUTH_INTEROP_WORK    scratch directory (default: a fresh mktemp -d, removed on exit)
 #   AUTH_INTEROP_CHROME  a local Chrome executable; unset uses Playwright's pinned Chromium
 #   AUTH_INTEROP_CASES   expected passing case count (default 6)
+#   AUTH_INTEROP_FAILURE_LOGS  retain only app stdout here on failure
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -26,12 +27,21 @@ tag=auth-interop-$$
 apps=()
 
 cleanup() {
+  local status=$?
   for pid in "${apps[@]}"; do
     if [[ $(ps -o comm= -p "$pid") == hirsel ]]; then
       kill -TERM -- "-$pid" 2>/dev/null || true
     fi
   done
   docker rm -f "$tag-live" "$tag-expired" >/dev/null 2>&1 || true
+  if (( status != 0 )) && [[ -n ${AUTH_INTEROP_FAILURE_LOGS:-} ]]; then
+    mkdir -p "$AUTH_INTEROP_FAILURE_LOGS"
+    for instance in live expired; do
+      if [[ -f $work/app-$instance/app.log ]]; then
+        cp -- "$work/app-$instance/app.log" "$AUTH_INTEROP_FAILURE_LOGS/$instance.log"
+      fi
+    done
+  fi
   if [[ $keep == 0 ]]; then
     rm -rf -- "$work"
   fi
@@ -101,7 +111,7 @@ start_app() { # name dex_port app_port
   (
     cd "$dir"
     setsid hirsel launcher run "$app" -- "https://localhost:$2/dex" "https://localhost:$3" \
-      "$3" interop-app > app.log 2>&1 &
+      "$3" interop-app > app.log 2> app.err &
     echo $! > app.pid
   )
   local pid
