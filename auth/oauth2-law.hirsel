@@ -58,7 +58,7 @@ fn scram_peer(take port: Served[NetOp]) -> () waits {
 
 // True when `s` may be sent to `name` and holds the password `server_final` was
 // computed from.
-fn holds(s: Secret, name: String, server_final: String, tasks: Tasks) -> bool waits {
+fn holds(s: Secret[Bytes], name: String, server_final: String, tasks: Tasks) -> bool waits {
     let (n, port) = provide.net(bytes 65536)
     let peer = task.spawn(tasks, bytes 1048576, take port, scram_peer)
     let socket = result.unwrap(host.connect(n, Addr(ip: V4(127, 0, 0, 1), port: 443), Never))
@@ -100,7 +100,7 @@ fn http_reply(status: String, json: String, keep_alive: bool) -> String {
     take reply
 }
 
-fn app_secret() -> Secret {
+fn app_secret() -> Secret[Bytes] {
     result.unwrap(secret.seal(clone(b"s3cret"), "tls_send(issuer.test)"))
 }
 
@@ -288,7 +288,7 @@ fn oauth2_invalid_grant_is_typed(r: Random, tasks: Tasks) -> Result[(), store.Er
         ),
         token_peer,
     )
-    let none: Option[Secret] = None
+    let none: Option[Secret[Bytes]] = None
     let x = result.unwrap(auth.exchanger(n, tasks, c, System))
     let Error(
         Provider(InvalidGrant),

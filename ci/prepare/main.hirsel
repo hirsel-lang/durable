@@ -1,0 +1,36 @@
+fn copy_file(d: Dir, src: String, dest: String) waits {
+    let mut content: Bytes = list.new()
+    result.unwrap(std.file.read_bounded(d, mut content, src, 1048576))
+    result.unwrap(std.file.write(d, dest, content))
+}
+
+fn read(d: Dir, path: String) -> String waits {
+    let mut text = string.new()
+    result.unwrap(std.file.read_string_bounded(d, mut text, path, 65536))
+    take text
+}
+
+pub fn main(d: Dir, args_in: Args) -> Result[(), Exit] waits {
+    let kind = option.unwrap(args.get(args_in, 0))
+    let fixture = "source/auth/tests"
+    if kind == "previous" {
+        copy_file(d, "\(fixture)/reopen/auth-3.6.3.hpkg", "consumer/auth.hpkg")
+        copy_file(d, "\(fixture)/reopen/previous.pack", "consumer/AUTH.pack")
+        result.unwrap(std.dir.create_dir(d, "data"))
+    } else {
+        let header = read(d, "consumer/AUTH.pack")
+        let Some(("hirsel.ai/auth@3", tail)) = string.split_once(header, " ") else {
+            fail("wrong package")
+        }
+        let Some((version, _)) = string.split_once(tail, " ") else {
+            fail("missing version")
+        }
+        assert(string.contains(read(d, "source/auth/hirsel.hdata"), "version: \"\(version)\","))
+        if kind == "escape" {
+            copy_file(d, "\(fixture)/escape/refuse.hirsel", "consumer/refuse.hirsel")
+        } else if kind != "reopen" {
+            return Error(Exit(status: 2))
+        }
+    }
+    Ok(())
+}

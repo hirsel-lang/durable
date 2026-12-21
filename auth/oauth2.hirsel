@@ -17,10 +17,10 @@ pub type Client: codec + send {
 /// the refresh token to `tls_send` the token endpoint's name. A Grant has no
 /// codec: neither token is ever encoded, logged or rendered.
 pub type Grant: send {
-    access_token: Secret,
+    access_token: Secret[Bytes],
     token_type: String,
     expires_at_ms: Option[u64],
-    refresh_token: Option[Secret],
+    refresh_token: Option[Secret[Bytes]],
     scope: String
 }
 
@@ -163,7 +163,7 @@ pub fn claim_oauth2(
 fn grant_of(
     take reply: Reply,
     scope: String,
-    take previous: Option[Secret],
+    take previous: Option[Secret[Bytes]],
     now_ms: u64,
 ) -> Result[Grant, OAuth2Error] {
     let Reply(
@@ -217,7 +217,7 @@ pub fn exchange_oauth2(
     x: Exchanger,
     take claim: Claim,
     code_text: String,
-    client_secret: Option[Secret],
+    client_secret: Option[Secret[Bytes]],
     deadline_ns: u64,
 ) -> Result[Grant, OAuth2Error] waits {
     let Claim(client: take client, verifier: take verifier) = take claim
@@ -233,7 +233,7 @@ pub fn exchange_oauth2(
         Some(take access),
         deadline_ns,
     )?
-    let none: Option[Secret] = None
+    let none: Option[Secret[Bytes]] = None
     grant_of(take reply, scope_text(client.scopes), take none, host.wall_ms(x.clock))
 }
 
@@ -244,8 +244,8 @@ pub fn exchange_oauth2(
 pub fn refresh_oauth2(
     x: Exchanger,
     client: Client,
-    refresh_token: Secret,
-    client_secret: Option[Secret],
+    refresh_token: Secret[Bytes],
+    client_secret: Option[Secret[Bytes]],
     deadline_ns: u64,
 ) -> Result[Grant, OAuth2Error] waits {
     let access = access_uses(client) ?=> |e| Local(e)

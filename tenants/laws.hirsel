@@ -519,3 +519,67 @@ fn readd_while_ensure_is_outstanding(r: Random) -> Result[(), store.Error] waits
     }
     Ok(())
 }
+
+fn observed(entry: lifecycle.Entry) -> String {
+    let state: u64 = match entry.state {
+        Creating => 1,
+        Active => 2,
+        Suspended => 3,
+        Removed => 4
+    }
+    let reachable = if let Some(_) = entry.reach {
+        1u64
+    } else {
+        0u64
+    }
+    "<<\(entry.epoch),\(state),\(reachable)>>"
+}
+
+// Vary the old and current answers independently, on either side of the
+// current answer. An old success must not install a reach or clear a refusal.
+@test
+fn incarnation_answer_traces(out: Stdout) -> Result[(), ()] waits {
+    for old in 0u64 .. 2 {
+        for current in 0u64 .. 2 {
+            for early in 0u64 .. 2 {
+                let a = result.unwrap(lifecycle.step(None, Add))
+                let b = result.unwrap(lifecycle.step(Some(clone(a.entry)), Remove))
+                let c = result.unwrap(lifecycle.step(Some(clone(b.entry)), Add))
+                let stale: lifecycle.Event = if old == 0 {
+                    Ensured(1, model_reach("old"))
+                } else {
+                    Refused(1, Gone)
+                }
+                let fresh: lifecycle.Event = if current == 0 {
+                    Ensured(2, model_reach("new"))
+                } else {
+                    Refused(2, Gone)
+                }
+                let (x, y) = if early == 1 {
+                    (take stale, take fresh)
+                } else {
+                    (take fresh, take stale)
+                }
+                let d = result.unwrap(lifecycle.step(Some(clone(c.entry)), x))
+                let e = result.unwrap(lifecycle.step(Some(clone(d.entry)), y))
+                assert(e.entry.epoch == 2 && d.effect == Nothing && e.effect == Nothing)
+                if current == 0 {
+                    assert(
+                        e.entry.state == Active
+                            && option.unwrap(clone(e.entry.reach)).base == "new",
+                    )
+                } else {
+                    let Some(Gone) = e.entry.refused else {
+                        fail("lost refusal")
+                    }
+                    assert(e.entry.state == Removed)
+                }
+                result
+                    .unwrap(stdout.write(
+                    out, "<<\(old),\(current),\(early),<<\(observed(a.entry)),\(observed(b.entry)),\(observed(c.entry)),\(observed(d.entry)),\(observed(e.entry))>>>>\n",
+                ))
+            }
+        }
+    }
+    Ok(())
+}

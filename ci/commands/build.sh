@@ -21,12 +21,12 @@ roots=$(sha256sum "$work/ca.pem" | cut -d' ' -f1)
 mkdir -p "$work/src-$role/$role"
 for package in coordination effect inbox; do
     mkdir -p "$work/src-$role/$package"
-    cp "$package"/*.hirsel "$package/hirsel.hcfg" "$work/src-$role/$package/"
+    cp "$package"/*.hirsel "$package/hirsel.hdata" "$work/src-$role/$package/"
 done
 cp ci/commands/shared.hirsel "$work/src-$role/$role/"
 cp "ci/commands/$role.hirsel" "$work/src-$role/$role/main.hirsel"
-sed -E "/$exclude/d; s/@ROLE@/$role/g; s/@ROOTS@/$roots/g" ci/commands/hirsel.hcfg.in > "$work/src-$role/$role/hirsel.hcfg"
-printf 'pkg_v1.Workspace(members: ["effect", "inbox", "coordination", "%s"])\n' "$role" > "$work/src-$role/hirsel.hcfg"
+sed -E "/$exclude/d; s/@ROLE@/$role/g; s/@ROOTS@/$roots/g" ci/commands/hirsel.hdata.in > "$work/src-$role/$role/hirsel.hdata"
+printf 'pkg_v1.Workspace(members: ["effect", "inbox", "coordination", "%s"])\n' "$role" > "$work/src-$role/hirsel.hdata"
 cd "$work/src-$role"
 "${HIRSEL:-hirsel}" lock . --offline
-"${HIRSEL:-hirsel}" build "$role" --no-debug-bundle --frozen --backend cranelift --set build.root_limit=1342177280 -o "$work/$role/app"
+"${HIRSEL:-hirsel}" build "$role" --no-debug-bundle --frozen --backend direct --set build.root_limit=1342177280 -o "$work/$role/app"

@@ -204,7 +204,7 @@ pub fn validate_provider(spec: ProviderSpec, transport: auth.Transport) -> Resul
 
 pub opaque type OidcClient: send {
     spec: Arc[ProviderSpec],
-    secret: Option[Secret],
+    secret: Option[Secret[Bytes]],
     transport: auth.Transport,
     http: std.http_client.Client,
     keys: Option[jwks.JwksHandle],
@@ -269,7 +269,7 @@ pub fn stop(take rt: OidcRuntime) waits {
 
 pub fn start(
     take spec: ProviderSpec,
-    take client_secret: Option[Secret],
+    take client_secret: Option[Secret[Bytes]],
     take static_jwks_override: Option[String],
     take transport: auth.Transport,
     net: Net,
@@ -321,7 +321,14 @@ pub fn start(
     limits.redirects = Return
     limits.conns_max = 8
     limits.waiters_max = 32
-    let pool = std.http_client.pool(net, clock, tasks, auth.transport_trust(transport), limits)
+    let pool = std.http_client.pool(
+        net,
+        clock,
+        tasks,
+        auth.transport_trust(transport),
+        PublicWeb1,
+        limits,
+    )
         ?=> |_| Unavailable
     let runtime = OidcClient(
         spec: arc.new(take spec),
@@ -509,7 +516,7 @@ fn identity(
 pub opaque scoped type TokenReply {
     id_token: Option[String],
     access_jwt: Option[String],
-    bearer: Option[Secret],
+    bearer: Option[Secret[Bytes]],
     extensions: Map[String, String]
 }
 
@@ -698,7 +705,7 @@ pub fn exchange_tokens(
     let (
         take access_jwt,
         take bearer,
-    ): (Option[String], Option[Secret]) = match c.spec.verification {
+    ): (Option[String], Option[Secret[Bytes]]) = match c.spec.verification {
         SignedTokens => (take raw_access, None),
         OAuth2UserInfo(endpoint, host, _) => {
             let uses = resource_use(endpoint, host) ?=> Local
@@ -848,7 +855,14 @@ pub fn discover_provider(
     limits.redirects = Return
     limits.conns_max = 1
     limits.waiters_max = 1
-    let pool = std.http_client.pool(net, clock, tasks, auth.transport_trust(transport), limits)
+    let pool = std.http_client.pool(
+        net,
+        clock,
+        tasks,
+        auth.transport_trust(transport),
+        PublicWeb1,
+        limits,
+    )
         ?=> |_| Unavailable
     let mut body: Bytes = list.new()
     let status = std.http_client.get(std.http_client.handle(pool), mut body, dial, deadline_ns)

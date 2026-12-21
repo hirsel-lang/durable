@@ -60,7 +60,7 @@ pub fn transport_url(endpoint: String, transport: Transport) -> Result[String, E
 }
 
 /// A TLS client Secret is confined to the configured endpoint host.
-pub fn narrow_client_secret(endpoint: String, s: Secret) -> Result[Secret, Error] {
+pub fn narrow_client_secret(endpoint: String, s: Secret[Bytes]) -> Result[Secret[Bytes], Error] {
     if !https(endpoint) {
         return Error(Rejected)
     }
@@ -70,10 +70,10 @@ pub fn narrow_client_secret(endpoint: String, s: Secret) -> Result[Secret, Error
 /// One RFC 6749 §5.1 token response, every field read once. The tokens are
 /// sealed as soon as they are read; with no `Sealing` they are skipped.
 type Reply {
-    access_token: Option[Secret],
+    access_token: Option[Secret[Bytes]],
     token_type: Option[String],
     expires_in: Option[u64],
-    refresh_token: Option[Secret],
+    refresh_token: Option[Secret[Bytes]],
     scope: Option[String],
     id_token: Option[String]
 }
@@ -145,7 +145,7 @@ fn seal_token(
     fields: Map[String, String],
     field: String,
     uses: String,
-) -> Result[Option[Secret], Error] {
+) -> Result[Option[Secret[Bytes]], Error] {
     let Some(take text) = token_field(fields, field, read_text)? else {
         return Ok(None)
     }
@@ -237,7 +237,7 @@ fn form_secret(mut f: Form, key: Bytes, value: String) -> Result[(), Error] {
 
 /// A sealed credential. The Secret must already allow `tls_send` to the token
 /// endpoint's name; its bytes reach only that stream.
-fn form_sealed(mut f: Form, key: Bytes, s: Secret) -> Result[(), Error] {
+fn form_sealed(mut f: Form, key: Bytes, s: Secret[Bytes]) -> Result[(), Error] {
     let narrowed = secret.narrow(s, f.uses) ?=> |_| Rejected
     form_close(mut f, key)
     list.push(mut f.segments, Sealed(take narrowed, Form))
@@ -245,7 +245,7 @@ fn form_sealed(mut f: Form, key: Bytes, s: Secret) -> Result[(), Error] {
 }
 
 /// RFC 6749 §2.3.1 `client_secret` in the body.
-fn form_client(mut f: Form, client_secret: Option[Secret]) -> Result[(), Error] {
+fn form_client(mut f: Form, client_secret: Option[Secret[Bytes]]) -> Result[(), Error] {
     let Some(s) = view client_secret else {
         return Ok(())
     }
@@ -295,7 +295,8 @@ pub fn exchanger_with_limits(
     limits.redirects = Return
     limits.conns_max = conns_max
     limits.waiters_max = waiters_max
-    let pool = std.http_client.pool(n, clock, tasks, take trust, limits) ?=> |_| Unavailable
+    let pool = std.http_client.pool(n, clock, tasks, take trust, PublicWeb1, limits)
+        ?=> |_| Unavailable
     Ok(Exchanger(pool: take pool, clock))
 }
 
@@ -331,7 +332,7 @@ fn token_call(
 fn token_request(
     endpoint: String,
     take form: Form,
-    basic: Option[Secret],
+    basic: Option[Secret[Bytes]],
 ) -> std.http_client.Fetch {
     let Form(open: take open, segments: take segments, ..) = take form
     let mut body = take segments
@@ -373,7 +374,7 @@ pub fn oidc_token_request(
     code: String,
     verifier: String,
     mode: ClientAuthMode,
-    credential: Option[Secret],
+    credential: Option[Secret[Bytes]],
     transport: Transport,
 ) -> Result[std.http_client.Fetch, Error] {
     let dial = transport_url(endpoint, transport)?
@@ -416,7 +417,7 @@ pub fn oidc_token_request(
             form_pair(mut f, b"code_verifier", string.as_bytes(verifier))
         },
     }
-    let mut basic: Option[Secret] = None
+    let mut basic: Option[Secret[Bytes]] = None
     if let Some(s) = credential {
         match mode {
             PublicPkceOnly => return Error(Rejected),
@@ -461,7 +462,7 @@ fn code_grant(
     redirect_uri: String,
     code_text: String,
     verifier: String,
-    client_secret: Option[Secret],
+    client_secret: Option[Secret[Bytes]],
     take access: Option[String],
     deadline_ns: u64,
 ) -> Result[Reply, OAuth2Error] waits {
@@ -487,7 +488,7 @@ pub fn exchange_oidc(
     state: String,
     browser: String,
     code_text: String,
-    client_secret: Option[Secret],
+    client_secret: Option[Secret[Bytes]],
     deadline_ns: u64,
 ) -> Result[String, Error] waits {
     let now = host.wall_ms(x.clock)

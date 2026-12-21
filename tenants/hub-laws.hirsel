@@ -76,7 +76,7 @@ type Hash: codec {
 @test
 fn a_fixed_class_refuses_every_open_class_operation(p: places.Places) -> Result[(), String] waits {
     let tree = places.Tree(package: ".", grants: list.new(), files: list.new(), assets: None)
-    let closed = match places.publish(p, tree) {
+    let closed = match places.publish(p, tree, b"fixed-publish-01", None) {
         Error(Denied(why)) => why == "the class pins its code",
         _ => false
     }
@@ -107,6 +107,8 @@ fn a_fixed_class_refuses_every_open_class_operation(p: places.Places) -> Result[
         on,
         key,
         known.place,
+        result.unwrap(places.inspect(p, key)).activation,
+        b"fixed-upgrade-01",
         places.Fates(all: None, entries: list.new()),
     ) {
         Error(Denied) => true,
@@ -291,7 +293,6 @@ fn start_hub(
         HubLink,
         (),
     ] = runner.PlaceConfig(
-        startup: None,
         backing: runner.disk_backing(dir),
         sizes: hub_settings().settings,
         selection: Reopen,
@@ -621,7 +622,7 @@ fn move_job(key: Bytes, to: places.Template) -> effects.Job {
     effects.Job(
         directory: "sessions",
         key: clone(key),
-        call: Upgrade(1u32, clone(modeled_child(key).reach.place), clone(to), release()),
+        call: Upgrade(1u32, clone(modeled_child(key).reach.place), 1, clone(to), release()),
     )
 }
 
@@ -652,11 +653,15 @@ fn row_in(mut db: store.Db, h: Hub, id: Bytes) -> directory.Row waits {
 }
 
 fn step_in(mut db: store.Db, h: Hub, page: List[Bytes], to: places.Template) -> rollout.Step waits {
-    let mut children: List[places.Child] = list.new()
+    let mut children: List[rollout.Candidate] = list.new()
     for key in page {
-        list.push(mut children, modeled_child(key))
+        list.push(mut children, rollout.Candidate(child: modeled_child(key), activation: 1))
     }
-    let inputs: (Hub, List[places.Child], places.Template) = (clone(h), take children, clone(to))
+    let inputs: (
+        Hub,
+        List[rollout.Candidate],
+        places.Template,
+    ) = (clone(h), take children, clone(to))
     let stepped = store.run(
         mut db,
         None,

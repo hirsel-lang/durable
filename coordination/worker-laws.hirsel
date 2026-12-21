@@ -62,7 +62,6 @@ fn start_producer(
         AttemptLink,
         (),
     ] = runner.PlaceConfig(
-        startup: None,
         backing: runner.disk_backing(dir),
         sizes: settings().settings,
         selection: Reopen,
@@ -114,7 +113,16 @@ fn serve_reply(take job: HeldReply) waits {
                 Count(1)
             },
             Connect(addr, ..) => Socket(8, addr),
-            Handshake(..) => Secured(Handshake(protocol: Some(0), peer: (0, 0, 0, 0))),
+            Handshake(system, ..) => {
+                assert(provide.tls_profile(request) == Some(PublicWeb1))
+                let negotiated = if system {
+                    b"\x00\x01\x04\x03\x1d\x00\x02\x13\x01\x00"
+                } else {
+                    b"\x00\x01\x04\x03\x1d\x00\x02\x13\x02\x00"
+                }
+                assert(provide.fill(mut port, mut request, negotiated) == list.len(negotiated))
+                Secured(Handshake(protocol: Some(0), peer: (0, 0, 0, 0)))
+            },
             SendSecret(secrets: 1, ..) => {
                 provide.payload(request, 1, mut headers);
                 Done
@@ -199,8 +207,12 @@ fn worker_recovery(
             HeldReply(port: take port, seen: take notify, reply: take receive_reply),
             serve_reply,
         )
-        let host = start_producer(dir, c, r, tasks, n, net, trace_sink)
-        let ProducerHostRun(stop: take stop, finished: take completed, run: take run) = take host
+        let producer_host = start_producer(dir, c, r, tasks, n, net, trace_sink)
+        let ProducerHostRun(
+            stop: take stop,
+            finished: take completed,
+            run: take run,
+        ) = take producer_host
         if !request_at(
             c,
             arrived,
@@ -244,9 +256,17 @@ fn worker_recovery(
             }
         }
         if boundary == 0 {
-            let _ = task.cancel_join(take run)
+            // Hold the provider until the cancellation reaches the worker.
+            // A dropped provider before that cut would yield a transport error.
+            let mut active = take run
+            task.cancel(mut active)
+            let bound = std.clock.deadline_after_ms(host.mono_ns(c), 2000)
+            if let Ok(_) = channel.receive_until(completed, At(c, bound)) {
+                fail("worker finished before the acknowledgement cut")
+            }
             let _ = take reply
-            let _ = task.cancel_join(take peer)
+            let _ = std.task.cancel_join(take peer)
+            let _ = task.join(take active)
         } else {
             let mut text = string.new()
             let mut scratch: Bytes = list.new()

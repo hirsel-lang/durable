@@ -200,6 +200,7 @@ pub fn bind_session(
     let (origin, _) = store.table_identity(t.sessions)
     let session = checked(id, digest, row, origin, host.wall_ms(clock)) ?=> |_| Rejected
     let caller = runner.BoundCaller(
+        origin: None,
         caller: store.Caller(issuer: issuer, subject: clone(string.as_bytes(id))),
         expires_at_ms: Some(session.expires_at_ms),
     )

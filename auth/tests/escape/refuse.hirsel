@@ -1,0 +1,4 @@
+// expect: refuse OWN-19 at 3:5
+type Hold {
+    proof: escape.main.Proof
+}

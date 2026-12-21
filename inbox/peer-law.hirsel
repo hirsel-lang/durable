@@ -25,12 +25,19 @@ fn peer(take port: Served[NetOp]) -> (Bytes, Bytes) waits {
                 }
                 Socket(8, addr)
             },
-            Handshake(..) => {
+            Handshake(system, ..) => {
                 let mut name: Bytes = list.with_capacity(128)
                 provide.payload(c, 1, mut name)
                 if name != b"peer.test" {
                     fail("wrong TLS origin")
                 }
+                assert(provide.tls_profile(c) == Some(PublicWeb1))
+                let negotiated = if system {
+                    b"\x00\x01\x04\x03\x1d\x00\x02\x13\x01\x00"
+                } else {
+                    b"\x00\x01\x04\x03\x1d\x00\x02\x13\x02\x00"
+                }
+                assert(provide.fill(mut service, mut c, negotiated) == list.len(negotiated))
                 Secured(Handshake(protocol: Some(0), peer: (0, 0, 0, 0)))
             },
             SendSecret(secrets: 1, marks: 4, ..) => {

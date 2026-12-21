@@ -22,6 +22,7 @@ pkg_v1.Package(
         sources: [("laws.hirsel", "laws"), ("hub-laws.hirsel", "laws")],
         root_limit: Some(268435456),
         grants: [
+            Stdout,
             Dir("."),
             Clock,
             Random,

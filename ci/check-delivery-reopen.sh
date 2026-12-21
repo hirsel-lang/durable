@@ -18,8 +18,8 @@ prepare() {
     mkdir -p "$dir/client"
     git archive "$revision" effect inbox coordination hirsel.lock | tar -x -C "$dir"
     cp ci/delivery-reopen/main.hirsel "$dir/client/"
-    cp ci/delivery-reopen/hirsel.hcfg.in "$dir/client/hirsel.hcfg"
-    echo 'pkg_v1.Workspace(members: ["effect", "inbox", "coordination", "client"])' > "$dir/hirsel.hcfg"
+    cp ci/delivery-reopen/hirsel.hdata.in "$dir/client/hirsel.hdata"
+    echo 'pkg_v1.Workspace(members: ["effect", "inbox", "coordination", "client"])' > "$dir/hirsel.hdata"
     (cd "$dir" && "$hirsel" lock . && "$hirsel" check client --frozen)
 }
 

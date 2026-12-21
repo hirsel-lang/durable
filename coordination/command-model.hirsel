@@ -174,7 +174,7 @@ fn observed_trace(observed: List[u64]) {
         },
     )
     let bounds = std.model.Bounds(depth: 32, states: 512, step_bytes: 65536, step_steps: 100000)
-    let Closed(_) = std.model.explore(m, bounds) else {
+    let Closed(_) = std.model.explore(m, bounds, Examples) else {
         fail("incomplete command exploration")
     }
     let path: List[

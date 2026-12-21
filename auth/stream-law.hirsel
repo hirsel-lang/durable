@@ -62,6 +62,7 @@ fn serve_stream(take job: StreamServer) waits {
     let make: scoped[view] fn() -> runner.LiveBinding = fn() -> runner.LiveBinding {
         runner.LiveBinding(
             binding: runner.BoundCaller(
+                origin: None,
                 caller: clone(identity.binding.caller),
                 expires_at_ms: identity.binding.expires_at_ms,
             ),

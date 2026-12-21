@@ -20,12 +20,18 @@ fn sequenced_push(c: Clock, r: Random) -> Result[(), ()] waits {
             let first = index.Mark(epoch: 0, seq: 1)
             let second = index.Mark(epoch: 0, seq: 2)
             let third = index.Mark(epoch: 1, seq: 1)
-            let put = index.Push(previous: start, at: first, change: Upsert(9u64, 17u64))
+            let put: index.Push[
+                u64,
+                u64,
+            ] = index.Push(previous: start, at: first, change: Upsert(9u64, 17u64))
             let erase: index.Push[
                 u64,
                 u64,
             ] = index.Push(previous: first, at: second, change: Retract(9u64))
-            let next = index.Push(previous: second, at: third, change: Upsert(8u64, 41u64))
+            let next: index.Push[
+                u64,
+                u64,
+            ] = index.Push(previous: second, at: third, change: Upsert(8u64, 41u64))
             if let Gap(mark) = index.apply(mut tx, i, erase)? {
                 if mark != start {
                     fail("gap changed coverage")

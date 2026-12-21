@@ -43,7 +43,14 @@ fn worker(g: Seed, _caller: runner.Caller, take job: delivery.Job) -> Result[(),
     limits.conns_max = 1
     limits.waiters_max = 1
     let pool = result
-        .unwrap(std.http_client.pool(g.link.net, g.link.clock, g.link.tasks, System, limits))
+        .unwrap(std.http_client.pool(
+        g.link.net,
+        g.link.clock,
+        g.link.tasks,
+        System,
+        PublicWeb1,
+        limits,
+    ))
     let client = std.http_client.handle(pool)
     let credential = result
         .unwrap(secret.seal(clone(string.as_bytes(SESSION_TWO)), "tls_send(kit.test)"))

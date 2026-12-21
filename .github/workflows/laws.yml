@@ -1,6 +1,7 @@
-name: Durable laws
+name: Package laws
 on:
   pull_request:
+    branches: [main]
   push:
     branches: [main]
   schedule:
@@ -16,38 +17,96 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@bc18c7becac5a04de9eb28b0ba5f44f36de7d43b
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@11b0538f2a0a177f1e6dff9fa81c74cca3e28200
     with:
       paths: |-
         effect
         inbox
-        auth
         coordination
-        tenants
-      add-paths: |-
-        coordination
-        effect
-        inbox
         auth
         tenants
-      allow: '{"coordination":"Dir,Net,Clock,Random,Tasks,Secret","effect":"Dir,Net,Clock,Secret","auth":"Dir,Net,Clock,Random,Tasks,Secret","tenants":"Clock,Tasks,Secret,Places"}'
+      tests: |-
+        effect --grant Fs --grant Tasks --grant Clock --grant Random
+        inbox --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry
+        coordination --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry
+        auth --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry
+        tenants --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry --grant Stdout
+      required: |-
+        hirsel.ai/tenants@1/laws/incarnation_answer_traces
+        hirsel.ai/inbox@1/laws/keyed_delivery
+        hirsel.ai/coordination@1/laws/fanout_publication
+        hirsel.ai/inbox@1/laws/lost_ack_reopen
+      floors: '{"effect --grant Fs --grant Tasks --grant Clock --grant Random":3,"inbox --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":2,"coordination --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":5,"auth --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":66,"tenants --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry --grant Stdout":11}'
+      corpus: |-
+        effect --grant Fs --grant Tasks --grant Clock --grant Random
+        inbox --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry
+        coordination --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry
+        auth --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry
+        tenants --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry --grant Stdout
+      corpus-required: |-
+        hirsel.ai/tenants@1/laws/incarnation_answer_traces
+        hirsel.ai/inbox@1/laws/keyed_delivery
+        hirsel.ai/coordination@1/laws/fanout_publication
+        hirsel.ai/inbox@1/laws/lost_ack_reopen
+      corpus-floors: '{"effect --grant Fs --grant Tasks --grant Clock --grant Random":3,"inbox --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":2,"coordination --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":5,"auth --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":66,"tenants --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry --grant Stdout":11}'
       checks: |
-        hirsel fmt --check hirsel.hcfg ./*/hirsel.hcfg
-        hirsel fmt --check --data auth/tests/escape/hirsel.hcfg.in
-        hirsel fmt --check --data auth/tests/reopen/hirsel.hcfg.in
-        hirsel fmt --check --data auth/tests/reopen/hirsel-old.hcfg.in
-        hirsel fmt --check --data auth/tests/interop/hirsel.hcfg.in
-        for member in effect inbox auth coordination tenants; do
-          hirsel pack "$member" --frozen -o "$RUNNER_TEMP/$member.hpkg" | tee "$RUNNER_TEMP/$member.pack"
-        done
-        # A stored authentication proof is refused.
-        bash ci/check-escape.sh "$RUNNER_TEMP/auth.hpkg" "$RUNNER_TEMP/auth.pack"
-        # The packed Auth@3 reopens data written by the prior Auth@3 baseline (3.6.3).
-        git fetch --depth 1 origin 2ad452b089a00e6453f2c3db31011a4d2f99999a
-        previous="$RUNNER_TEMP/durable@2ad452b"
-        mkdir -p "$previous"
-        git archive 2ad452b089a00e6453f2c3db31011a4d2f99999a | tar -x -C "$previous"
-        (cd "$previous" && hirsel pack auth --frozen -o "$RUNNER_TEMP/auth@3-prev.hpkg") |
-          tee "$RUNNER_TEMP/auth@3-prev.pack"
-        bash ci/check-reopen.sh "$RUNNER_TEMP/auth@3-prev.hpkg" "$RUNNER_TEMP/auth@3-prev.pack" \
-          "$RUNNER_TEMP/auth.hpkg" "$RUNNER_TEMP/auth.pack"
+        hirsel fmt --check hirsel.hdata ./*/hirsel.hdata
+        hirsel fmt --check --data auth/tests/escape/hirsel.hdata.in
+        hirsel fmt --check --data auth/tests/reopen/hirsel.hdata.in
+        hirsel fmt --check --data auth/tests/interop/hirsel.hdata.in
+        hirsel pack effect --frozen -o effect.hpkg
+        hirsel pack inbox --frozen -o inbox.hpkg
+        hirsel pack auth --frozen -o auth.hpkg
+        hirsel pack coordination --frozen -o coordination.hpkg
+        hirsel pack tenants --frozen -o tenants.hpkg
+  escape:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: hirsel-lang/testing
+          ref: ac3b82934a11fe045881be7056ff4d39f907f2f7
+          path: ci-testing
+          persist-credentials: false
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@11b0538f2a0a177f1e6dff9fa81c74cca3e28200
+      - run: |
+          hirsel run ci-testing/tools/consumer --frozen --dir . -- init source/auth/tests/escape
+          hirsel pack source/auth --frozen -o consumer/auth.hpkg > consumer/AUTH.pack
+          hirsel run source/ci/prepare --frozen --dir . -- escape
+          hirsel run ci-testing/tools/consumer --frozen --dir consumer -- stage AUTH
+          hirsel lock consumer --offline
+          hirsel test consumer --all --frozen --rerun --test-timeout 300 -j 2
+
+  reopen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: hirsel-lang/testing
+          ref: ac3b82934a11fe045881be7056ff4d39f907f2f7
+          path: ci-testing
+          persist-credentials: false
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@11b0538f2a0a177f1e6dff9fa81c74cca3e28200
+      - run: |
+          hirsel run ci-testing/tools/consumer --frozen --dir . -- init source/auth/tests/reopen
+          hirsel run source/ci/prepare --frozen --dir . -- previous
+          hirsel run ci-testing/tools/consumer --frozen --dir consumer -- stage AUTH
+          hirsel lock consumer --offline
+          hirsel build consumer --frozen --grant LaunchDir=data --grant Random --grant Tasks --grant Stdout -o seed
+          ./seed --hirsel-dir=data "$PWD/data" -- seed >data/seeded
+          hirsel pack source/auth --frozen -o consumer/auth.hpkg > consumer/AUTH.pack
+          hirsel run source/ci/prepare --frozen --dir . -- reopen
+          hirsel run ci-testing/tools/consumer --frozen --dir consumer -- stage AUTH
+          hirsel lock consumer --offline
+          hirsel build consumer --frozen --grant LaunchDir=data --grant Random --grant Tasks --grant Stdout -o reopen
+          ./reopen --hirsel-dir=data "$PWD/data" -- reopen

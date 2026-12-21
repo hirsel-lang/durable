@@ -28,4 +28,11 @@ pkg_v1.Package(
             ),
         ),
     ],
+    tests: Some(Tests(
+        sources: [],
+        root_limit: Some(67108864),
+        grants: [],
+        runs: [],
+        refusals: Some(["refuse.hirsel"]),
+    )),
 )

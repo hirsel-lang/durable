@@ -81,7 +81,7 @@ mkdir -p "$fixture"
 cp "$interop/main.hirsel" "$fixture/"
 cp "$work/auth.hpkg" "$fixture/auth.hpkg"
 roots=$(sha256sum "$work/ca.pem" | awk '{ print $1 }')
-sed -e "s|@AUTH_ROOT@|$root|" -e "s|@DEX_ROOTS@|$roots|" "$interop/hirsel.hcfg.in" > "$fixture/hirsel.hcfg"
+sed -e "s|@AUTH_ROOT@|$root|" -e "s|@DEX_ROOTS@|$roots|" "$interop/hirsel.hdata.in" > "$fixture/hirsel.hdata"
 hirsel lock "$fixture"
 hirsel check "$fixture" --frozen
 

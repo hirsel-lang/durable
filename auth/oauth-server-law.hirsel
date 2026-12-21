@@ -173,7 +173,7 @@ type OaState: send {
     server: oauth_server.Server,
     calls: Sender[OaCall],
     random: Random,
-    key: Secret
+    key: Secret[Bytes]
 }
 
 fn oa_principal(req: std.http.Request) -> Option[String] {

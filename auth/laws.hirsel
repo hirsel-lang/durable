@@ -381,6 +381,7 @@ fn scoped_bind_app(
     )?
     runner.check_subject_length(list.len(session.subject))?
     Ok(Named(runner.BoundCaller(
+        origin: None,
         caller: store.Caller(issuer: 7u8, subject: clone(session.subject)),
         expires_at_ms: Some(session.expires_at_ms),
     )))
@@ -491,7 +492,6 @@ fn scoped_credential_binding(
         ScopedBindSeed,
         (),
     ] = runner.PlaceConfig(
-        startup: None,
         backing: runner.memory_backing(),
         sizes: store.default_settings(),
         selection: Current(0u64),

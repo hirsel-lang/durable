@@ -53,23 +53,29 @@ fn seed_store(mut db: store.Db, tables: auth.Tables, r: Random, out: Stdout) wai
     result.unwrap(stdout.write(out, "\n"))
 }
 
-fn verify_store(mut db: store.Db, tables: auth.Tables, argv: Args) waits {
+fn verify_store(mut db: store.Db, tables: auth.Tables, d: Dir) waits {
     let reader = result.unwrap(store.reader(db))
     let keys = result.unwrap(auth.load_provider_jwks(reader, store.snapshot(db), tables, ISSUER))
     assert(std.jwt.public_len(auth.provider_public_keys(keys)) == 1)
-    let verifier = option.unwrap(args.get(argv, 2))
+    let mut saved = string.new()
+    result.unwrap(std.file.read_string_bounded(d, mut saved, "seeded", 8192))
+    let Some((cookie, next)) = string.next_line(saved, 0) else {
+        fail("missing cookie")
+    }
+    let Some((verifier, after)) = string.next_line(saved, next) else {
+        fail("missing verifier")
+    }
+    let Some((state, end)) = string.next_line(saved, after) else {
+        fail("missing state")
+    }
+    assert(end == string.byte_len(saved))
     let proof = result.unwrap(auth.challenge_proof(verifier))
     let values: (
         auth.Tables,
         String,
         String,
         auth.ChallengeProof,
-    ) = (
-        clone(tables),
-        clone(option.unwrap(args.get(argv, 1))),
-        clone(option.unwrap(args.get(argv, 3))),
-        take proof,
-    )
+    ) = (clone(tables), string.from(cookie), string.from(state), take proof)
     let outcome = result
         .unwrap(store.run(
         mut db,
@@ -104,7 +110,7 @@ pub fn main(d: Dir, r: Random, tasks: Tasks, argv: Args, out: Stdout) -> Result[
     } else {
         assert(phase == "reopen")
         let tables = result.unwrap(store.bind_declaration(mut db, Open, auth.declare))
-        verify_store(mut db, tables, argv)
+        verify_store(mut db, tables, d)
         result.unwrap(stdout.write(out, "reopened existing Auth data\n"))
     }
     result.unwrap(store.close(take db))

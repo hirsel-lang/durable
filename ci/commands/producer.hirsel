@@ -131,7 +131,14 @@ fn worker(
     limits.conns_max = 1
     limits.waiters_max = 1
     let pool = result
-        .unwrap(std.http_client.pool(g.net, g.clock, g.tasks, Roots(clone(g.roots)), limits))
+        .unwrap(std.http_client.pool(
+        g.net,
+        g.clock,
+        g.tasks,
+        Roots(clone(g.roots)),
+        PublicWeb1,
+        limits,
+    ))
     let client = std.http_client.handle(pool)
     let mut resolver = effect.place.resolver(g.clock, 4000)
     if job.ticket.stream == stream("ledger") {
@@ -388,7 +395,6 @@ fn serve(
         Link,
         (),
     ] = runner.PlaceConfig(
-        startup: None,
         backing: runner.disk_backing(dir),
         sizes: settings().settings,
         selection: Reopen,

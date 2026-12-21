@@ -16,7 +16,7 @@ type ExchangePeer: send {
     profile: Option[String]
 }
 
-fn token_peer(take peer: ExchangePeer) -> Option[List[Secret]] waits {
+fn token_peer(take peer: ExchangePeer) -> Option[List[Secret[Bytes]]] waits {
     let ExchangePeer(
         net: take port,
         reply: take response,
@@ -29,7 +29,7 @@ fn token_peer(take peer: ExchangePeer) -> Option[List[Secret]] waits {
     let mut slots: u64 = 0
     let mut connections = 0u64
     let mut answered = 0u64
-    let mut given: List[Secret] = list.new()
+    let mut given: List[Secret[Bytes]] = list.new()
     let mut headers: Bytes = list.with_capacity(4096)
     while let Some(take call) = provide.next(mut service) {
         let mut c = take call
@@ -53,12 +53,19 @@ fn token_peer(take peer: ExchangePeer) -> Option[List[Secret]] waits {
                 }
                 Socket(8, addr)
             },
-            Handshake(..) => {
+            Handshake(system, ..) => {
                 let mut name: Bytes = list.with_capacity(128)
                 provide.payload(c, 1, mut name)
                 if name != b"issuer.test" {
                     fail("issuer TLS name")
                 }
+                assert(provide.tls_profile(c) == Some(PublicWeb1))
+                let negotiated = if system {
+                    b"\x00\x01\x04\x03\x1d\x00\x02\x13\x01\x00"
+                } else {
+                    b"\x00\x01\x04\x03\x1d\x00\x02\x13\x02\x00"
+                }
+                assert(provide.fill(mut service, mut c, negotiated) == list.len(negotiated))
                 Secured(Handshake(protocol: Some(0), peer: (0, 0, 0, 0)))
             },
             SendSecret(secrets: n, ..) => {
@@ -79,7 +86,7 @@ fn token_peer(take peer: ExchangePeer) -> Option[List[Secret]] waits {
             },
             Recv(..) => {
                 let wire = match profile {
-                    Some(second) if answered == 1 => second,
+                    Some(second) if answered == 1 => view second,
                     _ => view response,
                 }
                 let n = provide.fill(mut service, mut c, string.as_bytes(wire))
@@ -350,7 +357,7 @@ fn tls_edge_peer(
     text: String,
     count: u64,
     confidential: bool,
-) -> (Net, Task[Option[List[Secret]]]) {
+) -> (Net, Task[Option[List[Secret[Bytes]]]]) {
     let (n, take port) = provide.net(bytes 65536)
     let reply = http_token_reply("200 OK", text, false)
     let mut expect: List[String] = ["&code=", "&code_verifier="]
@@ -552,10 +559,14 @@ fn law_oidc_client_secret_narrowed_and_never_escapes(
     ) else {
         fail("startup accepted an unrelated TLS secret grant")
     }
-    let credential = result
-        .unwrap(secret.seal(b"test-credential", "tls_send(issuer.test,other.test)"))
-    let rt = result
-        .unwrap(oidc_client.start(
+    let Ok(
+        take credential,
+    ) = secret.seal(b"test-credential", "tls_send(issuer.test,other.test)") else {
+        fail("two-origin credential refused")
+    }
+    let Ok(
+        take rt,
+    ) = oidc_client.start(
         clone(spec),
         Some(take credential),
         Some(JWKS),
@@ -564,25 +575,34 @@ fn law_oidc_client_secret_narrowed_and_never_escapes(
         c,
         r,
         tasks,
-    ))
+    ) else {
+        fail("start rejected two-origin credential")
+    }
     let client = oidc_client.client(rt)
     let ceremony = edge_claim(spec, "expected-nonce")
-    let reply = result
-        .unwrap(oidc_client.exchange_tokens(
+    let Ok(
+        take reply,
+    ) = oidc_client.exchange_tokens(
         client,
         ceremony,
         "test-code",
         EDGE_VERIFIER,
         EDGE_DEADLINE,
-    ))
-    let identity = result.unwrap(oidc_client.verify(client, ceremony, reply, EDGE_DEADLINE))
+    ) else {
+        fail("credential exchange failed")
+    }
+    let Ok(take identity) = oidc_client.verify(client, ceremony, reply, EDGE_DEADLINE) else {
+        fail("identity verification failed")
+    }
     assert(identity.subject == "42" && identity.issuer == ISS)
-    let Some(take sealed) = result.unwrap(task.join(take remote)) else {
+    let Ok(Some(take sealed)) = task.join(take remote) else {
         fail("expected all three credentials to use SendSecret")
     }
     assert(list.len(sealed) == 3)
     for item in sealed {
-        let _ = result.unwrap(secret.narrow(item, "tls_send(issuer.test)"))
+        let Ok(_) = secret.narrow(item, "tls_send(issuer.test)") else {
+            fail("outbound secret lost issuer")
+        }
         let Error(_) = secret.narrow(item, "tls_send(other.test)") else {
             fail("outbound secret retained an unrelated TLS destination")
         }

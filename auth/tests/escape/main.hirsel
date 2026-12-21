@@ -1,3 +1,1 @@
-type Hold {
-    proof: auth.Proof
-}
+pub type Proof = auth.Proof

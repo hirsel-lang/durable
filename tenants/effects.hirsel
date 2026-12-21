@@ -10,7 +10,7 @@ pub type Grant: send {
 pub type Call: codec + send =
     Ensure(u32, Bytes, Option[places.Template], Option[places.PlaceKey])
     | Remove(places.PlaceKey)
-    | Upgrade(u32, places.PlaceKey, places.Template, places.Fates)
+    | Upgrade(u32, places.PlaceKey, u64, places.Template, places.Fates)
 
 /// `key` is the class key the call names. `Ensure` carries the application's seed bytes and
 /// the entry's template, and `Upgrade` the template to move to and the fates of the move.
@@ -150,6 +150,7 @@ pkg fn stage_move(
     key: Bytes,
     epoch: u32,
     expected: places.PlaceKey,
+    activation: u64,
     template: places.Template,
     fates: places.Fates,
 ) -> Result[(), directory.Error] {
@@ -159,12 +160,23 @@ pkg fn stage_move(
         Job(
             directory: directory.name(dir),
             key: clone(key),
-            call: Upgrade(epoch, clone(expected), clone(template), clone(fates)),
+            call: Upgrade(epoch, clone(expected), activation, clone(template), clone(fates)),
         ),
     )
 }
 
-fn send(grant: Grant, _step: Bytes, take job: Job) -> Result[Answer, ()] waits {
+// outside_key encodes both the durable run and the step index. Bind the
+// complete key into the 16-byte request ID required by places.upgrade.
+fn request_id(step: Bytes) -> Bytes {
+    let digest = std.sha256.hash(step)
+    let mut id: Bytes = list.with_capacity(16)
+    for i in 0u64 .. 16 {
+        list.push(mut id, digest[i])
+    }
+    take id
+}
+
+fn send(grant: Grant, step: Bytes, take job: Job) -> Result[Answer, ()] waits {
     let Some(class) = map.get(grant.classes, job.directory) else {
         return Ok(Refused(Denied))
     }
@@ -193,9 +205,17 @@ fn send(grant: Grant, _step: Bytes, take job: Job) -> Result[Answer, ()] waits {
         Upgrade(
             _,
             expected,
+            activation,
             template,
             fates,
-        ) => match places.upgrade(places.on(class, template), job.key, expected, fates) {
+        ) => match places.upgrade(
+            places.on(class, template),
+            job.key,
+            expected,
+            activation,
+            request_id(step),
+            fates,
+        ) {
             Ok(how) => Ok(Moved(clone(how))),
             Error(why) => Ok(Unmoved(clone(why))),
         },
@@ -247,7 +267,7 @@ pub fn settle(
         return Error(Name)
     }
     let id = clone(ack.job.key)
-    if let Upgrade(epoch, expected, template, _) = ack.job.call {
+    if let Upgrade(epoch, expected, _, template, _) = ack.job.call {
         return match ack.answer {
             Moved(_) => directory.moved(mut tx, dir, id, epoch, expected, template, None),
             Unmoved(

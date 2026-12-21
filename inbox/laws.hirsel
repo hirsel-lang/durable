@@ -251,23 +251,18 @@ fn post(n: Net, c: Clock, addr: Addr, key: Bytes, data: Bytes) -> (u16, Bytes, b
     (status, take body, replayed)
 }
 
-@test
-fn keyed_delivery(
+fn start_inbox(
     c: Clock,
     r: Random,
     tasks: Tasks,
     n: Net,
     trace_sink: Telemetry,
-) -> Result[(), ()] waits {
+    pool: std.http_client.Pool,
+    seen: Sender[Notice],
+    take backing: runner.Backing,
+    reopen: bool,
+) -> runner.fixture.Fixture waits {
     let (budget_log, _) = provide.stderr(bytes 0, None)
-    let (seen, events): (Sender[Notice], Receiver[Notice]) = channel.new(8)
-    let (peer_net, peer_port) = provide.net(bytes 65536)
-    let remote = task.spawn(tasks, bytes 1048576, take peer_port, peer)
-    let mut limits = std.http_client.limits(4096)
-    limits.redirects = Return
-    limits.conns_max = 1
-    limits.waiters_max = 1
-    let pool = result.unwrap(std.http_client.pool(peer_net, c, tasks, System, limits))
     let bind = runner.Mint(
         seed: seed(pool, c, seen),
         mint: front,
@@ -357,10 +352,13 @@ fn keyed_delivery(
         Link,
         (),
     ] = runner.PlaceConfig(
-        startup: None,
-        backing: runner.memory_backing(),
+        backing: take backing,
         sizes: store.default_settings(),
-        selection: Current(0u64),
+        selection: if reopen {
+            Reopen
+        } else {
+            Current(0u64)
+        },
         place: code.describe(register),
         n_place: 1048576,
         schema: code.describe(schema),
@@ -382,9 +380,30 @@ fn keyed_delivery(
         http: Some(take app),
         members: None,
     )
-    let Ok(served) = runner.fixture.start(take cfg, 5000u64) else {
-        fail("the inbox Place did not start")
+    match runner.fixture.start(take cfg, 5000u64) {
+        Ok(take served) => take served,
+        Error(Start(problem)) => fail(runner.start_text(problem)),
+        Error(_) => fail("the inbox Place did not start"),
     }
+}
+
+@test
+fn keyed_delivery(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let (seen, events): (Sender[Notice], Receiver[Notice]) = channel.new(8)
+    let (peer_net, peer_port) = provide.net(bytes 65536)
+    let remote = task.spawn(tasks, bytes 1048576, take peer_port, peer)
+    let mut limits = std.http_client.limits(4096)
+    limits.redirects = Return
+    limits.conns_max = 1
+    limits.waiters_max = 1
+    let pool = result.unwrap(std.http_client.pool(peer_net, c, tasks, System, PublicWeb1, limits))
+    let served = start_inbox(c, r, tasks, n, trace_sink, pool, seen, runner.memory_backing(), false)
     let addr = option.unwrap(runner.fixture.status(served).addr)
     let denied = post(n, c, addr, b"denied", b"{\"value\":7}")
     let refused = post(n, c, addr, b"a", b"{\"value\":0}")
@@ -454,6 +473,63 @@ fn keyed_delivery(
     }
     if let Ok(_) = channel.try_receive(events) {
         fail("duplicate or rolled-back effect ran")
+    }
+    Ok(())
+}
+
+@test
+fn lost_ack_reopen(
+    root: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let mut name = string.with_capacity(64)
+    string.push(mut name, "retry-")
+    let dir = result.unwrap(host.mkdtemp(root, mut name))
+    let (seen, events): (Sender[Notice], Receiver[Notice]) = channel.new(8)
+    let (peer_net, peer_port) = provide.net(bytes 65536)
+    let remote = task.spawn(tasks, bytes 1048576, take peer_port, peer)
+    let mut limits = std.http_client.limits(4096)
+    limits.redirects = Return
+    limits.conns_max = 1
+    limits.waiters_max = 1
+    let pool = result.unwrap(std.http_client.pool(peer_net, c, tasks, System, PublicWeb1, limits))
+
+    let first = start_inbox(c, r, tasks, n, trace_sink, pool, seen, runner.disk_backing(dir), false)
+    let addr = option.unwrap(runner.fixture.status(first).addr)
+    // Lose the response at the client boundary. Only the durable trigger tells
+    // us that the receiver committed. Retry with no acknowledgement in memory.
+    let _ = post(n, c, addr, b"b", b"{\"value\":7}")
+    let end = std.clock.deadline_after_ms(host.mono_ns(c), 4000)
+    let Ok(Sent(key)) = channel.receive_until(events, At(c, end)) else {
+        fail("missing committed effect")
+    }
+    let Ok(Parked) = channel.receive_until(events, At(c, end)) else {
+        fail("ambiguous effect did not park")
+    }
+    let Ok(Stopped(_)) = runner.fixture.end(take first, 5000) else {
+        fail("could not close receiver")
+    }
+    let second = start_inbox(c, r, tasks, n, trace_sink, pool, seen, runner.disk_backing(dir), true)
+    let reopened = option.unwrap(runner.fixture.status(second).addr)
+    for i in 0u64 .. 2u64 {
+        let replay = post(n, c, reopened, b"b", b"{\"value\":7}")
+        assert(replay.0 == 201 && replay.1 == b"\"1\"" && replay.2)
+    }
+    let conflict = post(n, c, reopened, b"b", b"{\"value\":8}")
+    assert(conflict.0 == 422)
+    let Ok(Stopped(_)) = runner.fixture.end(take second, 5000) else {
+        fail("could not close reopened receiver")
+    }
+    let (raw, _) = result.unwrap(task.join(take remote))
+    let mut text = string.new()
+    std.string.push_lower(mut text, result.unwrap(string.from_utf8(take raw)))
+    assert(std.string.find(text, 0, "idempotency-key: \"\(key:x)\"\r\n") != None)
+    if let Ok(_) = channel.try_receive(events) {
+        fail("duplicate delivered a second effect")
     }
     Ok(())
 }

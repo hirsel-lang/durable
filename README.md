@@ -1,7 +1,7 @@
 # Hirsel durable libraries
 
-This workspace contains five packages for durable Places. They require Hirsel
-0.4.4 or newer.
+This workspace contains five packages for durable Places. They require
+a Direct toolchain with hirsel.hdata support.
 
 | Package | Purpose |
 | --- | --- |
@@ -11,8 +11,10 @@ This workspace contains five packages for durable Places. They require Hirsel
 | [`hirsel.ai/coordination@1`](coordination/README.md) | Ordered commands, durable delivery, reservations, quotas, fanout, and rollups |
 | `hirsel.ai/tenants@1` | Child Place directories, lifecycle, and template rollouts |
 
-Run the laws with `hirsel test <member> --locked --backend cranelift` or
-`hirsel test <member> --locked --backend llvm`.
+Run the Direct law commands in .github/workflows/laws.yml from the root
+with `hirsel test` and `--all --frozen --rerun --test-timeout 300 -j 2`.
+The inbox recovery law uses a private directory under tests/retry.
+See proofs/README.md to replay the incarnation traces against TLC.
 
 ## Checking delivery upgrades
 

@@ -129,7 +129,7 @@ pub fn start(
             limits.conns_max = 2
             limits.waiters_max = 2
             let trust = auth.transport_trust(cfg.transport)
-            let pool = std.http_client.pool(net, clock, tasks, take trust, limits)
+            let pool = std.http_client.pool(net, clock, tasks, take trust, PublicWeb1, limits)
                 ?=> |_| Unavailable
             let snapshot = latest
                 .new(arc.new(Snapshot(keys: None, good_until_ns: 0, generation: 0)))

@@ -13,7 +13,7 @@ pub opaque type Command: codec + send {
 type Route: send {
     endpoint: std.http_client.Endpoint,
     path: String,
-    credential: Secret
+    credential: Secret[Bytes]
 }
 
 pub opaque type Resolver: send {
@@ -32,7 +32,7 @@ pub fn grant(
     take name: PlaceRef,
     take endpoint: std.http_client.Endpoint,
     take path: String,
-    take credential: Secret,
+    take credential: Secret[Bytes],
 ) {
     map.insert(
         mut r.routes,
