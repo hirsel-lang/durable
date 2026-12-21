@@ -20,13 +20,13 @@ prepare() {
     cp ci/delivery-reopen/main.hirsel "$dir/client/"
     cp ci/delivery-reopen/hirsel.hdata.in "$dir/client/hirsel.hdata"
     echo 'pkg_v1.Workspace(members: ["effect", "inbox", "coordination", "client"])' > "$dir/hirsel.hdata"
-    (cd "$dir" && "$hirsel" lock . && "$hirsel" check client --frozen)
+    (cd "$dir" && "$hirsel" lock . && "$hirsel" build client --frozen --dir ../store \
+        --grant Random --grant Tasks --grant Stdout -o phase)
 }
 
 run_phase() {
     local output
-    output=$(cd "$fixture/$1" && "$hirsel" run client --frozen --dir "$fixture/store" \
-        --grant Random --grant Tasks --grant Stdout -- "$2")
+    output=$(cd "$fixture/$1" && ./phase "$2")
     echo "$output"
     grep -Fxq "delivery $2 passed" <<< "$output"
 }
