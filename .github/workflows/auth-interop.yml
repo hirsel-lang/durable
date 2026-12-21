@@ -33,7 +33,7 @@ jobs:
         with:
           path: library
           persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@854e8e4ad0c50c3637567632d96903003c388132
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@3d9dd860cdac4ad7d748825dd87149e8f73dd470
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24"
