@@ -18,18 +18,4 @@ pkg_v1.Package(
             ),
         ),
     ],
-    program: Some(Program(
-        grants: Some([
-            Dir("."),
-            Clock,
-            Random,
-            Tasks,
-            Stdout,
-            Env(["INTEROP_ISSUER", "INTEROP_ORIGIN", "INTEROP_PORT", "INTEROP_CLIENT_ID"]),
-            Net(Listen(cidr: "127.0.0.1/32", first_port: 1, last_port: 65535)),
-            Net(Connect(cidr: "127.0.0.1/32", first_port: 1, last_port: 65535)),
-            Net(Resolve("localhost")),
-            Net(Tls("localhost 1-65535 Roots=sha256:@DEX_ROOTS@")),
-        ]),
-    )),
 )

@@ -27,15 +27,29 @@ jobs:
     defaults:
       run:
         shell: bash
-        working-directory: library
+        working-directory: .
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          path: library
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: hirsel-lang/testing
+          ref: ac3b82934a11fe045881be7056ff4d39f907f2f7
+          path: ci-testing
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@3d9dd860cdac4ad7d748825dd87149e8f73dd470
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24"
+      - name: Stage the packed auth consumer
+        run: |
+          hirsel run ci-testing/tools/consumer --frozen --dir . -- init source/auth/tests/interop
+          hirsel pack source/auth --frozen -o consumer/auth.hpkg > consumer/AUTH.pack
+          hirsel run source/ci/prepare --frozen --dir . -- interop
+          hirsel run ci-testing/tools/consumer --frozen --dir consumer -- stage AUTH
+          hirsel lock consumer --offline
+          hirsel check consumer --frozen
       - name: Drive the packed auth library against dex in Chromium
-        run: bash ci/auth-interop.sh
+        run: bash source/ci/auth-interop.sh

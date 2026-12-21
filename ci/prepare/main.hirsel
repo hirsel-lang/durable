@@ -28,7 +28,7 @@ pub fn main(d: Dir, args_in: Args) -> Result[(), Exit] waits {
         assert(string.contains(read(d, "source/auth/hirsel.hdata"), "version: \"\(version)\","))
         if kind == "escape" {
             copy_file(d, "\(fixture)/escape/refuse.hirsel", "consumer/refuse.hirsel")
-        } else if kind != "reopen" {
+        } else if kind != "reopen" && kind != "interop" {
             return Error(Exit(status: 2))
         }
     }

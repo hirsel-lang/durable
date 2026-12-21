@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Drives the packed auth library against dex in Chromium. Starts two dex
+# From the workspace containing the staged consumer, drives packed auth
+# against dex in Chromium. Starts two dex
 # instances (the second issues ID tokens that expired an hour ago) and one
 # interop app for each, then runs auth/tests/interop/interop.spec.mjs.
 #
@@ -72,18 +73,15 @@ start_dex() { # name dex_port app_port id_token_expiry cookie
 start_dex live 5556 5600 10m dex_session
 start_dex expired 5557 5601 -1h dex_expired_session
 
-# The packed library under test, bound into the interop program.
-hirsel pack auth --frozen -o "$work/auth.hpkg" | tee "$work/auth.pack"
-root=$(awk '$1 == "hirsel.ai/auth@3" { print $3 }' "$work/auth.pack")
-[[ $root =~ ^sha256:[0-9a-f]{64}$ ]]
-fixture=$work/fixture
-mkdir -p "$fixture"
-cp "$interop/main.hirsel" "$fixture/"
-cp "$work/auth.hpkg" "$fixture/auth.hpkg"
+# Direct binds the two app instances to the same executable. Each --dir .
+# grant resolves in its own launch directory. Keep the ephemeral CA pin and
+# the exact network and environment permissions of the interop fixture.
 roots=$(sha256sum "$work/ca.pem" | awk '{ print $1 }')
-sed -e "s|@AUTH_ROOT@|$root|" -e "s|@DEX_ROOTS@|$roots|" "$interop/hirsel.hdata.in" > "$fixture/hirsel.hdata"
-hirsel lock "$fixture"
-hirsel check "$fixture" --frozen
+hirsel build consumer --frozen --dir . --grant Clock --grant Random --grant Tasks --grant Stdout \
+  --grant Env=INTEROP_ISSUER,INTEROP_ORIGIN,INTEROP_PORT,INTEROP_CLIENT_ID \
+  --grant "Net=Listen 127.0.0.1/32 1-65535;Connect 127.0.0.1/32 1-65535;Resolve localhost;Tls localhost 1-65535 Roots=sha256:$roots" \
+  --set build.root_limit=536870912 -o interop
+app=$PWD/interop
 
 for dex in live expired; do
   timeout 60 grep -m1 -q "listening on" <(docker logs -f "$tag-$dex" 2>&1) ||
@@ -101,8 +99,7 @@ start_app() { # name dex_port app_port
   (
     cd "$dir"
     INTEROP_ISSUER=https://localhost:$2/dex INTEROP_ORIGIN=https://localhost:$3 INTEROP_PORT=$3 \
-      INTEROP_CLIENT_ID=interop-app setsid hirsel run "$fixture" --frozen \
-      --set build.root_limit=536870912 > app.log 2>&1 &
+      INTEROP_CLIENT_ID=interop-app setsid "$app" > app.log 2>&1 &
     echo $! > app.pid
   )
   apps+=("$(cat "$dir/app.pid")")
