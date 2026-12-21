@@ -468,7 +468,8 @@ fn scoped_credential_binding(
         bind_bytes,
         bind_steps,
     ))
-    if identity.caller.issuer != 7u8
+    if identity.origin != None
+        || identity.caller.issuer != 7u8
         || identity.caller.subject != b"actor"
         || identity.expires_at_ms != Some(9000u64) {
         fail("static Place bind did not carry the scoped Session's identity and expiry")

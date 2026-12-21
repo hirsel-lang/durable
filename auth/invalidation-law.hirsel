@@ -67,7 +67,7 @@ fn scoped_invalidation(c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Er
     let notice = auth.Invalidation(origin: store.identity(source), id: clone(result_row.value.id))
     let signer = scoped_signer(r, ED_PRIVATE)
     let verifier = scoped_public()
-    let scope = auth.Scope(issuer: "source", audience: "target", action: "read")
+    let scope = auth.Scope(issuer: "source", audience: "https://target.example", action: "read")
     let token = result
         .unwrap(auth.mint_scoped(signer, EdDsa, scope, result_row.value, host.wall_ms(c), 30000))
     let scoped_access = result
@@ -86,6 +86,11 @@ fn scoped_invalidation(c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Er
         take worker,
     ) = result.unwrap(auth.monitor(tasks, c, store.reader(target)?, head, dest, 8, 1048576))
     let admitted = result.unwrap(auth.bind_scoped(scoped_access, 7, service, c))
+    if admitted.binding.origin != None
+        || admitted.binding.expires_at_ms != Some(result_row.value.expires_at_ms)
+        || admitted.binding.caller.issuer != 7 {
+        fail("scoped binding changed expiry, issuer or granted a browser origin")
+    }
     if list.len(admitted.binding.caller.subject) == 22 {
         fail("scoped token yielded a full session id")
     }

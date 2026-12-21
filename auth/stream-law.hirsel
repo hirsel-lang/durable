@@ -119,6 +119,9 @@ fn revoke_open_response(
     ) = result.unwrap(auth.monitor(tasks, c, store.reader(db)?, head, t, 8, 1048576))
     let identity = result
         .unwrap(auth.bind_session(store.reader(db)?, store.snapshot(db), t, cookie, 7, c, service))
+    if identity.binding.origin != None {
+        fail("a session cookie granted a browser origin")
+    }
     let id = result.unwrap(string.from_utf8(clone(identity.binding.caller.subject)))
     let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
     let (stop, ending): (Sender[u64], Receiver[u64]) = channel.new(1)

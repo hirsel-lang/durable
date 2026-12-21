@@ -130,10 +130,15 @@ fn read_grant(take key: std.jwt.PublicKey, clock: Clock) -> ReadGrant {
 fn bind_app(g: ReadGrant, credential: Bytes) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal] {
     let session = (code.callable(g.token.bind))(g.token.verifier, credential, host.wall_ms(g.clock))?
     runner.check_subject_length(list.len(session.subject))?
-    Ok(Named(runner.BoundCaller(caller: store.Caller(issuer: 7u8, subject: clone(session.subject)),
+    Ok(Named(runner.BoundCaller(origin: None, caller: store.Caller(issuer: 7u8, subject: clone(session.subject)),
         expires_at_ms: Some(session.expires_at_ms))))
 }
 ```
+
+Neither a session cookie nor a scoped token grants a WebSocket origin. The
+session's `origin` identifies its Store. Even an HTTPS audience is not an
+origin grant. Both binders return `origin: None`, so Runner refuses an
+upgrade under `granted_origin()` without independent verification.
 
 This Place assigns Caller issuer `7` to subjects from its trusted accounts
 issuer for this scope. The app supplies `code.describe(bind_app)` to `runner.wire`
@@ -166,11 +171,11 @@ verification: `exchange_oidc` sends the same token request and reads the same re
    `client_id`, `redirect_uri`, `code`, `code_verifier` and, for a confidential client,
    `client_secret` (RFC 6749 §2.3.1 body form). The code, verifier and secret travel only as
    sealed segments to the token endpoint's TLS name, and the pool follows no redirect.
-4. `auth.refresh_oauth2(exchanger, client, refresh_token: Secret, client_secret, deadline_ns)
+4. `auth.refresh_oauth2(exchanger, client, refresh_token: Secret[Bytes], client_secret, deadline_ns)
    -> Result[Grant, OAuth2Error]` (RFC 6749 §6) sends
    `grant_type=refresh_token`, with the refresh token as a sealed segment.
 
-`client_secret` is an `Option[Secret]` whose uses allow `tls_send` to the token endpoint's
+`client_secret` is an `Option[Secret[Bytes]]` whose uses allow `tls_send` to the token endpoint's
 name, from the same per-Place grant as the rest of the client configuration. It is never
 written to a table or a log. Pass `None` for a public client. OIDC confidential clients
 use `client_secret_post` (OpenID Connect Core §9) with the same sealed field.
@@ -180,13 +185,13 @@ Parse trusted JWKS with `auth.parse_provider_jwks` before installing it with
 opening the transaction for `auth.finish_oidc`. The latter checks that the installed
 JWKS still matches the parsed set and consumes the ceremony only after verification.
 
-A `Grant` holds `access_token: Secret`, `token_type`, `expires_at_ms: Option[u64]` (receipt
-time plus `expires_in`), `refresh_token: Option[Secret]` and `scope` (the requested scope when
-the provider omits it). The response parser seals each token as soon as it reads it: the
-access token with `tls_send(<resource_names>)`, so it goes only to the client's resource
-servers (for example as `Protected("Bearer ", token)` in `std.http_client`), and the refresh
-token with `tls_send(<token endpoint name>)`. No `String` copy of either is kept, and a
-`Grant` is `send` but not `codec`, so no table, log or error text holds a token. After a
+A `Grant` holds `access_token: Secret[Bytes]`, `token_type`, `expires_at_ms: Option[u64]` (receipt
+time plus `expires_in`), `refresh_token: Option[Secret[Bytes]]` and `scope` (the requested scope when
+the provider omits it). This API receives the response body as ordinary HTTP bytes. The JSON parser
+reads the tokens before sealing them for subsequent use. Recording can capture the
+response. Use this API only where the caller may read both tokens. The access token
+allows TLS sends to the configured resource names. The refresh token allows TLS sends
+to the token endpoint's host, including other paths on that host. After a
 refresh, `refresh_token` is the rotated token, or a share of the one sent when the provider
 keeps it.
 
@@ -309,7 +314,7 @@ resource's jwtbind grant, and list the resource's `aud` in `resources`:
 ```hirsel
 type App: send {
     oauth: oauth_server.Server,
-    signer_key: Secret,
+    signer_key: Secret[Bytes],
     random: Random,
     store: Sender[Call],
     mcp: mcp.server.Bearer[Tools, Ctx],
