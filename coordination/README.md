@@ -144,7 +144,7 @@ history separately if needed.
 
 ## Run the consumers
 
-Run `hirsel test coordination --frozen --rerun --exact hirsel.ai/coordination@1/laws/ordered_commands`.
+Run `hirsel test coordination --all --frozen --rerun --exact hirsel.ai/coordination@1/laws/ordered_commands`.
 The [loopback test](../ci/commands/flow.py) builds two programs in independent
 workspaces. From the repository root with Hirsel, OpenSSL and Python on Linux,
 use a new absolute scratch directory for the ephemeral certificates and Stores.
