@@ -13,7 +13,7 @@ a Direct toolchain with hirsel.hdata support.
 
 Run the Direct law commands in .github/workflows/laws.yml from the root
 with `hirsel test` and `--all --frozen --rerun --test-timeout 300 -j 2`.
-The inbox recovery law uses a private directory under tests/retry.
+The inbox recovery law creates a private directory in its test working directory.
 See proofs/README.md to replay the incarnation traces against TLC.
 
 ## Checking delivery upgrades

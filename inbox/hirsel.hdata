@@ -37,7 +37,7 @@ pkg_v1.Package(
                 TestRun(
                     root_limit: Some(1342177280),
                     grant_change: Some(ReplaceAll([
-                        Dir("tests/retry"),
+                        Dir("."),
                         Clock,
                         Random,
                         Telemetry,
