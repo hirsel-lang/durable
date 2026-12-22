@@ -190,10 +190,12 @@ fn intent(generation: u64, step: Bytes, part: u8) -> places.Intent {
 }
 
 fn generation_of(grant: Grant, take label: String) -> Result[Option[u64], ()] waits {
-    Ok(match map.get(grant.classes, label) {
-        Some(class) => Some(places.generation(class)),
-        None => None,
-    })
+    Ok(
+        match map.get(grant.classes, label) {
+            Some(class) => Some(places.generation(class)),
+            None => None,
+        },
+    )
 }
 
 fn send(grant: Grant, step: Bytes, take request: Request) -> Result[Answer, ()] waits {
@@ -226,15 +228,7 @@ fn send(grant: Grant, step: Bytes, take request: Request) -> Result[Answer, ()] 
             activation,
             template,
             fates,
-        ) => match places.upgrade(
-            class,
-            job.key,
-            expected,
-            template,
-            activation,
-            fates,
-            call,
-        ) {
+        ) => match places.upgrade(class, job.key, expected, template, activation, fates, call) {
             Ok(how) => Ok(Moved(clone(how))),
             Error(why) => Ok(Unmoved(clone(why))),
         },
