@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@d79357e1803a2e467b1b305fddef380dac0c26b2
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@de81aaf202f6e4f8bf4fd2fd3b3295b92bf8b273
     with:
       paths: |-
         effect
@@ -36,6 +36,79 @@ jobs:
         hirsel.ai/inbox@1/laws/keyed_delivery
         hirsel.ai/coordination@1/laws/fanout_publication
         hirsel.ai/inbox@1/laws/lost_ack_reopen
+        hirsel.ai/effect@1/laws/preview_command_without_grant
+        hirsel.ai/effect@1/laws/restored_op_is_inert
+        hirsel.ai/effect@1/laws/sequenced_push
+        hirsel.ai/coordination@1/laws/checkout_persistence
+        hirsel.ai/coordination@1/laws/derived_reads
+        hirsel.ai/coordination@1/laws/ordered_commands
+        hirsel.ai/coordination@1/laws/participant_persistence
+        hirsel.ai/auth@3/auth/browser_stream_get
+        hirsel.ai/auth@3/auth/cookie_origin_policy
+        hirsel.ai/auth@3/auth/law_csrf_no_referrer_origin_null_and_same_site_reject
+        hirsel.ai/auth@3/auth/law_csrf_prod_tailnet_loopback_and_nipio_origins
+        hirsel.ai/auth@3/auth/law_csrf_stream_sse_ws_and_login_form
+        hirsel.ai/auth@3/auth/law_return_to_open_redirect_matrix
+        hirsel.ai/auth@3/auth/loopback_browser_checks
+        hirsel.ai/auth@3/auth/loopback_browser_origin
+        hirsel.ai/auth@3/laws/create_returns_the_cookie_session_id
+        hirsel.ai/auth@3/laws/idle_revocation_with_clock_rollback
+        hirsel.ai/auth@3/laws/law_backchannel_logout_rejects_nonce_and_id_token_replay
+        hirsel.ai/auth@3/laws/law_ceremony_wal_clean_atomic_claim_and_rfc9207_iss
+        hirsel.ai/auth@3/laws/law_client_id_token_leeway_bounds_wall_clock_skew
+        hirsel.ai/auth@3/laws/law_cookie_auto_host_and_secure_prefixes
+        hirsel.ai/auth@3/laws/law_cookie_clear_emits_max_age_zero_and_epoch
+        hirsel.ai/auth@3/laws/law_cookie_http2_multi_header_and_duplicate_tossing
+        hirsel.ai/auth@3/laws/law_edge_full_lifecycle_headers_csrf_and_error_cookie_clear
+        hirsel.ai/auth@3/laws/law_id_token_policy_store_and_waiting_verifier_agree
+        hirsel.ai/auth@3/laws/law_jwks_singleflight_rotation_and_dos_cooldown
+        hirsel.ai/auth@3/laws/law_logout_modes_validate_decoded_names_and_encode_once
+        hirsel.ai/auth@3/laws/law_oauth_a_redeem_refusal_commits_none_of_its_writes_and_ends_the_grant
+        hirsel.ai/auth@3/laws/law_oauth_approval_app_data_reaches_redeem_on_exchange_and_every_refresh
+        hirsel.ai/auth@3/laws/law_oauth_code_expires_after_its_lifetime
+        hirsel.ai/auth@3/laws/law_oauth_config_refuses_zero_dcr_limits_and_bad_proxy
+        hirsel.ai/auth@3/laws/law_oauth_consent_post_needs_same_origin_and_its_own_intent
+        hirsel.ai/auth@3/laws/law_oauth_delayed_code_request_expires_before_redemption
+        hirsel.ai/auth@3/laws/law_oauth_idle_client_stays_retired_after_clock_regression
+        hirsel.ai/auth@3/laws/law_oauth_idle_used_client_is_swept_unless_family_lives_or_static
+        hirsel.ai/auth@3/laws/law_oauth_ipv6_source_key_groups_by_64_prefix
+        hirsel.ai/auth@3/laws/law_oauth_missing_session_redirects_to_sign_in
+        hirsel.ai/auth@3/laws/law_oauth_per_source_dcr_budget_caps_one_peer_without_blocking_another
+        hirsel.ai/auth@3/laws/law_oauth_pkce_refuses_a_wrong_verifier_and_plain
+        hirsel.ai/auth@3/laws/law_oauth_redirect_must_match_except_a_loopback_port
+        hirsel.ai/auth@3/laws/law_oauth_refresh_family_reaches_redeem_and_a_refusal_ends_it
+        hirsel.ai/auth@3/laws/law_oauth_replayed_code_is_refused_and_revokes_its_refresh
+        hirsel.ai/auth@3/laws/law_oauth_resource_must_be_configured_and_match_the_code
+        hirsel.ai/auth@3/laws/law_oauth_reused_refresh_token_revokes_its_family
+        hirsel.ai/auth@3/laws/law_oauth_round_trip_registers_consents_exchanges_and_refreshes
+        hirsel.ai/auth@3/laws/law_oauth_sweep_deletes_expired_consents_codes_and_families
+        hirsel.ai/auth@3/laws/law_oauth_sweep_holds_a_rotating_family_steady
+        hirsel.ai/auth@3/laws/law_oauth_sweep_keeps_a_live_family_refusable
+        hirsel.ai/auth@3/laws/law_oauth_token_binding_and_required_fields_preserve_store
+        hirsel.ai/auth@3/laws/law_oauth_token_error_precedence_and_duplicate_members
+        hirsel.ai/auth@3/laws/law_oauth_trusted_proxy_attributes_source_and_ignores_untrusted_header
+        hirsel.ai/auth@3/laws/law_oauth_trusted_proxy_refuses_missing_repeated_or_malformed_client_header
+        hirsel.ai/auth@3/laws/law_oauth_unused_registrations_expire_and_are_capped
+        hirsel.ai/auth@3/laws/law_oidc_client_secret_narrowed_and_never_escapes
+        hirsel.ai/auth@3/laws/law_oidc_discovery_issuer_mismatch_and_alg_filter
+        hirsel.ai/auth@3/laws/law_redirect_refuses_307_and_crlf
+        hirsel.ai/auth@3/laws/law_signed_access_client_binding_and_opaque_reply
+        hirsel.ai/auth@3/laws/law_user_info_subject_is_explicit_and_bearer_is_protected
+        hirsel.ai/auth@3/laws/oauth2_code_exchange_pkce
+        hirsel.ai/auth@3/laws/oauth2_invalid_grant_is_typed
+        hirsel.ai/auth@3/laws/oauth2_refresh_rotates
+        hirsel.ai/auth@3/laws/oauth2_state_is_one_shot
+        hirsel.ai/auth@3/laws/oidc_exchange_and_consume
+        hirsel.ai/auth@3/laws/passkey_ed25519
+        hirsel.ai/auth@3/laws/passkey_es256
+        hirsel.ai/auth@3/laws/restored_cookie
+        hirsel.ai/auth@3/laws/revoke_open_response
+        hirsel.ai/auth@3/laws/scoped_credential_binding
+        hirsel.ai/auth@3/laws/scoped_invalidation
+        hirsel.ai/auth@3/laws/scoped_token_limits
+        hirsel.ai/auth@3/laws/session_lifecycle
+        hirsel.ai/auth@3/laws/transact_authority
+        hirsel.ai/auth@3/oauth_server/law_oauth_duplicate_enrollment_preserves_store
       floors: '{"effect --grant Fs --grant Tasks --grant Clock --grant Random":3,"inbox --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":2,"coordination --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":5,"auth --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":66,"tenants --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry --grant Stdout":11}'
       corpus: |-
         effect --grant Fs --grant Tasks --grant Clock --grant Random
@@ -73,7 +146,7 @@ jobs:
           ref: ac3b82934a11fe045881be7056ff4d39f907f2f7
           path: ci-testing
           persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@d79357e1803a2e467b1b305fddef380dac0c26b2
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@de81aaf202f6e4f8bf4fd2fd3b3295b92bf8b273
       - run: |
           hirsel run ci-testing/tools/consumer --frozen --dir . -- init source/auth/tests/escape
           hirsel pack source/auth --frozen -o consumer/auth.hpkg > consumer/AUTH.pack
@@ -96,7 +169,7 @@ jobs:
           ref: ac3b82934a11fe045881be7056ff4d39f907f2f7
           path: ci-testing
           persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@d79357e1803a2e467b1b305fddef380dac0c26b2
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@de81aaf202f6e4f8bf4fd2fd3b3295b92bf8b273
       - run: |
           hirsel run ci-testing/tools/consumer --frozen --dir . -- init source/auth/tests/reopen
           hirsel run source/ci/prepare --frozen --dir . -- previous
