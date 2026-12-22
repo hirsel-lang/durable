@@ -1,3 +1,12 @@
 pkg_v1.Workspace(
-    members: ["effect", "inbox", "auth", "coordination", "tenants", "faults", "ci/prepare"],
+    members: [
+        "effect",
+        "inbox",
+        "auth",
+        "coordination",
+        "tenants",
+        "faults",
+        "bench",
+        "ci/prepare",
+    ],
 )

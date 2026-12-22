@@ -15,6 +15,7 @@ Run the law commands in .github/workflows/laws.yml from the root
 with `hirsel test` and `--all --frozen --rerun --test-timeout 300 -j 2`.
 The inbox recovery law creates a private directory in its test working directory.
 See proofs/README.md to replay the incarnation traces against TLC.
+See [bench/README.md](bench/README.md) for the cost of each operation.
 
 ## Checking delivery upgrades
 

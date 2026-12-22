@@ -1,0 +1,464 @@
+// Each operation runs in its own transaction on a real Store in the working directory, as an
+// application would run it. `commit` waits for the disk after every transaction, `group` once at
+// the end. The rows named `bare` are the floor: the same Store without the library.
+
+type Tables: shareable + send {
+    triggers: runner.triggers.Tables,
+    steps: runner.steps.Tables,
+    workers: coordination.delivery.Tables,
+    commands: coordination.command.Tables,
+    messages: coordination.fanout.Tables,
+    outbox: coordination.outbox.Tables,
+    pools: coordination.coordination.quota.Tables,
+    children: tenants.directory.Directory,
+    index: effect.index.Index[u64, Bytes],
+    rows: store.Table[u64, Bytes],
+    marks: store.Table[u64, u64],
+}
+
+fn table[K: codec + key, V: codec](
+    mut d: store.Declare,
+    name: String,
+) -> Result[store.Table[K, V], store.Error] {
+    let decl: store.TableDecl[K, V] = store.declare_table(mut d, name)?
+    store.finish(mut d, take decl)
+}
+
+fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
+    let triggers = runner.triggers.declare_tables(mut d)?
+    let steps = runner.steps.declare_tables(mut d, clone(triggers))?
+    let workers = coordination.delivery.declare_tables(mut d, triggers, steps)?
+    let commands = coordination.command.declare_tables(mut d, triggers)?
+    Ok(Tables(
+        triggers: take triggers,
+        steps: take steps,
+        workers: take workers,
+        commands: take commands,
+        messages: coordination.fanout.declare_tables(mut d)?,
+        outbox: coordination.outbox.declare_tables(mut d)?,
+        pools: coordination.coordination.quota.declare_tables(mut d)?,
+        children: result.unwrap(tenants.directory.declare(mut d, "bench")),
+        index: effect.index.declare(mut d, "index", std.codec.key_of(), std.codec.of())?,
+        rows: table(mut d, "rows")?,
+        marks: table(mut d, "marks")?,
+    ))
+}
+
+fn worker(
+    _g: (),
+    _caller: runner.Caller,
+    take _job: coordination.delivery.Job,
+) -> Result[(), Capacity] waits {
+    Ok(())
+}
+
+fn supervisor(
+    mut _tx: store.Tx,
+    _h: Tables,
+    _caller: runner.Caller,
+    take _wake: coordination.delivery.Wake,
+) -> Result[(), ()] {
+    Ok(())
+}
+
+fn sender(
+    _g: (),
+    _ctx: runner.TriggerContext,
+    _caller: runner.Caller,
+    take _job: coordination.command.Job,
+) -> Result[(), Capacity] waits {
+    Ok(())
+}
+
+fn applied(
+    mut _tx: store.Tx,
+    _h: Tables,
+    n: Bytes,
+) -> Result[u64, coordination.command.Failure[u64]] {
+    Ok(list.len(n))
+}
+
+fn job_step(_g: (), _caller: runner.Caller, take _arg: Bytes) -> Result[(), Capacity] waits {
+    Ok(())
+}
+
+fn targets() -> coordination.delivery.Targets {
+    result.unwrap(coordination.delivery.targets(code.describe(worker), code.describe(supervisor)))
+}
+
+fn command_target() -> coordination.command.Target {
+    result.unwrap(coordination.command.target(code.describe(sender)))
+}
+
+fn append() -> coordination.command.Contract[Bytes, u64, u64] {
+    result
+        .unwrap(coordination.command.contract(
+        "append",
+        1,
+        coordination.command.Limits(input: 128, outcome: 12, request_wire: 2048, reply_wire: 2048),
+    ))
+}
+
+fn stream(n: u64) -> coordination.command.Stream {
+    coordination.command.Stream(
+        producer: b"checkout",
+        channel: b"ledger",
+        destination: string.from("ledger-\(n)"),
+    )
+}
+
+fn address(op: String) -> effect.place.PlaceRef {
+    effect.place.PlaceRef(place: "ledger", operation: string.from(op))
+}
+
+fn name(n: u64) -> Bytes {
+    clone(string.as_bytes("item-\(n)"))
+}
+
+fn payload() -> Bytes {
+    let mut raw: Bytes = list.new()
+    for i in 0u64 .. 64u64 {
+        list.push(mut raw, int.narrow(i))
+    }
+    take raw
+}
+
+type Row: shareable =
+    Put(u64)
+    | Fetch
+    | Trigger
+    | Apply
+    | Get
+    | Outbox
+    | Restage
+    | Fanout
+    | Send
+    | Quota
+    | Tenant
+
+fn pick(label: String) -> Row {
+    match label {
+        "bare-put" => Put(1),
+        "bare-put2" => Put(2),
+        "bare-get" => Fetch,
+        "bare-trigger" => Trigger,
+        "index-apply" => Apply,
+        "index-get" => Get,
+        "outbox-new" => Outbox,
+        "outbox-again" => Restage,
+        "fanout" => Fanout,
+        "command-send" => Send,
+        "quota-capacity" => Quota,
+        "tenant-add" => Tenant,
+        _ => fail("unknown row"),
+    }
+}
+
+fn prepare(mut tx: store.Tx, h: Tables, row: Row, count: u64, size: u64) {
+    match row {
+        Send => {
+            let here = store.info(mut tx).id.store
+            for n in 0u64 .. (count + size - 1) / size {
+                result
+                    .unwrap(coordination.command.open_sender(
+                    mut tx,
+                    h.commands,
+                    coordination.command.Route(
+                        stream: stream(n),
+                        writer: here,
+                        receiver: here,
+                        issuer: 9,
+                        execute: "change",
+                        lookup: "lookup",
+                    ),
+                    command_target(),
+                    coordination.command.Policy(
+                        outstanding: 65536,
+                        pending_bytes: 1073741824,
+                        history: 2,
+                        history_bytes: 1024,
+                        attempts: 2,
+                        backoff_ms: 10,
+                    ),
+                    1048576,
+                ))
+            }
+        },
+        Fetch => result.unwrap(store.put(mut tx, h.rows, 7, payload())),
+        Get => {
+            let _ = result.unwrap(effect.index.apply(mut tx, h.index, push(0, 7)))
+        },
+        _ => {},
+    }
+}
+
+fn push(i: u64, key: u64) -> effect.index.Push[u64, Bytes] {
+    let previous = if i == 0 {
+        effect.index.Mark(epoch: 0, seq: 0)
+    } else {
+        effect.index.Mark(epoch: 1, seq: i)
+    }
+    effect.index.Push(
+        previous,
+        at: effect.index.Mark(epoch: 1, seq: i + 1),
+        change: Upsert(key, payload()),
+    )
+}
+
+fn operate(mut tx: store.Tx, h: Tables, row: Row, size: u64, i: u64) {
+    match row {
+        Put(n) => {
+            result.unwrap(store.put(mut tx, h.rows, i, payload()))
+            if n == 2 {
+                result.unwrap(store.put(mut tx, h.marks, 0, i))
+            }
+        },
+        Fetch => {
+            for _ in 0u64 .. size {
+                let Some(_) = result.unwrap(store.fetch(tx, h.rows, 7)) else {
+                    fail("lost row")
+                }
+            }
+        },
+        Trigger => {
+            let target = result.unwrap(runner.triggers.granted(code.describe(job_step)))
+            let mut entries = runner.triggers.empty_entries()
+            result.unwrap(runner.triggers.allow(mut entries, target))
+            for _ in 0u64 .. size {
+                let _ = result
+                    .unwrap(runner.steps.schedule(
+                    mut tx,
+                    h.steps,
+                    entries,
+                    target,
+                    payload(),
+                    2,
+                    AfterCommit,
+                ))
+            }
+        },
+        Apply => {
+            let Applied = result.unwrap(effect.index.apply(mut tx, h.index, push(i, i))) else {
+                fail("the index refused the next message")
+            }
+        },
+        Get => {
+            let need = Some(effect.index.Mark(epoch: 1, seq: 1))
+            for _ in 0u64 .. size {
+                let Fresh(Some(_)) = result.unwrap(effect.index.get(tx, h.index, 7, need)) else {
+                    fail("lost index row")
+                }
+            }
+        },
+        Outbox | Restage => {
+            let key = if let Outbox = row {
+                name(i)
+            } else {
+                b"item"
+            }
+            let version = result
+                .unwrap(coordination.outbox.stage(
+                mut tx,
+                h.outbox,
+                h.workers,
+                targets(),
+                b"checkout",
+                key,
+                Some(payload()),
+                coordination.outbox.Route(
+                    send_to: address("receive"),
+                    lookup: address("lookup"),
+                    backoff_ms: 1000,
+                ),
+            ))
+            assert(
+                version
+                    == if let Outbox = row {
+                        1
+                    } else {
+                        i + 1
+                    },
+            )
+        },
+        Fanout => {
+            let mut recipients: List[coordination.fanout.Target] = list.new()
+            for n in 0u64 .. size {
+                list.push(
+                    mut recipients,
+                    coordination.fanout.Target(
+                        id: name(n),
+                        send_to: address("receive"),
+                        lookup: address("lookup"),
+                    ),
+                )
+            }
+            result
+                .unwrap(coordination.fanout.stage(
+                mut tx,
+                h.messages,
+                h.workers,
+                targets(),
+                coordination.fanout.Message(
+                    producer: b"checkout",
+                    id: name(i),
+                    targets: take recipients,
+                    payload: payload(),
+                    budget: coordination.fanout.Budget(
+                        attempts: 3,
+                        elapsed_ms: 60000,
+                        backoff_ms: 1000,
+                    ),
+                ),
+                size,
+            ))
+        },
+        Send => {
+            let binding: coordination.command.Binding[
+                Tables,
+                Bytes,
+                u64,
+                u64,
+            ] = result
+                .unwrap(coordination.command.bind(append(), code.describe(applied), b"append"))
+            let to: coordination.command.Sender[
+                Bytes,
+                u64,
+                u64,
+            ] = result
+                .unwrap(coordination.command.sender(
+                h.commands,
+                command_target(),
+                stream(i / size),
+                append(),
+                coordination.command.pin(binding),
+                (
+                    None : Option[
+                        StaticFn[
+                            fn(
+                                mut store.Tx,
+                                Tables,
+                                coordination.command.Ticket,
+                                Result[u64, u64],
+                            ) -> Result[(), store.Error],
+                        ],
+                    ]
+                ),
+                b"",
+            ))
+            let ticket = result.unwrap(coordination.command.send(mut tx, to, payload()))
+            assert(ticket.number == i % size + 1)
+        },
+        Quota => {
+            let pool: (Bytes, Bytes, Bytes) = (b"merchant", name(i % 64), b"USD")
+            result.unwrap(coordination.coordination.quota.capacity(mut tx, h.pools, pool, i + 1))
+        },
+        Tenant => {
+            let _ = result
+                .unwrap(tenants.directory.add(
+                mut tx,
+                h.children,
+                name(i),
+                payload(),
+                Process,
+                None,
+            ))
+        },
+    }
+}
+
+fn number(argv: Args, i: u64) -> u64 {
+    result.unwrap(int.parse(option.unwrap(args.get(argv, i))))
+}
+
+fn raw_sync(dir: Dir, clock: Clock, count: u64, size: u64) -> u64 waits {
+    let mut f = result.unwrap(host.open(dir, "raw", Write))
+    let mut block: Bytes = list.new()
+    for _ in 0u64 .. size {
+        list.push(mut block, 7u8)
+    }
+    let from = host.mono_ns(clock)
+    for _ in 0u64 .. count {
+        result.unwrap(host.write(mut f, block))
+        result.unwrap(host.sync(mut f))
+    }
+    host.mono_ns(clock) - from
+}
+
+pub fn main(
+    argv: Args,
+    root: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    telemetry: Telemetry,
+    out: Stdout,
+) -> Result[(), WriteError] waits {
+    let label = option.unwrap(args.get(argv, 0))
+    let count = number(argv, 1)
+    let size = number(argv, 2)
+    let each = option.unwrap(args.get(argv, 3)) == "commit"
+    let mut path = string.with_capacity(64)
+    string.push(mut path, "bench-")
+    let dir = result.unwrap(host.mkdtemp(root, mut path))
+    if label == "raw-sync" {
+        let took = raw_sync(dir, clock, count, size)
+        return stdout.write(out, "\(label) \(count) \(size) commit \(took / count) ns\n")
+    }
+    if label == "inbox-receive" || label == "bare-receive" {
+        let took = receive.run(
+            dir,
+            net,
+            clock,
+            random,
+            telemetry,
+            tasks,
+            count,
+            label == "bare-receive",
+        )
+        return stdout.write(out, "\(label) \(count) \(size) commit \(took / count) ns\n")
+    }
+    let row = pick(label)
+    let opening = store.writer_opening(Directory, 268435456, store.default_settings())
+    let mut db = result.unwrap(store.open(tasks, dir, clock, random, opening))
+    let mut d = result.unwrap(store.declare(db, Migrate))
+    let h = result.unwrap(schema(mut d))
+    let _ = result.unwrap(store.seal(mut db, take d))
+    let ready = result.unwrap(store.run_scoped(
+        mut db,
+        None,
+        scoped fn(mut tx) -> Result[(), ()] {
+            prepare(mut tx, h, row, count, size)
+            Ok(())
+        },
+    ))
+    let Committed(store.Done(ticket: take first, ..)) = take ready else {
+        fail("setup did not commit")
+    }
+    result.unwrap(store.durable(mut db, first))
+    let from = host.mono_ns(clock)
+    for i in 0u64 .. count {
+        let done = result
+            .unwrap(store.run_scoped(
+            mut db,
+            None,
+            scoped fn(mut tx) -> Result[(), ()] {
+                operate(mut tx, h, row, size, i)
+                Ok(())
+            },
+        ))
+        let Committed(store.Done(ticket: take ticket, ..)) = take done else {
+            fail("transaction did not commit")
+        }
+        if each || i + 1 == count {
+            result.unwrap(store.durable(mut db, ticket))
+        }
+    }
+    let took = host.mono_ns(clock) - from
+    let mode = if each {
+        "commit"
+    } else {
+        "group"
+    }
+    stdout.write(out, "\(label) \(count) \(size) \(mode) \(took / count) ns\n")
+}
