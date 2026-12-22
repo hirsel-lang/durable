@@ -1,0 +1,133 @@
+fn former_tally() -> command.Pin {
+    let mut digest: Bytes = list.new()
+    faults.require(std.hex.decode(mut digest, string.as_bytes(FORMER_TALLY)), "bad saved pin")
+    let mut pin: command.Pin = command.pin(tally_binding())
+    pin.implementation = take digest
+    take pin
+}
+
+fn enable_former_tally(mut tx: store.Tx, h: Local) -> Result[(), store.Error] {
+    store.put(mut tx, h.business, b"adopt", 1u64)
+}
+
+fn tally_enable_former(w: faults.World, tasks: Tasks, dir: Dir) waits {
+    let mut db = result.unwrap(store.open(tasks, dir, w.clock, w.random, faults.settings()))
+    let h = result.unwrap(store.bind_declaration(mut db, Open, local_schema))
+    let done = store.run(mut db, None, h, enable_former_tally)
+    faults.committed(mut db, take done)
+    result.unwrap(store.close(take db))
+}
+
+fn tally_now(w: faults.World, tasks: Tasks, dir: Dir) -> Option[u64] waits {
+    let mut db = result.unwrap(store.open(tasks, dir, w.clock, w.random, faults.settings()))
+    let h = result.unwrap(store.bind_declaration(mut db, Open, local_schema))
+    let total = tally_total(db, h)
+    result.unwrap(store.close(take db))
+    total
+}
+
+/// bug: a receiver upgrade strands the requests its producer still holds, runs one twice, or lets an unlisted handler pin through.
+/// oracle: the digits 3, 5, 7 that 1.1.0 applied, then 1, 4, 2, each appended once and in order.
+@test
+fn upgraded_receiver(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let w = faults.World(clock: c, random: r, net: n, telemetry: trace_sink)
+    let (auth_time, take hand) = provide.clock(0, 1500000)
+    let valid = verifier(auth_time)
+    let saved: SavedReceiver = result.unwrap(std.codec.decode(std.codec.of(), unpacked(RECEIVER)))
+    let (dir, mount) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 262144, bytes 33554432)
+    for file in saved.files {
+        result.unwrap(std.file.replace(dir, file.0, file.1))
+    }
+    install_receiver(
+        dir,
+        c,
+        r,
+        tasks,
+        n,
+        jwtbind.public_grant(valid),
+        trace_sink,
+        code.describe(tally_place),
+        code.describe(local_schema),
+    )
+    faults.require(
+        tally_now(w, tasks, dir) == Some(357u64),
+        "the upgrade changed the business rows",
+    )
+    let last: command.Request = result.unwrap(std.codec.decode(std.codec.of(), saved.settled))
+    let first: command.Request = result.unwrap(std.codec.decode(std.codec.of(), saved.waiting[0]))
+    faults.require(first.pin == former_tally(), "1.1.0 pinned another handler")
+
+    let strict = serve_receiver(
+        dir,
+        c,
+        r,
+        tasks,
+        n,
+        jwtbind.public_grant(valid),
+        trace_sink,
+        code.describe(tally_place),
+        code.describe(local_schema),
+    )
+    faults.require(
+        tally_post(w, strict, b"settled again", last)
+            == Done(encoded((Ok(357) : Result[u64, u64]))),
+        "the upgrade lost the last receipt",
+    )
+    faults.require(
+        tally_post(w, strict, b"refused", first) == Rejected(Unsupported),
+        "an unlisted former pin was answered",
+    )
+    faults.stop_place(take strict)
+    faults.require(tally_now(w, tasks, dir) == Some(357u64), "a refused request took effect")
+
+    tally_enable_former(w, tasks, dir)
+    let adopting = serve_receiver(
+        dir,
+        c,
+        r,
+        tasks,
+        n,
+        jwtbind.public_grant(valid),
+        trace_sink,
+        code.describe(tally_place),
+        code.describe(local_schema),
+    )
+    let mut want = 357u64
+    for i in 0u64 .. list.len(saved.waiting) {
+        let req: command.Request = result.unwrap(std.codec.decode(std.codec.of(), saved.waiting[i]))
+        let mut near: command.Request = clone(req)
+        near.pin.implementation[31] = near.pin.implementation[31] ^ 1u8
+        faults.require(
+            tally_post(w, adopting, encoded((i, 0u64)), near) == Rejected(Unsupported),
+            "a pin one bit off was answered",
+        )
+        want = want * 10
+            + result.unwrap(
+                (
+                    std.codec.decode(
+                        std.codec.of(),
+                        req.payload,
+                    ) : Result[u64, std.codec.DecodeError]
+                ),
+            )
+        let done: command.Answer = Done(encoded((Ok(want) : Result[u64, u64])))
+        for attempt in [1u64, 2u64] {
+            faults.require(
+                tally_post(w, adopting, encoded((i, attempt)), req) == done,
+                "a former request got the wrong answer",
+            )
+        }
+    }
+    faults.stop_place(take adopting)
+    faults.require(tally_now(w, tasks, dir) == Some(357142u64), "a command took effect twice")
+    drop(take dir)
+    let _ = result.unwrap(task.join(take mount))
+    let _ = take hand
+    Ok(())
+}

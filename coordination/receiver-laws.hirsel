@@ -239,11 +239,7 @@ fn receiver_routes(
     )
 }
 
-fn mint(
-    seed: jwtbind.PublicGrant,
-    _h: ReceiverTables,
-    _in: (),
-) -> Result[jwtbind.PublicGrant, Capacity] {
+fn mint[H](seed: jwtbind.PublicGrant, _h: H, _in: ()) -> Result[jwtbind.PublicGrant, Capacity] {
     Ok(jwtbind.share_public(seed))
 }
 
@@ -259,9 +255,26 @@ fn start_receiver(
     trace_sink: Telemetry,
     place: ReceiverPlace,
 ) -> faults.Server waits {
+    serve_receiver(dir, c, r, tasks, n, g, trace_sink, place, code.describe(receiver_schema))
+}
+
+fn receiver_config[H: shareable + inert + send](
+    dir: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    g: jwtbind.PublicGrant,
+    trace_sink: Telemetry,
+    place: StaticFn[
+        fn(mut runner.Registry[jwtbind.PublicGrant, H]) -> Result[(), runner.RegisterError],
+    ],
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
+    take selection: runner.Selection,
+) -> runner.PlaceConfig[jwtbind.PublicGrant, H, jwtbind.PublicGrant, ()] {
     let grants: runner.Grants[
         jwtbind.PublicGrant,
-        ReceiverTables,
+        H,
         jwtbind.PublicGrant,
     ] = runner.Grants(
         attempt: None,
@@ -285,7 +298,7 @@ fn start_receiver(
     let (err, _) = provide.stderr(bytes 0, None)
     let app: runner.PlaceHttp[
         jwtbind.PublicGrant,
-        ReceiverTables,
+        H,
         (),
     ] = runner.PlaceHttp(
         raw: std.router.builder(),
@@ -303,18 +316,13 @@ fn start_receiver(
         stream_queue: Some(4),
         services: runner.no_services(),
     )
-    let config: runner.PlaceConfig[
-        jwtbind.PublicGrant,
-        ReceiverTables,
-        jwtbind.PublicGrant,
-        (),
-    ] = runner.PlaceConfig(
+    runner.PlaceConfig(
         backing: runner.disk_backing(dir),
         sizes: take sizes,
-        selection: Reopen,
+        selection: take selection,
         place,
         n_place: 4194304,
-        schema: code.describe(receiver_schema),
+        schema,
         session: runner.wire_defaults(262144u64, std.http_origin.native_origin()),
         max_sessions: 2u64,
         proxies: list.new(),
@@ -333,7 +341,55 @@ fn start_receiver(
         http: Some(take app),
         members: None,
     )
-    faults.start_place(take config)
+}
+
+fn serve_receiver[H: shareable + inert + send](
+    dir: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    g: jwtbind.PublicGrant,
+    trace_sink: Telemetry,
+    place: StaticFn[
+        fn(mut runner.Registry[jwtbind.PublicGrant, H]) -> Result[(), runner.RegisterError],
+    ],
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
+) -> faults.Server waits {
+    faults.start_place(receiver_config(dir, c, r, tasks, n, g, trace_sink, place, schema, Reopen))
+}
+
+fn install_receiver[H: shareable + inert + send](
+    dir: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    g: jwtbind.PublicGrant,
+    trace_sink: Telemetry,
+    place: StaticFn[
+        fn(mut runner.Registry[jwtbind.PublicGrant, H]) -> Result[(), runner.RegisterError],
+    ],
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
+) waits {
+    let cfg = receiver_config(
+        dir,
+        c,
+        r,
+        tasks,
+        n,
+        g,
+        trace_sink,
+        place,
+        schema,
+        Install(runner.fate.none()),
+    )
+    let (_stop, ending): (Sender[()], Receiver[()]) = channel.new(1)
+    match runner.operate(take cfg, take ending, result.unwrap(runner.status_root()), None) {
+        Ok(Unstarted) => (),
+        Ok(_) => fail("the receiver install served"),
+        Error(problem) => fail(runner.start_text(problem)),
+    }
 }
 
 const PUBLIC_KEYS: String =

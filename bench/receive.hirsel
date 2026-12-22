@@ -169,7 +169,7 @@ fn letter_wire(
     Error(Rejected)
 }
 
-fn letter_mint(_s: (), _h: Letterbox, _input: ()) -> Result[(), Capacity] {
+fn plain_mint[H](_s: (), _h: H, _input: ()) -> Result[(), Capacity] {
     Ok(())
 }
 
@@ -252,31 +252,32 @@ fn stop_place(take server: Server) waits {
     }
 }
 
-fn start_letterbox(
+fn start_plain[H: shareable + inert + send](
     dir: Dir,
     net: Net,
     clock: Clock,
     random: Random,
     telemetry: Telemetry,
     tasks: Tasks,
-    bare: bool,
+    place: StaticFn[fn(mut runner.Registry[(), H]) -> Result[(), runner.RegisterError]],
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
 ) -> Server waits {
     let grants: runner.Grants[
         (),
-        Letterbox,
+        H,
         (),
     ] = runner.Grants(
         attempt: None,
         call: None,
         claim: Some(runner.Mint(
             seed: (),
-            mint: letter_mint,
+            mint: plain_mint,
             mint_bytes: 8192,
             mint_steps: runner.DEFAULT_STEPS,
         )),
         bind: Some(runner.Mint(
             seed: (),
-            mint: letter_mint,
+            mint: plain_mint,
             mint_bytes: 8192,
             mint_steps: runner.DEFAULT_STEPS,
         )),
@@ -292,7 +293,7 @@ fn start_letterbox(
     let (err, _) = provide.stderr(bytes 0, None)
     let app: runner.PlaceHttp[
         (),
-        Letterbox,
+        H,
         (),
     ] = runner.PlaceHttp(
         raw: std.router.builder(),
@@ -312,20 +313,16 @@ fn start_letterbox(
     )
     let cfg: runner.PlaceConfig[
         (),
-        Letterbox,
+        H,
         (),
         (),
     ] = runner.PlaceConfig(
         backing: runner.disk_backing(dir),
         sizes: take sizes,
         selection: Reopen,
-        place: if bare {
-            code.describe(bare_register)
-        } else {
-            code.describe(letter_register)
-        },
+        place,
         n_place: 4194304,
-        schema: code.describe(letterbox_schema),
+        schema,
         session: runner.wire_defaults(262144u64, std.http_origin.native_origin()),
         max_sessions: 2u64,
         proxies: list.new(),
@@ -351,12 +348,14 @@ type Knock: send {
     net: Net,
     clock: Clock,
     addr: Addr,
+    path: String,
     source: Bytes,
     key: Bytes,
-    body: Bytes
+    body: Bytes,
+    status: u16
 }
 
-fn knock(take job: Knock) waits {
+fn knock(take job: Knock) -> Bytes waits {
     let mut headers: List[std.http_client.Header] = list.new()
     for pair in [
         ("Content-Type", b"application/json"),
@@ -370,7 +369,7 @@ fn knock(take job: Knock) waits {
     }
     let req = std.http_client.Request(
         method: "POST",
-        target: "/letter",
+        target: clone(job.path),
         headers: take headers,
         body: Fixed(list.len(job.body)),
     )
@@ -392,7 +391,7 @@ fn knock(take job: Knock) waits {
     if let Error(_) = std.http_client.finish_request(mut client, 8192) {
         fail("the inbox gave no answer")
     }
-    if std.http_client.status(std.http_client.head(client)) != 201 {
+    if std.http_client.status(std.http_client.head(client)) != job.status {
         fail("the letter was not filed: \(std.http_client.status(std.http_client.head(client)))")
     }
     let mut body: Bytes = list.with_capacity(8192)
@@ -403,6 +402,7 @@ fn knock(take job: Knock) waits {
             Error(_) => fail("the inbox cut its answer short"),
         }
     }
+    take body
 }
 
 pub fn run(
@@ -415,19 +415,249 @@ pub fn run(
     count: u64,
     bare: bool,
 ) -> u64 waits {
-    let server = start_letterbox(dir, net, clock, random, telemetry, tasks, bare)
+    let place = if bare {
+        code.describe(bare_register)
+    } else {
+        code.describe(letter_register)
+    }
+    let server = start_plain(
+        dir,
+        net,
+        clock,
+        random,
+        telemetry,
+        tasks,
+        place,
+        code.describe(letterbox_schema),
+    )
     let from = host.mono_ns(clock)
     for i in 0u64 .. count {
-        knock(Knock(
+        let _ = knock(Knock(
             net,
             clock,
             addr: server.addr,
+            path: "/letter",
             source: b"a",
             key: clone(string.as_bytes("\"letter-\(i)\"")),
             body: clone(string.as_bytes("{\"number\":\"\(i)\",\"value\":\"7\"}")),
+            status: 201,
         ))
     }
     let took = host.mono_ns(clock) - from
     stop_place(take server)
+    took
+}
+
+type Orders: shareable + send {
+    commands: coordination.command.Tables,
+    triggers: runner.triggers.Tables,
+    totals: store.Table[Bytes, u64]
+}
+
+fn orders_schema(mut d: store.Declare) -> Result[Orders, store.Error] {
+    let triggers = runner.triggers.declare_tables(mut d)?
+    let totals: store.TableDecl[Bytes, u64] = store.declare_table(mut d, "totals")?
+    Ok(Orders(
+        commands: coordination.command.declare_tables(mut d, triggers)?,
+        triggers: take triggers,
+        totals: store.finish(mut d, take totals)?,
+    ))
+}
+
+fn add_order(
+    mut tx: store.Tx,
+    h: Orders,
+    n: u64,
+) -> Result[u64, coordination.command.Failure[u64]] {
+    let total = match store.fetch(tx, h.totals, b"all") ?=> Abort {
+        Some(before) => before + n,
+        None => n,
+    }
+    store.put(mut tx, h.totals, b"all", total) ?=> Abort
+    Ok(total)
+}
+
+fn order_binding() -> coordination.command.Binding[Orders, u64, u64, u64] {
+    let types: coordination.command.Contract[
+        u64,
+        u64,
+        u64,
+    ] = result
+        .unwrap(coordination.command.contract(
+        "order",
+        1,
+        coordination.command.Limits(input: 8, outcome: 12, request_wire: 2048, reply_wire: 2048),
+    ))
+    result.unwrap(coordination.command.bind(types, code.describe(add_order), b"order"))
+}
+
+fn claim_order(_g: (), request: runner.ClaimRequest) -> Result[runner.Claimed, ()] waits {
+    for field in request.headers {
+        if field.0 == "idempotency-key" {
+            return Ok(runner.Claimed(
+                caller: store.Caller(issuer: 9, subject: b"checkout"),
+                key: clone(field.1),
+            ))
+        }
+    }
+    Error(())
+}
+
+fn admit_order(
+    tx: store.Tx,
+    h: Orders,
+    caller: runner.Caller,
+    wire: coordination.command.Wire,
+) -> Result[(), ()] {
+    coordination.command.verify(tx, h.commands, caller, wire)
+}
+
+fn file_order(
+    mut tx: store.Tx,
+    h: Orders,
+    proof: inbox.Verified,
+    take wire: coordination.command.Wire,
+) -> Result[coordination.command.Wire, ()] {
+    let req = coordination.command.request(wire) ?=> |_| ()
+    let answer = coordination.command.receive(mut tx, h.commands, proof, order_binding(), h, req)
+        ?=> |_| ()
+    let reply = coordination.command.Reply(request: take req, answer: take answer)
+    Ok(coordination.command.packet(reply) ?=> |_| ())
+}
+
+fn order_register(mut reg: runner.Registry[(), Orders]) -> Result[(), runner.RegisterError] {
+    runner.use_trigger_tables(
+        mut reg,
+        fn(h: Orders) -> runner.triggers.Tables {
+            clone(h.triggers)
+        },
+    )
+    coordination.command.endpoint(
+        mut reg,
+        coordination.delivery.EndpointPolicy(
+            op: "order",
+            path: "/order",
+            body_max: 4096,
+            arg_max: 131072,
+            deadline_ms: 4000,
+            steps: runner.DEFAULT_STEPS,
+            retention_ms: 3600000,
+            keys_max: 65536,
+            principal_keys_max: 65536,
+            claim_bytes: 8192,
+            claim_steps: runner.DEFAULT_STEPS,
+        ),
+        code.describe(claim_order),
+        code.describe(admit_order),
+        code.describe(file_order),
+    )
+}
+
+// Opens the stream as an operator would, before the Place serves it.
+fn order_route(
+    dir: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> coordination.command.Route waits {
+    let opening = store.writer_opening(Directory, 268435456, store.default_settings())
+    let mut db = result.unwrap(store.open(tasks, dir, clock, random, opening))
+    let h = result.unwrap(store.bind_declaration(mut db, Migrate, orders_schema))
+    let here = store.identity(db)
+    let route = coordination.command.Route(
+        stream: coordination.command.Stream(
+            producer: b"checkout",
+            channel: b"orders",
+            destination: "ledger",
+        ),
+        issuer: 9,
+        writer: here,
+        receiver: here,
+        execute: "change",
+        lookup: "lookup",
+    )
+    let opened = result
+        .unwrap(store.run_scoped(
+        mut db,
+        None,
+        scoped fn(mut tx) -> Result[(), coordination.command.Error] {
+            coordination.command.open_receiver(mut tx, h.commands, route, 1)
+        },
+    ))
+    let Committed(_) = opened else {
+        fail("the stream did not open")
+    }
+    result.unwrap(store.close(take db))
+    take route
+}
+
+fn order_wire(
+    route: coordination.command.Route,
+    pin: coordination.command.Pin,
+    number: u64,
+) -> Bytes {
+    let mut payload: Bytes = list.new()
+    result.unwrap(std.codec.encode(std.codec.of(), mut payload, 7u64))
+    let wire = result
+        .unwrap(coordination
+        .command
+        .packet(coordination.command.Request(
+        route: clone(route),
+        number,
+        pin: clone(pin),
+        payload: take payload,
+    )))
+    let format: std.json.Format[coordination.command.Wire] = result.unwrap(std.json.typed())
+    let mut text = string.new()
+    let mut scratch: Bytes = list.new()
+    result.unwrap(std.json.push_typed(mut text, format, wire, mut scratch))
+    string.into_bytes(take text)
+}
+
+pub fn run_commands(
+    dir: Dir,
+    net: Net,
+    clock: Clock,
+    random: Random,
+    telemetry: Telemetry,
+    tasks: Tasks,
+    count: u64,
+) -> u64 waits {
+    let route = order_route(dir, clock, random, tasks)
+    let pin = coordination.command.pin(order_binding())
+    let server = start_plain(
+        dir,
+        net,
+        clock,
+        random,
+        telemetry,
+        tasks,
+        code.describe(order_register),
+        code.describe(orders_schema),
+    )
+    let from = host.mono_ns(clock)
+    let mut last: Bytes = list.new()
+    for i in 0u64 .. count {
+        last = knock(Knock(
+            net,
+            clock,
+            addr: server.addr,
+            path: "/order",
+            source: b"a",
+            key: clone(string.as_bytes("\"order-\(i)\"")),
+            body: order_wire(route, pin, i + 1),
+            status: 200,
+        ))
+    }
+    let took = host.mono_ns(clock) - from
+    stop_place(take server)
+    let format: std.json.Format[coordination.command.Wire] = result.unwrap(std.json.typed())
+    let wire = result.unwrap(std.json.decode_typed(format, take last, 4096))
+    let reply: coordination.command.Reply = result
+        .unwrap(std.codec.decode(std.codec.of(), wire.data))
+    let mut total: Bytes = list.new()
+    let want: Result[u64, u64] = Ok(count * 7)
+    result.unwrap(std.codec.encode(std.codec.of(), mut total, want))
+    assert(reply.answer == Done(take total))
     took
 }

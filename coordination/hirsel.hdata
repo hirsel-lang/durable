@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/coordination",
-    version: "1.1.0",
+    version: "1.2.0",
     min_hirsel: "0.5.2",
     description: Some("Ordered commands, delivery, reservations, quotas, fanout, and rollups."),
     topics: Some(["durable", "coordination", "outbox", "quotas", "places"]),
@@ -8,6 +8,7 @@ pkg_v1.Package(
     sources: [
         ("delivery.hirsel", "delivery"),
         ("command.hirsel", "command"),
+        ("command-split.hirsel", "command"),
         ("command-worker.hirsel", "command"),
         ("command-receiver.hirsel", "command"),
         ("reservation.hirsel", "coordination.reservation"),
@@ -63,6 +64,10 @@ pkg_v1.Package(
             ("command-laws.hirsel", "laws"),
             ("command-model.hirsel", "laws"),
             ("command-generated.hirsel", "laws"),
+            ("command-former-laws.hirsel", "laws"),
+            ("command-former-stores.hirsel", "laws"),
+            ("command-former-receiver.hirsel", "laws"),
+            ("command-former-receiver-laws.hirsel", "laws"),
             ("delivery-generated.hirsel", "laws"),
         ],
         dependencies: Some([
@@ -93,6 +98,42 @@ pkg_v1.Package(
             ),
             (
                 "hirsel.ai/coordination@1/laws/generated_commands",
+                TestRun(root_limit: Some(1342177280)),
+            ),
+            (
+                "hirsel.ai/coordination@1/laws/adopted_failed_callback_power_cut",
+                TestRun(root_limit: Some(1342177280)),
+            ),
+            (
+                "hirsel.ai/coordination@1/laws/adopted_failed_callback_stop",
+                TestRun(root_limit: Some(1342177280)),
+            ),
+            (
+                "hirsel.ai/coordination@1/laws/adopted_lost_reply_power_cut",
+                TestRun(root_limit: Some(1342177280)),
+            ),
+            (
+                "hirsel.ai/coordination@1/laws/adopted_lost_reply_stop",
+                TestRun(root_limit: Some(1342177280)),
+            ),
+            (
+                "hirsel.ai/coordination@1/laws/upgraded_failed_callback_power_cut",
+                TestRun(root_limit: Some(1342177280)),
+            ),
+            (
+                "hirsel.ai/coordination@1/laws/upgraded_failed_callback_stop",
+                TestRun(root_limit: Some(1342177280)),
+            ),
+            (
+                "hirsel.ai/coordination@1/laws/upgraded_lost_reply_power_cut",
+                TestRun(root_limit: Some(1342177280)),
+            ),
+            (
+                "hirsel.ai/coordination@1/laws/upgraded_lost_reply_stop",
+                TestRun(root_limit: Some(1342177280)),
+            ),
+            (
+                "hirsel.ai/coordination@1/laws/upgraded_receiver",
                 TestRun(root_limit: Some(1342177280)),
             ),
             (

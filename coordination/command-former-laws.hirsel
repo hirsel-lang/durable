@@ -1,0 +1,540 @@
+// A Store as it lay on disk, with what its producer and its receiver knew.
+type SavedStore: codec {
+    files: List[(String, Bytes)],
+    sent: List[(u64, bool)],
+    applied: u64,
+    charged: u64,
+    request: Bytes
+}
+
+fn saved_course(w: faults.World, tasks: Tasks, saved: SavedStore) -> Course waits {
+    let mut start = fresh_course()
+    let (dir, mount) = std.sim.fs.mount(tasks, w.clock, std.sim.fs.new(), 262144, bytes 33554432)
+    for file in saved.files {
+        result.unwrap(std.file.replace(dir, file.0, file.1))
+    }
+    drop(take dir)
+    start.image = result.unwrap(task.join(take mount))
+    for item in saved.sent {
+        list.push(mut start.want.sent, Submit(value: item.0, broken: item.1, abort: false))
+    }
+    let mut before = 0u64
+    for i in 0u64 .. saved.applied {
+        before = start.model.total
+        start.model.total = step_total(before, saved.sent[i].0)
+    }
+    start.model.last = saved.applied
+    start.model.request = clone(saved.request)
+    start.model.answer = encoded(outcome_of(before, saved.sent[saved.applied - 1].0))
+    start.want.applied = saved.applied
+    start.opened = true
+    take start
+}
+
+type CutMount: send {
+    image: std.sim.fs.Fs,
+    clock: Clock,
+    port: Served[DirOp],
+    gates: Receiver[std.sim.fs.ServeGate]
+}
+
+fn serve_cut(take job: CutMount) -> std.sim.fs.Fs waits {
+    let CutMount(image: take saved, clock, port: take port, gates: take gates) = take job
+    let mut image = take saved
+    let mut plan = std.sim.world.plan(0)
+    let (
+        tap,
+        _receipts,
+    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(4096)
+    let ops = latest
+        .new(arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
+    std.sim.fs.serve_tapped_gated(
+        mut image,
+        mut plan,
+        clock,
+        take port,
+        take tap,
+        take gates,
+        take ops,
+    )
+    take image
+}
+
+// The upgrade a producer goes through: Runner migrates the Store, records the
+// new release and ends without serving.
+fn install_books(w: faults.World, tasks: Tasks, dir: Dir) -> Option[String] waits {
+    let (notes, _seen): (Sender[faults.Note], Receiver[faults.Note]) = channel.new(1)
+    let mut cfg = books_config(w, dir, tasks, w.net, notes)
+    // A worker run cut short is held across releases until the install releases it.
+    let mut fates = runner.fate.none()
+    result.unwrap(runner.fate.add_held(mut fates, "release"))
+    cfg.selection = Install(take fates)
+    let (_stop, ending): (Sender[()], Receiver[()]) = channel.new(1)
+    match runner.operate(take cfg, take ending, result.unwrap(runner.status_root()), None) {
+        Ok(Unstarted) => None,
+        Ok(_) => Some("the install served"),
+        Error(problem) => Some(runner.start_text(problem)),
+    }
+}
+
+fn refusal[T, E](take got: Result[T, E], reason: String) -> Option[String] {
+    match take got {
+        Ok(_) => None,
+        Error(_) => Some(string.from(reason)),
+    }
+}
+
+// Every waiting command holds the callback pin 1.1.0 gave it, or every one the
+// new pin. Returns the old pin while they hold it.
+fn held_pin(mut tx: store.Tx, h: Books) -> Result[Option[Bytes], command.Error] {
+    let sender = books_sender(h, digit_contract(), book_pin())?
+    let head = option.unwrap(command.waits(tx, sender, local_ticket(4))?)
+    faults.require(head.receiver_changed, "a changed handler pin was not shown")
+    for number in 5u64 .. 20u64 {
+        let next = option.unwrap(command.waits(tx, sender, local_ticket(number))?)
+        faults.require(next.callback == head.callback, "an adoption stopped half way")
+    }
+    faults.require(
+        command.waits(tx, sender, local_ticket(3))? == None,
+        "a settled command still waits",
+    )
+    if !head.callback_changed {
+        return Ok(None)
+    }
+    Ok(clone(head.callback))
+}
+
+fn adopt_books(mut tx: store.Tx, env: (Books, Bytes)) -> Result[u64, command.Error] {
+    command.adopt(mut tx, books_sender(env.0, digit_contract(), book_pin())?, env.1)
+}
+
+// A pin one bit off, and the right pin for another contract, name no waiting command.
+fn adopt_others(mut tx: store.Tx, env: (Books, Bytes)) -> Result[(), command.Error] {
+    let sender = books_sender(env.0, digit_contract(), book_pin())?
+    let mut near: Bytes = clone(env.1)
+    near[31] = near[31] ^ 1u8
+    faults.require(command.adopt(mut tx, sender, near)? == 0, "a wrong pin was adopted")
+    let later: command.Contract[
+        u64,
+        u64,
+        u64,
+    ] = command.contract(
+        "append",
+        2,
+        command.Limits(input: 8, outcome: 12, request_wire: 2048, reply_wire: 2048),
+    )?
+    let bound = command.bind(later, code.describe(digit_handler), b"append")?
+    let other = books_sender(env.0, later, command.pin(bound))?
+    faults.require(command.adopt(mut tx, other, env.1)? == 0, "another contract was adopted")
+    let Error(Invalid) = command.adopt(mut tx, sender, b"") else {
+        fail("an empty pin was accepted")
+    }
+    faults.require(held_pin(mut tx, env.0)? == Some(clone(env.1)), "a wrong pin changed a command")
+    Ok(())
+}
+
+// The new callback adopts the waiting commands. Returns why it did not finish.
+fn adopt_all(w: faults.World, tasks: Tasks, dir: Dir, old: Bytes) -> Option[String] waits {
+    let Ok(take opened) = store.open(tasks, dir, w.clock, w.random, faults.settings()) else {
+        return Some("the Store did not open")
+    }
+    let mut db = take opened
+    let Ok(h) = store.bind_declaration(mut db, Open, books_schema) else {
+        let _ = store.close(take db)
+        return Some("the Store did not bind")
+    }
+    let ran = store.run(mut db, None, ((clone(h) : Books), (clone(old) : Bytes)), adopt_books)
+    let Ok(Committed(store.Done(value: changed, ticket, ..))) = take ran else {
+        let _ = store.close(take db)
+        return Some("the adoption did not commit")
+    }
+    faults.require(changed == 16 || changed == 0, "an adoption changed some of the commands")
+    let kept = refusal(store.durable(mut db, ticket), "the adoption is not durable")
+    let closed = refusal(store.close(take db), "the Store did not close")
+    if let Some(_) = kept {
+        return take kept
+    }
+    take closed
+}
+
+fn look_books[T: send](
+    w: faults.World,
+    tasks: Tasks,
+    mut course: Course,
+    old: Bytes,
+    f: fn(mut store.Tx, (Books, Bytes)) -> Result[T, command.Error],
+) -> T waits {
+    let (
+        dir,
+        mount,
+    ) = std.sim.fs.mount(
+        tasks,
+        w.clock,
+        replace(mut course.image, std.sim.fs.new()),
+        262144,
+        bytes 33554432,
+    )
+    let (take opened, h) = open_books(w, dir, tasks, false)
+    let mut db = take opened
+    let seen = store.run(mut db, None, ((clone(h) : Books), (clone(old) : Bytes)), f)
+    let value = faults.committed(mut db, take seen)
+    result.unwrap(store.close(take db))
+    drop(take dir)
+    course.image = result.unwrap(task.join(take mount))
+    take value
+}
+
+fn pin_of(mut tx: store.Tx, env: (Books, Bytes)) -> Result[Option[Bytes], command.Error] {
+    held_pin(mut tx, env.0)
+}
+
+fn upgrade_cut(
+    w: faults.World,
+    tasks: Tasks,
+    take image: std.sim.fs.Fs,
+    after: u64,
+) -> (std.sim.fs.Fs, bool) waits {
+    cut_step(w, tasks, take image, after, None)
+}
+
+// Upgrades, or adopts the pin `old`, with the disk stopped before write or
+// barrier `after`. Returns whether the stop was reached.
+fn cut_step(
+    w: faults.World,
+    tasks: Tasks,
+    take image: std.sim.fs.Fs,
+    after: u64,
+    old: Option[Bytes],
+) -> (std.sim.fs.Fs, bool) waits {
+    let (dir, port) = provide.dir(bytes 262144)
+    let (
+        gate,
+        gates,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(1)
+    let (fired, reached): (Sender[bool], Receiver[bool]) = channel.new(1)
+    result.unwrap(channel.send(gate, ArmStop(after, scope: WriteOrBarrier, fired: take fired)))
+    let mount = task.spawn(
+        tasks,
+        bytes 33554432,
+        CutMount(image: take image, clock: w.clock, port: take port, gates: take gates),
+        serve_cut,
+    )
+    let refused = match old {
+        Some(pin) => adopt_all(w, tasks, dir, pin),
+        None => install_books(w, tasks, dir),
+    }
+    drop(take dir)
+    drop(take gate)
+    let after_cut = result.unwrap(task.join(take mount))
+    let cut = result.unwrap(channel.receive(reached))
+    if let Some(why) = refused {
+        if !cut {
+            fail("an undisturbed step failed: \(why)")
+        }
+    }
+    (take after_cut, cut)
+}
+
+fn upgraded(w: faults.World, tasks: Tasks, mut course: Course) -> bool waits {
+    let (
+        dir,
+        mount,
+    ) = std.sim.fs.mount(
+        tasks,
+        w.clock,
+        replace(mut course.image, std.sim.fs.new()),
+        262144,
+        bytes 33554432,
+    )
+    let mut db = result.unwrap(store.open(tasks, dir, w.clock, w.random, faults.settings()))
+    let bound = match store.bind_declaration(mut db, Open, books_schema) {
+        Ok(_) => true,
+        Error(Missing(_)) => false,
+        Error(Changed(_)) => false,
+        Error(_) => fail("a cut upgrade left a damaged Store"),
+    }
+    result.unwrap(store.close(take db))
+    drop(take dir)
+    course.image = result.unwrap(task.join(take mount))
+    bound
+}
+
+// The old Store was full, so the upgraded one refuses the next command, keeps
+// the reservation and still knows the outcomes its history held.
+fn full_queue(mut tx: store.Tx, env: (Books, u64)) -> Result[List[u64], command.Error] {
+    let h = view env.0
+    let used = command.usage(tx, h.commands, limited_stream())?
+    faults.require(used.pending == book_policy().outstanding, "the upgrade changed the backlog")
+    faults.require(used.charged == env.1, "the upgrade changed the reservation")
+    faults.require(used.history == book_policy().history, "the upgrade changed the history")
+    submit_all(mut tx, ((clone(h) : Books), [Submit(value: 1, broken: false, abort: false)]))
+}
+
+fn check_full(w: faults.World, tasks: Tasks, mut course: Course, charged: u64) waits {
+    let (
+        dir,
+        mount,
+    ) = std.sim.fs.mount(
+        tasks,
+        w.clock,
+        replace(mut course.image, std.sim.fs.new()),
+        262144,
+        bytes 33554432,
+    )
+    let (take opened, h) = open_books(w, dir, tasks, false)
+    let mut db = take opened
+    let sent = result.unwrap(store.run(mut db, None, ((clone(h) : Books), charged), full_queue))
+    let Aborted(store.Undone(value: Exhausted, ..)) = sent else {
+        fail("a full queue accepted a command")
+    }
+    result.unwrap(store.close(take db))
+    drop(take dir)
+    course.image = result.unwrap(task.join(take mount))
+}
+
+fn upgrade_course(
+    w: faults.World,
+    tasks: Tasks,
+    saved: SavedStore,
+    power: bool,
+) -> Result[(), String] waits {
+    let later = CommandCase(
+        batches: [
+            Batch(
+                submits: [
+                    Submit(value: 9, broken: false, abort: true),
+                    Submit(value: 11, broken: true, abort: false),
+                    Submit(value: 10, broken: false, abort: false),
+                ],
+                ending: PowerCut,
+            ),
+        ],
+        faults: list.new(),
+    )
+    let drained = CommandCase(batches: list.new(), faults: list.new())
+    let mut kept_old = false
+    let mut kept_new = false
+    let mut after = 0u64
+    loop {
+        let mut course = saved_course(w, tasks, saved)
+        let (
+            take image,
+            cut,
+        ) = upgrade_cut(w, tasks, replace(mut course.image, std.sim.fs.new()), after)
+        course.image = take image
+        if power {
+            let mut decisions = std.sim.world.plan(after)
+            std.sim.fs.crash(mut course.image, mut decisions)
+        }
+        if cut {
+            if upgraded(w, tasks, mut course) {
+                kept_new = true
+            } else {
+                kept_old = true
+            }
+        }
+        let (
+            take again,
+            _,
+        ) = upgrade_cut(w, tasks, replace(mut course.image, std.sim.fs.new()), 1000000)
+        course.image = take again
+        check_full(w, tasks, mut course, saved.charged)
+        let old = option.unwrap(look_books(w, tasks, mut course, b"", pin_of))
+        let (
+            take adopted,
+            _,
+        ) = cut_step(w, tasks, replace(mut course.image, std.sim.fs.new()), 1000000, Some(old))
+        course.image = take adopted
+        let settled = run_course(w, tasks, after, drained, take course)?
+        let _ = run_course(w, tasks, after, later, take settled)?
+        if !cut {
+            break
+        }
+        after += 1
+    }
+    faults.require(kept_old && kept_new, "no cut fell on each side of the upgrade")
+    Ok(())
+}
+
+fn upgraded_course(w: faults.World, tasks: Tasks, saved: SavedStore) -> Course waits {
+    let mut course = saved_course(w, tasks, saved)
+    let (
+        take image,
+        _,
+    ) = upgrade_cut(w, tasks, replace(mut course.image, std.sim.fs.new()), 1000000)
+    course.image = take image
+    take course
+}
+
+// Without adoption the head stays refused. With it, cut anywhere, every
+// command settles once.
+fn adopt_course(
+    w: faults.World,
+    tasks: Tasks,
+    saved: SavedStore,
+    power: bool,
+) -> Result[(), String] waits {
+    let drained = CommandCase(batches: list.new(), faults: list.new())
+    let mut course = upgraded_course(w, tasks, saved)
+    let old = option.unwrap(look_books(w, tasks, mut course, b"", pin_of))
+    look_books(w, tasks, mut course, old, adopt_others)
+    course.patience = 3
+    let Error(why) = run_course(w, tasks, 1, drained, take course) else {
+        fail("a changed callback ran without adoption")
+    }
+    faults.require(std.string.starts_with(why, "stopped at 3 of 19 commands"), why)
+    let mut kept_old = false
+    let mut kept_new = false
+    let mut after = 0u64
+    loop {
+        let mut next = upgraded_course(w, tasks, saved)
+        let (
+            take image,
+            cut,
+        ) = cut_step(w, tasks, replace(mut next.image, std.sim.fs.new()), after, Some(clone(old)))
+        next.image = take image
+        if power {
+            let mut decisions = std.sim.world.plan(after)
+            std.sim.fs.crash(mut next.image, mut decisions)
+        }
+        let left = look_books(w, tasks, mut next, b"", pin_of)
+        match left {
+            Some(pin) => {
+                faults.require(cut && pin == old, "an adoption was lost")
+                kept_old = true
+            },
+            None => {
+                kept_new = true
+            },
+        }
+        let again = look_books(w, tasks, mut next, old, adopt_books)
+        faults.require(
+            again
+                == if left == None {
+                    0u64
+                } else {
+                    16u64
+                },
+            "wrong adopted count",
+        )
+        faults.require(look_books(w, tasks, mut next, old, adopt_books) == 0, "adopted twice")
+        check_full(w, tasks, mut next, saved.charged)
+        let _ = run_course(w, tasks, after, drained, take next)?
+        if !cut {
+            break
+        }
+        after += 1
+    }
+    faults.require(kept_old && kept_new, "no cut fell on each side of the adoption")
+    Ok(())
+}
+
+fn unpacked(text: String) -> Bytes {
+    let packed = result.unwrap(std.base64.decode_to_bytes(text))
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.zstd.decode(mut raw, packed, 16777216, 16777216))
+    take raw
+}
+
+fn saved_store(text: String) -> SavedStore {
+    result.unwrap(std.codec.decode(std.codec.of(), unpacked(text)))
+}
+
+// Version 1.1.0 wrote both Stores with the declarations of these laws. Each
+// holds three settled commands and sixteen waiting ones.
+
+@test
+fn upgraded_lost_reply_stop(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let w = faults.World(clock: c, random: r, net: n, telemetry: trace_sink)
+    upgrade_course(w, tasks, saved_store(REPLY_LOST), false)
+}
+
+@test
+fn upgraded_lost_reply_power_cut(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let w = faults.World(clock: c, random: r, net: n, telemetry: trace_sink)
+    upgrade_course(w, tasks, saved_store(REPLY_LOST), true)
+}
+
+@test
+fn upgraded_failed_callback_stop(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let w = faults.World(clock: c, random: r, net: n, telemetry: trace_sink)
+    upgrade_course(w, tasks, saved_store(CALLBACK_FAILED), false)
+}
+
+@test
+fn upgraded_failed_callback_power_cut(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let w = faults.World(clock: c, random: r, net: n, telemetry: trace_sink)
+    upgrade_course(w, tasks, saved_store(CALLBACK_FAILED), true)
+}
+
+@test
+fn adopted_lost_reply_stop(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let w = faults.World(clock: c, random: r, net: n, telemetry: trace_sink)
+    adopt_course(w, tasks, saved_store(REPLY_LOST), false)
+}
+
+@test
+fn adopted_lost_reply_power_cut(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let w = faults.World(clock: c, random: r, net: n, telemetry: trace_sink)
+    adopt_course(w, tasks, saved_store(REPLY_LOST), true)
+}
+
+@test
+fn adopted_failed_callback_stop(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let w = faults.World(clock: c, random: r, net: n, telemetry: trace_sink)
+    adopt_course(w, tasks, saved_store(CALLBACK_FAILED), false)
+}
+
+@test
+fn adopted_failed_callback_power_cut(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let w = faults.World(clock: c, random: r, net: n, telemetry: trace_sink)
+    adopt_course(w, tasks, saved_store(CALLBACK_FAILED), true)
+}

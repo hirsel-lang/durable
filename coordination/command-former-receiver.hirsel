@@ -1,0 +1,153 @@
+// A receiver as it lay on disk, and the requests its producer still held.
+type SavedReceiver: codec {
+    files: List[(String, Bytes)],
+    settled: Bytes,
+    waiting: List[Bytes]
+}
+
+fn tally(mut tx: store.Tx, h: Local, n: u64) -> Result[u64, command.Failure[u64]] {
+    let before = match store.fetch(tx, h.business, b"digits") ?=> Abort {
+        Some(total) => total,
+        None => 0u64,
+    }
+    store.put(mut tx, h.business, b"digits", before * 10 + n) ?=> Abort
+    Ok(before * 10 + n)
+}
+
+fn tally_binding() -> command.Binding[Local, u64, u64, u64] {
+    result.unwrap(command.bind(digit_contract(), code.describe(tally), b"tally"))
+}
+
+fn tally_route(receiver: store.StoreId) -> command.Route {
+    command.Route(
+        stream: command.Stream(producer: b"checkout", channel: b"digits", destination: "ledger"),
+        issuer: 9,
+        writer: receiver,
+        receiver,
+        execute: "receive",
+        lookup: "lookup",
+    )
+}
+
+fn tally_claim(g: jwtbind.PublicGrant, request: runner.ClaimRequest) -> Result[runner.Claimed, ()] {
+    command.claim(
+        g,
+        request,
+        262144,
+        scoped fn(caller: runner.Caller, req: command.Request) -> bool {
+            command.authorized(req.route, caller, req)
+        },
+    )
+}
+
+fn tally_verify(
+    tx: store.Tx,
+    h: Local,
+    caller: runner.Caller,
+    wire: command.Wire,
+) -> Result[(), ()] {
+    command.verify(tx, h.commands, caller, wire)
+}
+
+fn tally_answer(
+    mut tx: store.Tx,
+    h: Local,
+    proof: inbox.Verified,
+    wire: command.Wire,
+    binding: command.Binding[Local, u64, u64, u64],
+) -> Result[command.Wire, ()] {
+    let req = command.request(wire) ?=> |_| ()
+    let answer = command.receive(mut tx, h.commands, proof, binding, h, req) ?=> |_| ()
+    Ok(command.packet(command.Reply(request: clone(req), answer: take answer)) ?=> |_| ())
+}
+
+fn tally_receive(
+    mut tx: store.Tx,
+    h: Local,
+    proof: inbox.Verified,
+    take wire: command.Wire,
+) -> Result[command.Wire, ()] {
+    let adopt = match store.fetch(tx, h.business, b"adopt") ?=> |_| () {
+        Some(v) => v == 1u64,
+        None => false,
+    }
+    let binding = if adopt {
+        let mut old: List[command.Pin] = list.new()
+        list.push(mut old, former_tally())
+        command.answer_former(tally_binding(), old) ?=> |_| ()
+    } else {
+        tally_binding()
+    }
+    tally_answer(mut tx, h, proof, wire, binding)
+}
+
+fn tally_place(
+    mut reg: runner.Registry[jwtbind.PublicGrant, Local],
+) -> Result[(), runner.RegisterError] {
+    runner.use_trigger_tables(
+        mut reg,
+        fn(h: Local) -> runner.triggers.Tables {
+            clone(h.triggers)
+        },
+    )
+    command.endpoint(
+        mut reg,
+        endpoint("receive", "/receive", 60000, 256),
+        code.describe(tally_claim),
+        code.describe(tally_verify),
+        code.describe(tally_receive),
+    )
+}
+
+fn tally_request(
+    route: command.Route,
+    pin: command.Pin,
+    number: u64,
+    value: u64,
+) -> command.Request {
+    command.Request(route: clone(route), number, pin: clone(pin), payload: encoded(value))
+}
+
+fn tally_post(
+    w: faults.World,
+    server: faults.Server,
+    key: Bytes,
+    req: command.Request,
+) -> command.Answer waits {
+    let format: std.json.Format[command.Wire] = result.unwrap(std.json.typed())
+    let mut text = string.new()
+    let mut scratch: Bytes = list.new()
+    result
+        .unwrap(std.json.push_typed(
+        mut text,
+        format,
+        result.unwrap(command.packet(req)),
+        mut scratch,
+    ))
+    let got = post_raw(
+        w.net,
+        w.clock,
+        server.addr,
+        "/receive",
+        SESSION_TWO,
+        key,
+        string.into_bytes(take text),
+    )
+    if got.status != 200 {
+        fail("the receiver answered \((int.widen(got.status) : u64))")
+    }
+    let wire = result.unwrap(std.json.decode_typed(format, clone(got.body), 262144))
+    let reply: command.Reply = result.unwrap(std.codec.decode(std.codec.of(), wire.data))
+    faults.require(reply.request == req, "the reply names another request")
+    clone(reply.answer)
+}
+
+fn tally_total(db: store.Db, h: Local) -> Option[u64] waits {
+    result
+        .unwrap(store.get(
+        result.unwrap(store.reader(db)),
+        store.snapshot(db),
+        h.business,
+        b"digits",
+    ))
+}

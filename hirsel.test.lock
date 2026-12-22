@@ -30,7 +30,7 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/coordination@1", LockRow(
             kind: Member(
-                version: "1.1.0",
+                version: "1.2.0",
                 dir: "coordination",
             ),
             edges: ["hirsel.ai/effect@1", "hirsel.ai/inbox@1", "jwtbind@1", "local/faults@1", "reservation@1", "runner@1", "std@1", "store@1"],

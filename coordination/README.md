@@ -71,7 +71,8 @@ retry horizon and budget that application history separately.
    Runner's trigger tables. Grant only the designated endpoints and current
    credentials. Call `command.drive` in the worker. Use `command.operation`
    to dispatch the completion to `command.apply_result` with its original
-   contract and callback. Keep those callback versions until settled.
+   contract and callback. Keep those callback versions until settled, or move
+   the waiting commands to a new callback with `command.adopt`.
 4. Contracts bind the codec schemas and storage fingerprint. Execution and
    callback pins include static function identity, build revision when
    available and a reviewed identity. Where a build supplies no revision,
@@ -128,6 +129,13 @@ without requiring a callback.
 | `AwaitingCallback(outcome, generation)` | Remote proof is durable and local settlement remains |
 | `Confirmed(value)`, `Refused(reason)` | Settled success or committed application refusal |
 
+`AwaitingCallback` and `Blocked(Unsupported, _)` can both mean that the code
+changed since the command was sent. No number of retries settles such a command.
+Ask `command.waits(tx, sender, ticket)` before you retry: `callback_changed` and
+`receiver_changed` compare the pins the command holds with the sender's own, and
+`callback` and `receiver` are the pins it holds. Either deploy the old code
+again, or adopt the pin as in [the upgrade](#upgrade-from-110-or-earlier).
+
 After repair call `command.retry(mut tx, tables, target, ticket, generation)`
 from an authorized transaction. Live runs, cancellation and administrative
 holds must finish or be resolved in Runner first. A launch refusal retains
@@ -144,6 +152,65 @@ declared wire, decoding, transaction and response limits. An oversized
 outcome rolls back and blocks with `Size`. Inspect `command.usage` and
 `command.inbox_bytes` for live command records. Save permanent business
 history separately if needed.
+
+## Upgrade from 1.1.0 or earlier
+
+Version 1.2.0 keeps each waiting command in a row of its own. Earlier versions
+kept a stream's whole backlog in one row. The new tables also change the build
+revision of every callback and handler that can reach them, and so their pins,
+even where your source did not change. A command sent before the upgrade still
+holds the old pins, so the new build refuses it until you adopt them. Upgrade in
+this order:
+
+1. **Before anything stops**, record the pins the running receiver exports with
+   `command.pin(binding)`, one for each contract. The producer already has them.
+2. **Upgrade the receiver.** List those pins, and no others, on the new binding:
+
+   ```hirsel
+   let binding = command.answer_former(
+       command.bind(digit(1), code.describe(append), b"append")?,
+       former,
+   )?
+   ```
+
+   Do this only if the new handler may run requests made for the old one. A pin
+   that is not listed is still refused, and the producer shows
+   `Blocked(Unsupported, generation)`.
+3. **Upgrade the producer.** Start the new build once with `--hirsel-install`, or
+   open the Store with `Migrate`. If a worker was cut short while it sent a
+   command, Runner refuses the install as `Unsettled` until you give the held run
+   a fate. Add `--hirsel-held=release`: the worker then looks the command up at
+   its receiver before it sends anything again.
+4. **Adopt the waiting commands**, once for each contract, in a trusted
+   transaction and with the sender the new build uses:
+
+   ```hirsel
+   if let Some(held) = command.waits(tx, dest, ticket)? {
+       if held.callback_changed {
+           let count = command.adopt(mut tx, dest, option.unwrap(clone(held.callback)))?
+       }
+   }
+   ```
+
+   `adopt` gives the sender's callback to every waiting command of its stream and
+   contract that holds exactly that old pin, and returns how many changed. Other
+   pins stay as they are. Running it again returns 0.
+5. **Retry the head** with `command.retry` if it was already refused, that is, if
+   it reports `AwaitingCallback` or `Blocked`.
+6. Send new commands with the new receiver pin. Remove the old pins from the
+   binding once no waiting command holds them.
+
+Every stream moves over in the one schema commit: numbers, order, reservations,
+history and a command already dispatched stay as they were. An upgrade or an
+adoption cut short changes nothing, so run it again. Until the Store is migrated
+the new version refuses to open it.
+
+**There is no way back.** Version 1.1.0 and earlier refuse a Store that 1.2.0
+has migrated. Take a backup before the upgrade if you may need the old version,
+but don't resume sending from it once the upgraded Store has sent a command.
+
+`command.usage` now reports in `row_bytes` the stream's own row, without the
+waiting commands. `charged` still covers both.
 
 ## Run the consumers
 

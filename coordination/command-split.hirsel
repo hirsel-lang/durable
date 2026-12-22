@@ -1,0 +1,82 @@
+const FORMER: String = "command_streams"
+
+const SENDING: String = "command_sending"
+
+const WAITING: String = "command_waiting"
+
+// The stream row up to 1.1.0, which held its waiting commands.
+type Former: codec + send was command.Queue {
+    route: Route,
+    target: Bytes,
+    policy: Policy,
+    settled: u64,
+    tail: u64,
+    generation: u64,
+    attempts: u64,
+    run: Option[runner.triggers.Id],
+    started: bool,
+    blocked: Option[Fault],
+    proof: Option[Bytes],
+    pending: List[Item],
+    charged: u64,
+    history: List[Record],
+    retained: u64
+}
+
+type Split: inert + send {
+    streams: store.Target[Stream, Sending],
+    waiting: store.Target[Ticket, Item]
+}
+
+fn split_stream(
+    mut out: store.Seed,
+    mut _reads: store.Lookup,
+    to: Split,
+    stream: Stream,
+    take old: Former,
+) -> Result[(), store.Error] {
+    for item in old.pending {
+        let ticket = Ticket(stream: clone(stream), number: item.request.number)
+        store.emit(mut out, to.waiting, ticket, item)?
+    }
+    let q = Sending(
+        route: clone(old.route),
+        target: clone(old.target),
+        policy: clone(old.policy),
+        settled: old.settled,
+        tail: old.tail,
+        generation: old.generation,
+        attempts: old.attempts,
+        run: old.run,
+        started: old.started,
+        blocked: clone(old.blocked),
+        proof: clone(old.proof),
+        charged: old.charged,
+        history: clone(old.history),
+        retained: old.retained,
+    )
+    store.emit(mut out, to.streams, stream, q)
+}
+
+fn split_streams(mut d: store.Declare) -> Result[(), store.Error] {
+    let old: store.FormerTable[
+        Stream,
+        Former,
+    ] = store.former_table(mut d, FORMER, std.codec.key_of(), std.codec.of())?
+    let to = Split(
+        streams: store.seed_target(mut d, SENDING, std.codec.key_of(), std.codec.of())?,
+        waiting: store.seed_target(mut d, WAITING, std.codec.key_of(), std.codec.of())?,
+    )
+    let mut filled: List[store.Owned] = list.new()
+    list.push(mut filled, store.owns(to.streams))
+    list.push(mut filled, store.owns(to.waiting))
+    store.seed_from_former(
+        mut d,
+        "command_split",
+        old,
+        filled,
+        store.read_list(0, list.new()),
+        to,
+        split_stream,
+    )
+}

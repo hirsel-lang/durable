@@ -108,7 +108,7 @@ pub fn receive[H, A, R, E](
         Absent => (),
         _ => return Ok(take prior),
     }
-    if binding.pin != req.pin {
+    if !answers(binding, req.pin) {
         return Ok(Rejected(Unsupported))
     }
     if let Error(_) = wire_sizes(req) {

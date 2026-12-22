@@ -96,6 +96,7 @@ pub type Pin: codec + key + send {
 pub opaque type Binding[H, A, R, E] {
     contract: Contract[A, R, E],
     pin: Pin,
+    former: List[Pin],
     apply: StaticFn[fn(mut store.Tx, H, A) -> Result[R, Failure[E]]]
 }
 
@@ -145,7 +146,7 @@ type Record: codec + send {
     result: Bytes
 }
 
-type Queue: codec + send {
+type Sending: codec + send {
     route: Route,
     target: Bytes,
     policy: Policy,
@@ -157,7 +158,6 @@ type Queue: codec + send {
     started: bool,
     blocked: Option[Fault],
     proof: Option[Bytes],
-    pending: List[Item],
     charged: u64,
     history: List[Record],
     retained: u64
@@ -170,7 +170,8 @@ type Inbox: codec + send {
 
 pub opaque type Tables: shareable + send {
     triggers: runner.triggers.Tables,
-    queues: store.Table[Stream, Queue],
+    streams: store.Table[Stream, Sending],
+    waiting: store.Table[Ticket, Item],
     inboxes: store.Table[Stream, Inbox],
     quota: store.Table[u8, (u64, u64)]
 }
@@ -187,9 +188,11 @@ pub fn declare_tables(
     mut d: store.Declare,
     triggers: runner.triggers.Tables,
 ) -> Result[Tables, store.Error] {
+    split_streams(mut d)?
     Ok(Tables(
         triggers: clone(triggers),
-        queues: table(mut d, "command_streams")?,
+        streams: table(mut d, SENDING)?,
+        waiting: table(mut d, WAITING)?,
         inboxes: table(mut d, "command_inboxes")?,
         quota: table(mut d, "command_quota")?,
     ))
@@ -262,8 +265,39 @@ pub fn bind[H, A, R, E](
     Ok(Binding(
         contract: clone(contract),
         pin: Pin(spec: clone(contract.spec), implementation: signature(apply, reviewed)?),
+        former: list.new(),
         apply,
     ))
+}
+
+/// The same binding, also answering requests made for exactly these earlier pins of its contract.
+pub fn answer_former[H, A, R, E](
+    binding: Binding[H, A, R, E],
+    former: List[Pin],
+) -> Result[Binding[H, A, R, E], Error] {
+    for old in former {
+        if old.spec != binding.pin.spec || list.len(old.implementation) != 32 {
+            return Error(Conflict)
+        }
+    }
+    Ok(Binding(
+        contract: clone(binding.contract),
+        pin: clone(binding.pin),
+        former: clone(former),
+        apply: binding.apply,
+    ))
+}
+
+fn answers[H, A, R, E](binding: Binding[H, A, R, E], pin: Pin) -> bool {
+    if binding.pin == pin {
+        return true
+    }
+    for old in binding.former {
+        if old == pin {
+            return true
+        }
+    }
+    false
 }
 
 pub fn pin[H, A, R, E](binding: Binding[H, A, R, E]) -> Pin {
@@ -342,14 +376,14 @@ pub fn open_sender(
         return Error(Invalid)
     }
     let used = quota(tx, t, streams)?
-    if let Some(q) = store.fetch(tx, t.queues, route.stream) ?=> Store {
+    if let Some(q) = store.fetch(tx, t.streams, route.stream) ?=> Store {
         if q.route != route || q.policy != policy || q.target != target.identity {
             return Error(Conflict)
         }
         return Ok(())
     }
     admit_stream(mut tx, t, route, streams, used)?
-    let q = Queue(
+    let q = Sending(
         route: clone(route),
         target: clone(target.identity),
         policy: clone(policy),
@@ -361,12 +395,11 @@ pub fn open_sender(
         started: false,
         blocked: None,
         proof: None,
-        pending: list.new(),
         charged: 0,
         history: list.new(),
         retained: 0,
     )
-    store.put(mut tx, t.queues, route.stream, q) ?=> Store
+    store.put(mut tx, t.streams, route.stream, q) ?=> Store
     Ok(())
 }
 
@@ -432,7 +465,7 @@ fn schedule(
     mut tx: store.Tx,
     t: Tables,
     target: Target,
-    mut q: Queue,
+    mut q: Sending,
     due: runner.triggers.Due,
 ) -> Result[(), Error] {
     if q.target != target.identity || !local(mut tx, q.route.writer) {
@@ -462,7 +495,7 @@ fn schedule(
 }
 
 pub fn send[A, R, E](mut tx: store.Tx, s: Sender[A, R, E], payload: A) -> Result[Ticket, Error] {
-    let Some(take before) = store.fetch(tx, s.tables.queues, s.stream) ?=> Store else {
+    let Some(take before) = store.fetch(tx, s.tables.streams, s.stream) ?=> Store else {
         return Error(Invalid)
     }
     let mut q = take before
@@ -488,18 +521,85 @@ pub fn send[A, R, E](mut tx: store.Tx, s: Sender[A, R, E], payload: A) -> Result
         plus(size(item)?, size(job)?)?,
         plus(limits.outcome, plus(request_bytes, reply_bytes)?)?,
     )?
-    if !admits(list.len(q.pending), q.charged, reserve, q.policy) {
+    if !admits(q.tail - q.settled, q.charged, reserve, q.policy) {
         return Error(Exhausted)
     }
     item.reserved = reserve
-    q.charged += reserve
-    q.tail = number
-    if list.len(q.pending) == 0 {
+    if q.settled == q.tail {
         schedule(mut tx, s.tables, s.target, mut q, AfterCommit)?
     }
-    list.push(mut q.pending, take item)
-    store.put(mut tx, s.tables.queues, s.stream, q) ?=> Store
+    q.charged += reserve
+    q.tail = number
+    store.put(mut tx, s.tables.waiting, ticket, item) ?=> Store
+    store.put(mut tx, s.tables.streams, s.stream, q) ?=> Store
     Ok(take ticket)
+}
+
+/// The pins a waiting command holds, and whether the sender's own now differ from them.
+pub type Waits: codec + key + send {
+    callback: Option[Bytes],
+    receiver: Pin,
+    callback_changed: bool,
+    receiver_changed: bool
+}
+
+/// None once the command has settled, or if it was never sent.
+pub fn waits[A, R, E](
+    tx: store.Tx,
+    s: Sender[A, R, E],
+    ticket: Ticket,
+) -> Result[Option[Waits], Error] {
+    if ticket.stream != s.stream {
+        return Error(Conflict)
+    }
+    let Some(item) = store.fetch(tx, s.tables.waiting, ticket) ?=> Store else {
+        return Ok(None)
+    }
+    if item.request.pin.spec != s.pin.spec {
+        return Error(Conflict)
+    }
+    Ok(Some(Waits(
+        callback: clone(item.callback),
+        receiver: clone(item.request.pin),
+        callback_changed: item.callback != s.callback,
+        receiver_changed: item.request.pin != s.pin,
+    )))
+}
+
+/// Gives the sender's callback to every waiting command of its stream and
+/// contract that holds exactly the callback pin `former`. Returns how many changed.
+pub fn adopt[A, R, E](mut tx: store.Tx, s: Sender[A, R, E], former: Bytes) -> Result[u64, Error] {
+    let Some(next) = view s.callback else {
+        return Error(Invalid)
+    }
+    if list.len(former) != 32 {
+        return Error(Invalid)
+    }
+    let Some(q) = store.fetch(tx, s.tables.streams, s.stream) ?=> Store else {
+        return Error(Invalid)
+    }
+    if !local(mut tx, q.route.writer) || q.target != s.target.identity {
+        return Error(Conflict)
+    }
+    if former == next {
+        return Ok(0)
+    }
+    let mut changed = 0u64
+    for before in q.settled .. q.tail {
+        let ticket = Ticket(stream: clone(s.stream), number: before + 1)
+        let Some(take found) = store.fetch(tx, s.tables.waiting, ticket) ?=> Store else {
+            return Error(Store(NotFound))
+        }
+        let mut item = take found
+        if item.request.pin.spec != s.pin.spec || item.callback != Some(clone(former)) {
+            continue
+        }
+        // Both pins are 32 bytes, so the reservation still holds.
+        item.callback = Some(clone(next))
+        store.put(mut tx, s.tables.waiting, ticket, item) ?=> Store
+        changed += 1
+    }
+    Ok(changed)
 }
 
 pub type Usage: codec + key + send {
@@ -512,11 +612,11 @@ pub type Usage: codec + key + send {
 }
 
 pub fn usage(tx: store.Tx, t: Tables, stream: Stream) -> Result[Usage, Error] {
-    let Some(q) = store.fetch(tx, t.queues, stream) ?=> Store else {
+    let Some(q) = store.fetch(tx, t.streams, stream) ?=> Store else {
         return Error(Invalid)
     }
     Ok(Usage(
-        pending: list.len(q.pending),
+        pending: q.tail - q.settled,
         charged: q.charged,
         history: list.len(q.history),
         retained: q.retained,
@@ -532,7 +632,7 @@ pub fn inbox_bytes(tx: store.Tx, t: Tables, stream: Stream) -> Result[u64, Error
     size(saved)
 }
 
-fn fault(tx: store.Tx, t: Tables, q: Queue) -> Result[Option[Fault], Error] {
+fn fault(tx: store.Tx, t: Tables, q: Sending) -> Result[Option[Fault], Error] {
     let Some(run) = q.run else {
         return Ok(clone(q.blocked))
     }
@@ -557,7 +657,7 @@ pub fn status[A, R, E](
     ticket: Ticket,
     contract: Contract[A, R, E],
 ) -> Result[Status[R, E], Error] {
-    let Some(q) = store.fetch(tx, t.queues, ticket.stream) ?=> Store else {
+    let Some(q) = store.fetch(tx, t.streams, ticket.stream) ?=> Store else {
         return Ok(Unknown)
     }
     if ticket.number == 0 || ticket.number > q.tail {
@@ -578,11 +678,13 @@ pub fn status[A, R, E](
         }
         return Ok(Retired)
     }
-    let index = ticket.number - q.settled - 1
-    if q.pending[index].request.pin.spec != contract.spec {
+    let Some(item) = store.fetch(tx, t.waiting, ticket) ?=> Store else {
+        return Error(Store(NotFound))
+    }
+    if item.request.pin.spec != contract.spec {
         return Error(Conflict)
     }
-    if index != 0 {
+    if ticket.number != q.settled + 1 {
         return Ok(Pending)
     }
     if let Some(raw) = view q.proof {
@@ -607,7 +709,7 @@ pub fn retry(
     ticket: Ticket,
     generation: u64,
 ) -> Result[(), Error] {
-    let Some(take before) = store.fetch(tx, t.queues, ticket.stream) ?=> Store else {
+    let Some(take before) = store.fetch(tx, t.streams, ticket.stream) ?=> Store else {
         return Error(Invalid)
     }
     let mut q = take before
@@ -625,6 +727,6 @@ pub fn retry(
     q.generation = plus(q.generation, 1)?
     q.attempts = 0
     schedule(mut tx, t, target, mut q, AfterCommit)?
-    store.put(mut tx, t.queues, ticket.stream, q) ?=> Store
+    store.put(mut tx, t.streams, ticket.stream, q) ?=> Store
     Ok(())
 }

@@ -165,6 +165,84 @@ fn admission_bytes(mut tx: store.Tx, h: Local) -> Result[(), command.Error] {
     Ok(())
 }
 
+type LocalResult = StaticFn[
+    fn(mut store.Tx, Local, command.Ticket, Result[u64, u64]) -> Result[(), store.Error],
+]
+
+fn first_result(
+    mut tx: store.Tx,
+    h: Local,
+    ticket: command.Ticket,
+    _answer: Result[u64, u64],
+) -> Result[(), store.Error] {
+    store.put(mut tx, h.business, b"first", ticket.number)
+}
+
+fn second_result(
+    mut tx: store.Tx,
+    h: Local,
+    ticket: command.Ticket,
+    _answer: Result[u64, u64],
+) -> Result[(), store.Error] {
+    store.put(mut tx, h.business, b"second", ticket.number)
+}
+
+fn sender_with(h: Local, f: LocalResult, reviewed: Bytes) -> command.Sender[u64, u64, u64] {
+    let binding = result
+        .unwrap(command.bind(digit_contract(), code.describe(digit_handler), b"append"))
+    result
+        .unwrap(command.sender(
+        h.commands,
+        local_target(),
+        limited_stream(),
+        digit_contract(),
+        command.pin(binding),
+        Some(f),
+        reviewed,
+    ))
+}
+
+// Two callbacks wait on one stream: adopting one pin leaves the other command alone.
+fn mixed_pins(mut tx: store.Tx, h: Local) -> Result[(), command.Error] {
+    let trial = store.rollback_writes_on_error(
+        mut tx,
+        scoped fn(mut draft: store.Tx) -> Result[(), command.Error] {
+            let a = sender_with(h, code.describe(first_result), b"1")
+            let b = sender_with(h, code.describe(second_result), b"1")
+            let next = sender_with(h, code.describe(first_result), b"2")
+            let one = command.send(mut draft, a, 7u64)?
+            let two = command.send(mut draft, b, 8u64)?
+            let before = command.usage(draft, h.commands, limited_stream())?
+            let old = option.unwrap(command.waits(draft, next, one)?)
+            let other = option.unwrap(command.waits(draft, b, two)?)
+            faults.require(
+                old.callback_changed && !old.receiver_changed && !other.callback_changed,
+                "wrong pins shown",
+            )
+            let pin = option.unwrap(clone(old.callback))
+            faults.require(command.adopt(mut draft, next, pin)? == 1, "adopted another pin")
+            faults.require(command.adopt(mut draft, next, pin)? == 0, "adopted twice")
+            faults.require(
+                !option.unwrap(command.waits(draft, next, one)?).callback_changed
+                    && command.waits(draft, b, two)? == Some(other),
+                "adoption missed its command or changed another",
+            )
+            faults.require(
+                command.usage(draft, h.commands, limited_stream())? == before,
+                "adoption moved the reservation",
+            )
+            let Error(Invalid) = command.adopt(mut draft, local_sender(h), pin) else {
+                fail("a sender without a callback adopted a command")
+            }
+            Error(Conflict)
+        },
+    )
+    let Error(Conflict) = trial else {
+        fail("the mixed trial did not finish")
+    }
+    Ok(())
+}
+
 fn register_local(mut tx: store.Tx, h: Local) -> Result[(), command.Error] {
     let route = local_route(store.info(mut tx).id.store)
     admission_bytes(mut tx, h)?
@@ -174,6 +252,7 @@ fn register_local(mut tx: store.Tx, h: Local) -> Result[(), command.Error] {
     ) = command.open_sender(mut tx, h.commands, route, local_target(), local_policy(), 2) else {
         fail("two stream quotas")
     }
+    mixed_pins(mut tx, h)?
     let mut changed = local_policy()
     changed.outstanding += 1
     let Error(

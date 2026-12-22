@@ -55,8 +55,7 @@ pkg fn head(settled: u64, tail: u64, number: u64, generation: u64, expected: u64
     generation == expected && settled < tail && number == settled + 1
 }
 
-fn remember(mut q: Queue, raw: Bytes) -> Result[(), store.Error] {
-    let item = list.remove(mut q.pending, 0)
+fn remember(mut q: Sending, item: Item, raw: Bytes) -> Result[(), store.Error] {
     q.charged -= item.reserved
     q.settled += 1
     q.generation = 0
@@ -84,7 +83,7 @@ fn settle[H](
     mut tx: store.Tx,
     t: Tables,
     target: Target,
-    mut q: Queue,
+    mut q: Sending,
     job: Job,
     answer: Answer,
     h: H,
@@ -93,7 +92,9 @@ fn settle[H](
     q.run = None
     let fault: Fault = match answer {
         Done(raw) => {
-            let item = view q.pending[0]
+            let Some(item) = store.fetch(tx, t.waiting, job.ticket)? else {
+                return Error(NotFound)
+            }
             if list.len(raw) > item.request.pin.spec.limits.outcome {
                 return Error(Limit(Value))
             }
@@ -106,12 +107,13 @@ fn settle[H](
             let folded = store.rollback_writes_on_error(
                 mut tx,
                 scoped fn(mut draft: store.Tx) -> Result[(), store.Error] {
-                    let mut next: Queue = clone(q)
-                    remember(mut next, raw)?
+                    let mut next: Sending = clone(q)
+                    remember(mut next, item, raw)?
+                    let _ = store.delete(mut draft, t.waiting, job.ticket)?
                     if next.tail != next.settled {
                         schedule(mut draft, t, target, mut next, AfterCommit) ?=> |_| MigrationFault
                     }
-                    store.put(mut draft, t.queues, job.ticket.stream, next)?
+                    store.put(mut draft, t.streams, job.ticket.stream, next)?
                     let applied = (code.callable(adapter.worker))(mut draft, h, done)?
                     if applied.number != job.ticket.number {
                         return Error(MigrationFault)
@@ -134,7 +136,7 @@ fn settle[H](
             schedule(mut tx, t, target, mut q, At(at)) ?=> |_| MigrationFault
         }
     }
-    store.put(mut tx, t.queues, job.ticket.stream, q)
+    store.put(mut tx, t.streams, job.ticket.stream, q)
 }
 
 fn transition[H](
@@ -150,7 +152,7 @@ fn transition[H](
     }
     let t = (adapter.select)(h)
     let target = (adapter.target)()
-    let Some(take before) = store.fetch(tx, t.queues, job.ticket.stream)? else {
+    let Some(take before) = store.fetch(tx, t.streams, job.ticket.stream)? else {
         return Error(NotFound)
     }
     let mut q = take before
@@ -176,8 +178,11 @@ fn transition[H](
                 return Error(Limit(Value))
             }
             q.attempts = count
-            store.put(mut tx, t.queues, job.ticket.stream, q)?
-            Ok(Send(clone(q.pending[0].request), lookup))
+            store.put(mut tx, t.streams, job.ticket.stream, q)?
+            let Some(item) = store.fetch(tx, t.waiting, job.ticket)? else {
+                return Error(NotFound)
+            }
+            Ok(Send(clone(item.request), lookup))
         },
         Complete(_, answer) => {
             settle(mut tx, t, target, mut q, job, answer, h, adapter)?

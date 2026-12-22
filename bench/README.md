@@ -43,11 +43,12 @@ Every durable commit is one write to a journal opened with `O_DSYNC`, so the flo
 | `bare-trigger` 64 | Schedule 64 Runner steps | 33,404,000 | | | |
 | `fanout` 8 | Stage one message for 8 recipients | 8,435,000 | 2,426 | `bare-put`, 580 | 4.09 (3.77 to 4.66) |
 | `fanout` 64 | Stage one message for 64 recipients | 108,093,000 | | | |
-| `command-send` 16 | Send while the backlog fills to 16 | 1,482,000 | 975 | `bare-put`, 569 | 1.58 (1.40 to 1.88) |
-| `command-send` 128 | Send while the backlog fills to 128 | 4,469,000 | 1,510 | `bare-put`, 629 | 2.40 (2.23 to 2.80) |
-| `command-send` 1024 | Send while the backlog fills to 1,024 | 28,440,000 | 3,867 | `bare-put`, 257 | 11.14 (9.50 to 14.55) |
+| `command-send` 16 | Send while the backlog fills to 16 | 1,071,000 | 1,947 | `bare-put`, 1,045 | 1.82 (1.62 to 2.23) |
+| `command-send` 128 | Send while the backlog fills to 128 | 1,047,000 | 497 | `bare-put`, 218 | 1.92 (1.72 to 2.52) |
+| `command-send` 1024 | Send while the backlog fills to 1,024 | 1,029,000 | 1,407 | `bare-put`, 888 | 1.49 (1.35 to 1.58) |
 
-One row holds a stream's whole backlog, so each send writes all of it again.
+Each waiting command has its own row, so a send costs the same however many wait. The three sizes ran
+at different times on shared disks: compare their ratios, not their times.
 
 `fanout` to one recipient is left out: its two instruction estimates were 2.5 and 2.0 million.
 
@@ -64,6 +65,7 @@ One row holds a stream's whole backlog, so each send writes all of it again.
 |---|---|---:|---:|---|---:|
 | `bare-receive` | A keyed HTTP request bound with Runner alone | 2.7 and 3.1 million | 1,405 | | |
 | `inbox-receive` | The same request bound with `inbox.bind` | 4.2 and 4.9 million | 1,522 | `bare-receive`, 1,405 | 1.02 (0.91 to 1.08) |
+| `command-receive` | A command received and answered by its receiver | 3,718,000 | | | |
 
 Each request opens its own loopback connection, and its answer waits for the disk. The instructions
 include the client, and both estimates are given because they differ.
@@ -72,5 +74,5 @@ include the client, and both estimates are given because they differ.
 
 - An operation called through a running Place with `hirsel call`. Its client can't start on Hirsel
   `f4c046c5` to `73ec8ff05f`.
-- The receiving side of a command, reservations, rollups, and delivery to another Place.
+- Reservations, rollups, and delivery to another Place.
 - `auth`.
