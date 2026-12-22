@@ -13,5 +13,5 @@ printf 'pkg_v1.Workspace(members: ["effect", "inbox", "coordination"])\n' > "$sr
 cat ci/commands/trace.hirsel >> "$src/coordination/command-model.hirsel"
 cd "$src"
 "${HIRSEL:-hirsel}" lock . --offline
-"${HIRSEL:-hirsel}" test coordination --frozen --rerun --test-timeout 300 -j 2 \
+"${HIRSEL:-hirsel}" test coordination --all --frozen --rerun --test-timeout 300 -j 2 \
     --exact hirsel.ai/coordination@1/laws/served_trace --rebind-dir "root=$work"

@@ -2,6 +2,7 @@
 import argparse
 import base64
 import contextlib
+import filecmp
 import http.client
 import http.server
 import itertools
@@ -29,14 +30,17 @@ def run(place, *args):
     return subprocess.check_output(command(place, args), cwd=place, text=True).strip()
 
 
+def runs(pid, image):
+    # The launcher starts the program from a sealed memory copy, so compare contents.
+    return filecmp.cmp(f"/proc/{pid}/exe", image, shallow=False)
+
+
 def stop(child):
     if child.poll() is None:
         pid = child.pid
-        if not (Path(f"/proc/{pid}/exe").samefile(child.image)):
+        if not runs(pid, child.image):
             owned = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
-            pid, = [int(p) for p in owned if Path(f"/proc/{p}/exe").samefile(child.image)]
-        comm = subprocess.check_output(["ps", "-o", "comm=", "-p", str(pid)], text=True).strip()
-        assert comm == "app" and Path(f"/proc/{pid}/exe").samefile(child.image)
+            pid, = [int(p) for p in owned if runs(p, child.image)]
         os.kill(pid, 9)
     child.wait()
 
