@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@de81aaf202f6e4f8bf4fd2fd3b3295b92bf8b273
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@cb2721d8d03a49262cef300103c831ff777bc34f
     with:
       paths: |-
         effect
@@ -32,7 +32,17 @@ jobs:
         auth --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry
         tenants --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry --grant Stdout
       required: |-
+        hirsel.ai/tenants@1/laws/a_fixed_class_refuses_every_open_class_operation
+        hirsel.ai/tenants@1/laws/a_late_answer_for_an_old_epoch_changes_nothing
+        hirsel.ai/tenants@1/laws/a_move_cut_before_its_row_write_settles_once_on_retry
+        hirsel.ai/tenants@1/laws/a_places_narrowed_to_one_tenant_is_denied_the_keys_of_another
+        hirsel.ai/tenants@1/laws/a_prefix_covers_exactly_the_keys_under_its_components
+        hirsel.ai/tenants@1/laws/a_rollout_moves_every_child_but_a_refused_one_and_returns_its_refusal
+        hirsel.ai/tenants@1/laws/an_answer_settles_the_entry_and_epoch_its_key_names
         hirsel.ai/tenants@1/laws/incarnation_answer_traces
+        hirsel.ai/tenants@1/laws/one_repair_round_through_the_steps_registers_exactly_the_wanted_children
+        hirsel.ai/tenants@1/laws/one_round_converges_the_class_to_the_directory
+        hirsel.ai/tenants@1/laws/readd_while_ensure_is_outstanding
         hirsel.ai/inbox@1/laws/keyed_delivery
         hirsel.ai/coordination@1/laws/fanout_publication
         hirsel.ai/coordination@1/laws/generated_commands
@@ -223,7 +233,7 @@ jobs:
           ref: ac3b82934a11fe045881be7056ff4d39f907f2f7
           path: ci-testing
           persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@de81aaf202f6e4f8bf4fd2fd3b3295b92bf8b273
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@cb2721d8d03a49262cef300103c831ff777bc34f
       - run: |
           hirsel run ci-testing/tools/consumer --frozen --dir . -- init source/auth/tests/escape
           hirsel pack source/auth --frozen -o consumer/auth.hpkg > consumer/AUTH.pack
@@ -246,7 +256,7 @@ jobs:
           ref: ac3b82934a11fe045881be7056ff4d39f907f2f7
           path: ci-testing
           persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@de81aaf202f6e4f8bf4fd2fd3b3295b92bf8b273
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@cb2721d8d03a49262cef300103c831ff777bc34f
       - run: |
           hirsel run ci-testing/tools/consumer --frozen --dir . -- init source/auth/tests/reopen
           hirsel run source/ci/prepare --frozen --dir . -- previous
