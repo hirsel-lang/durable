@@ -297,7 +297,16 @@ fn fanout_publication(
     let sink_dir = directory(root)
     let (auth_time, take auth_hand) = provide.clock(0, 1500000)
     let valid = verifier(auth_time)
-    let server = start_receiver(sink_dir, c, r, tasks, net, jwtbind.public_grant(valid), trace_sink)
+    let server = start_receiver(
+        sink_dir,
+        c,
+        r,
+        tasks,
+        net,
+        jwtbind.public_grant(valid),
+        trace_sink,
+        code.describe(receiver_register),
+    )
     let mut db = store.open(tasks, producer_dir, c, r, settings())?
     let h = store.bind_declaration(mut db, Migrate, producer_schema)?
     act(mut db, h, StageNotice)
@@ -397,9 +406,9 @@ fn fanout_publication(
     let reader = store.reader(sink)?
     let snap = store.snapshot(sink)
     require(
-        store.get(reader, snap, rs.effects, b"A")? == Some(1u64)
-            && store.get(reader, snap, rs.effects, b"B")? == Some(1u64)
-            && store.get(reader, snap, rs.effects, b"C")? == None,
+        store.get(reader, snap, rs.effects, effect_key(b"A", b"news"))? == Some(1u64)
+            && store.get(reader, snap, rs.effects, effect_key(b"B", b"news"))? == Some(1u64)
+            && store.get(reader, snap, rs.effects, effect_key(b"C", b"news"))? == None,
         "recipient effects differ from frozen obligations",
     )
     let _ = take auth_hand

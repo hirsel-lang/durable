@@ -36,6 +36,7 @@ jobs:
         hirsel.ai/inbox@1/laws/keyed_delivery
         hirsel.ai/coordination@1/laws/fanout_publication
         hirsel.ai/coordination@1/laws/generated_commands
+        hirsel.ai/coordination@1/laws/generated_deliveries
         hirsel.ai/inbox@1/laws/lost_ack_reopen
         hirsel.ai/effect@1/laws/preview_command_without_grant
         hirsel.ai/effect@1/laws/restored_op_is_inert
@@ -122,6 +123,7 @@ jobs:
         hirsel.ai/inbox@1/laws/keyed_delivery
         hirsel.ai/coordination@1/laws/fanout_publication
         hirsel.ai/coordination@1/laws/generated_commands
+        hirsel.ai/coordination@1/laws/generated_deliveries
         hirsel.ai/inbox@1/laws/lost_ack_reopen
         hirsel.ai/effect@1/laws/preview_command_without_grant
         hirsel.ai/effect@1/laws/restored_op_is_inert

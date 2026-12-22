@@ -47,6 +47,7 @@ fn start_producer(
     )
     let mut entries = runner.triggers.empty_entries()
     result.unwrap(delivery.allow(mut entries, targets()))
+    result.unwrap(runner.triggers.allow(mut entries, deadline_timer()))
     let drive = runner.TriggerConfig(
         entries: take entries,
         author: store.Caller(issuer: 0, subject: b"supervisor"),

@@ -37,7 +37,9 @@ fn authorized(caller: runner.Caller, op: delivery.Operation) -> bool {
             req,
         ) => caller.subject == req.producer
             && (req.target == b"A" || req.target == b"B" || req.target == b"C"),
-        Publish(req) => caller.subject == req.writer && req.key == b"statement",
+        Publish(
+            req,
+        ) => caller.subject == req.writer && (req.key == b"statement" || req.key == b"gate"),
     }
 }
 
@@ -66,12 +68,49 @@ fn effect_count(mut tx: store.Tx, h: ReceiverTables, key: Bytes) -> Result[(), s
     store.put(mut tx, h.effects, key, count + 1)
 }
 
+fn effect_key(target: Bytes, message: Bytes) -> Bytes {
+    let id: (Bytes, Bytes) = (clone(target), clone(message))
+    result.unwrap(delivery.encode_key(id))
+}
+
+fn gate(version: u64, shut: bool) -> delivery.Publication {
+    delivery.Publication(
+        writer: b"checkout",
+        key: b"gate",
+        version,
+        value: if shut {
+            Some(b"shut")
+        } else {
+            None
+        },
+    )
+}
+
+// A receiver whose gate is shut refuses everything except the gate itself.
+fn admit(
+    tx: store.Tx,
+    h: ReceiverTables,
+    proof: inbox.Verified,
+    op: delivery.Operation,
+) -> Result[(), ()] {
+    if let Publish(item) = view op {
+        if item.key == b"gate" {
+            return Ok(())
+        }
+    }
+    match outbox.lookup(tx, h.publications, proof, gate(1, false)) ?=> |_| () {
+        Published(now) if now.value != None => Error(()),
+        _ => Ok(()),
+    }
+}
+
 fn receive(
     mut tx: store.Tx,
     h: ReceiverTables,
     proof: inbox.Verified,
     take req: delivery.Wire,
 ) -> Result[delivery.Proof, ()] {
+    admit(tx, h, proof, req.operation)?
     match req.operation {
         Participant(cmd) => {
             let receipt = coordination.reservation.accept(
@@ -123,7 +162,7 @@ fn receive(
                     if n.target == b"C" {
                         return Ok(Some(b"refused"))
                     }
-                    effect_count(mut t, h, n.target)?
+                    effect_count(mut t, h, effect_key(n.target, n.message))?
                     Ok(None)
                 },
             )
@@ -139,6 +178,7 @@ fn lookup(
     proof: inbox.Verified,
     take req: delivery.Wire,
 ) -> Result[delivery.Proof, ()] {
+    admit(tx, h, proof, req.operation)?
     match req.operation {
         Participant(
             cmd,
@@ -150,7 +190,7 @@ fn lookup(
     }
 }
 
-fn endpoint(op: String, path: String) -> delivery.EndpointPolicy {
+fn endpoint(op: String, path: String, retention_ms: u64, keys_max: u64) -> delivery.EndpointPolicy {
     delivery.EndpointPolicy(
         op: string.from(op),
         path: string.from(path),
@@ -158,27 +198,41 @@ fn endpoint(op: String, path: String) -> delivery.EndpointPolicy {
         arg_max: 262144,
         deadline_ms: 1000,
         steps: runner.DEFAULT_STEPS,
-        retention_ms: 1500,
-        keys_max: 256,
-        principal_keys_max: 256,
+        retention_ms,
+        keys_max,
+        principal_keys_max: keys_max,
         claim_bytes: 524288,
         claim_steps: runner.DEFAULT_STEPS,
     )
 }
 
+type ReceiverPlace = StaticFn[
+    fn(
+        mut runner.Registry[jwtbind.PublicGrant, ReceiverTables],
+    ) -> Result[(), runner.RegisterError],
+]
+
 fn receiver_register(
     mut reg: runner.Registry[jwtbind.PublicGrant, ReceiverTables],
 ) -> Result[(), runner.RegisterError] {
+    receiver_routes(mut reg, 1500, 256)
+}
+
+fn receiver_routes(
+    mut reg: runner.Registry[jwtbind.PublicGrant, ReceiverTables],
+    retention_ms: u64,
+    keys_max: u64,
+) -> Result[(), runner.RegisterError] {
     delivery.bind(
         mut reg,
-        endpoint("receive", "/receive"),
+        endpoint("receive", "/receive", retention_ms, keys_max),
         code.describe(claim),
         code.describe(verify),
         code.describe(receive),
     )?
     delivery.bind(
         mut reg,
-        endpoint("lookup", "/lookup"),
+        endpoint("lookup", "/lookup", retention_ms, keys_max),
         code.describe(claim),
         code.describe(verify),
         code.describe(lookup),
@@ -307,6 +361,7 @@ fn start_receiver(
     n: Net,
     g: jwtbind.PublicGrant,
     trace_sink: Telemetry,
+    place: ReceiverPlace,
 ) -> Server waits {
     let grants: runner.Grants[
         jwtbind.PublicGrant,
@@ -361,7 +416,7 @@ fn start_receiver(
         backing: runner.disk_backing(dir),
         sizes: take sizes,
         selection: Reopen,
-        place: code.describe(receiver_register),
+        place,
         n_place: 4194304,
         schema: code.describe(receiver_schema),
         session: runner.wire_defaults(262144u64, std.http_origin.native_origin()),
@@ -423,6 +478,50 @@ fn post(
     key: Bytes,
     op: delivery.Operation,
 ) -> Reply waits {
+    let mut text = string.new()
+    let mut scratch: Bytes = list.new()
+    let wire = delivery.Wire(operation: clone(op))
+    result
+        .unwrap(std.json.push_typed(
+        mut text,
+        (result.unwrap(std.json.typed()) : std.json.Format[delivery.Wire]),
+        wire,
+        mut scratch,
+    ))
+    let Answer(
+        status,
+        replayed,
+        body: take raw,
+    ) = post_raw(n, c, addr, path, token, key, string.into_bytes(take text))
+    let detail: Bytes = if status == 200 {
+        list.new()
+    } else {
+        clone(raw)
+    }
+    let proof: Option[delivery.Proof] = if status == 200 {
+        Some(result
+            .unwrap(std.json.decode_typed(result.unwrap(std.json.typed()), take raw, 262144)))
+    } else {
+        None
+    }
+    Reply(status, proof: take proof, replayed, detail: take detail)
+}
+
+type Answer {
+    status: u16,
+    replayed: bool,
+    body: Bytes
+}
+
+fn post_raw(
+    n: Net,
+    c: Clock,
+    addr: Addr,
+    path: String,
+    token: String,
+    key: Bytes,
+    body: Bytes,
+) -> Answer waits {
     let mut headers: List[std.http_client.Header] = list.new()
     result.unwrap(std.http_client.idempotency_key(mut headers, key))
     list.push(
@@ -438,17 +537,6 @@ fn post(
             value: Public(string.into_bytes(take bearer)),
         ),
     )
-    let mut text = string.new()
-    let mut scratch: Bytes = list.new()
-    let wire = delivery.Wire(operation: clone(op))
-    result
-        .unwrap(std.json.push_typed(
-        mut text,
-        (result.unwrap(std.json.typed()) : std.json.Format[delivery.Wire]),
-        wire,
-        mut scratch,
-    ))
-    let body = string.into_bytes(take text)
     let req = std.http_client.Request(
         method: "POST",
         target: string.from(path),
@@ -489,18 +577,7 @@ fn post(
     }
     let mut raw: Bytes = list.with_capacity(16384)
     while result.unwrap(std.http_client.read(mut client, mut raw)) != 0 {}
-    let detail: Bytes = if status == 200 {
-        list.new()
-    } else {
-        clone(raw)
-    }
-    let proof: Option[delivery.Proof] = if status == 200 {
-        Some(result
-            .unwrap(std.json.decode_typed(result.unwrap(std.json.typed()), take raw, 262144)))
-    } else {
-        None
-    }
-    Reply(status, proof: take proof, replayed, detail: take detail)
+    Answer(status, replayed, body: take raw)
 }
 
 fn reservation_op(id: u64, phase: reservation.Phase) -> delivery.Operation {
@@ -560,7 +637,16 @@ fn participant_persistence(
     let (auth_time, take auth_hand) = provide.clock(0, 1500000)
     let verifier_state = verifier(auth_time)
     let g = jwtbind.public_grant(verifier_state)
-    let first = start_receiver(dir, c, r, tasks, net, g, trace_sink)
+    let first = start_receiver(
+        dir,
+        c,
+        r,
+        tasks,
+        net,
+        g,
+        trace_sink,
+        code.describe(receiver_register),
+    )
     let prepare = reservation_op(1, Reserve)
     let identity = jwtbind.verify_public(g, string.as_bytes(SESSION_ONE))
     let Ok(person) = identity else {
@@ -608,7 +694,16 @@ fn participant_persistence(
     phase_result(voided, Released(Deadline))
     stop_receiver(take first)
     host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 1501))
-    let second = start_receiver(dir, c, r, tasks, net, g, trace_sink)
+    let second = start_receiver(
+        dir,
+        c,
+        r,
+        tasks,
+        net,
+        g,
+        trace_sink,
+        code.describe(receiver_register),
+    )
     let replay = post(net, c, second.addr, "/receive", SESSION_TWO, b"prepare", prepare)
     require(
         !replay.replayed && replay.proof == Some((clone(held) : delivery.Proof)),

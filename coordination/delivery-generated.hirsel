@@ -1,0 +1,665 @@
+type Cancelling: send = Keep | AtOnce | Later
+
+type Errand: send = Tell(u64) | Say(Option[u64]) | Buy(Cancelling)
+
+type Chore: send {
+    errand: Errand,
+    abort: bool
+}
+
+type DeliveryBatch: send {
+    tasks: List[Chore],
+    ending: Ending,
+    receiver: Ending
+}
+
+type DeliveryCase: send {
+    batches: List[DeliveryBatch],
+    faults: List[PeerFault]
+}
+
+fn pick_errand(mut s: std.prop.Source) -> Chore {
+    let errand: Errand = match std.prop.below(mut s, 3) {
+        0 => Tell(1 + std.prop.below(mut s, 7)),
+        1 => {
+            let value = std.prop.below(mut s, 5)
+            Say(
+                if value == 0 {
+                    None
+                } else {
+                    Some(value)
+                },
+            )
+        },
+        _ => Buy(
+            match std.prop.below(mut s, 3) {
+                0 => Keep,
+                1 => AtOnce,
+                _ => Later,
+            },
+        ),
+    }
+    Chore(errand: take errand, abort: std.prop.weighted(mut s, 1, 8))
+}
+
+fn pick_delivery_batch(mut s: std.prop.Source) -> DeliveryBatch {
+    let ending = pick_ending(mut s)
+    let receiver = pick_ending(mut s)
+    let mut tasks: List[Chore] = list.new()
+    for _i in 0u64 .. 1 + std.prop.below(mut s, 3) {
+        list.push(mut tasks, std.prop.span(mut s, 2, pick_errand))
+    }
+    DeliveryBatch(tasks: take tasks, ending: take ending, receiver: take receiver)
+}
+
+fn show_deliveries(value: DeliveryCase, mut out: String) {
+    for batch in value.batches {
+        string.push(mut out, "[")
+        for item in batch.tasks {
+            match item.errand {
+                Tell(mask) => string.push(mut out, " tell \(mask)"),
+                Say(None) => string.push(mut out, " erase"),
+                Say(Some(n)) => string.push(mut out, " say \(n)"),
+                Buy(Keep) => string.push(mut out, " buy"),
+                Buy(AtOnce) => string.push(mut out, " buy-cancelled"),
+                Buy(Later) => string.push(mut out, " buy-cancel-later"),
+            }
+            if item.abort {
+                string.push(mut out, " abort")
+            }
+        }
+        string.push(
+            mut out, " ] \(ending_name(batch.ending)) receiver \(ending_name(batch.receiver)) ",
+        )
+    }
+    show_faults(value.faults, mut out)
+}
+
+fn delivery_cases() -> std.prop.Gen[DeliveryCase] {
+    std.prop.make(
+        fn(mut s: std.prop.Source) -> DeliveryCase {
+            let mut batches: List[DeliveryBatch] = list.new()
+            for _i in 0u64 .. 1 + std.prop.below(mut s, 3) {
+                list.push(mut batches, std.prop.span(mut s, 1, pick_delivery_batch))
+            }
+            DeliveryCase(batches: take batches, faults: pick_faults(mut s))
+        },
+        show_deliveries,
+    )
+}
+
+fn patient_register(
+    mut reg: runner.Registry[jwtbind.PublicGrant, ReceiverTables],
+) -> Result[(), runner.RegisterError] {
+    receiver_routes(mut reg, 3600000, 4096)
+}
+
+type RealReceiver: send {
+    net: Net,
+    clock: Clock,
+    addr: Addr,
+    gate: u64
+}
+
+fn turn_gate(mut peer: RealReceiver, shut: bool) waits {
+    peer.gate += 1
+    let mark: (Bytes, u64) = (b"gate", peer.gate)
+    let reply = post(
+        peer.net,
+        peer.clock,
+        peer.addr,
+        "/receive",
+        SESSION_ONE,
+        encoded(mark),
+        Publish(gate(peer.gate, shut)),
+    )
+    require(reply.status == 200, "the gate did not turn")
+}
+
+// Passes a request to the real receiver Place. A refusing receiver recovers
+// before the reply leaves, but keeps the refusal under that request's key.
+fn forward(
+    mut peer: RealReceiver,
+    head: Bytes,
+    body: Bytes,
+    fault: PeerFault,
+    _notes: Sender[Note],
+) -> (u64, Bytes) waits {
+    let text = result.unwrap(string.from_utf8(clone(head)))
+    let mut lower = string.new()
+    std.string.push_lower(mut lower, text)
+    let mark = "idempotency-key: \""
+    let from = option.unwrap(std.string.find(lower, 0, mark)) + string.byte_len(mark)
+    let to = option.unwrap(std.string.find(lower, from, "\""))
+    let mut key: Bytes = list.new()
+    require(
+        std.hex.decode(mut key, list.slice(string.as_bytes(lower), from, to)),
+        "the producer sent a malformed key",
+    )
+    let path = if std.string.starts_with(text, "POST /lookup ") {
+        "/lookup"
+    } else {
+        "/receive"
+    }
+    let refuses = match fault {
+        Busy => true,
+        Retired => true,
+        _ => false,
+    }
+    if refuses {
+        turn_gate(mut peer, true)
+    }
+    let first = post_raw(peer.net, peer.clock, peer.addr, path, SESSION_TWO, key, body)
+    if refuses {
+        turn_gate(mut peer, false)
+        if !first.replayed {
+            require(first.status == 409, "a shut receiver accepted a request")
+            let again = post_raw(peer.net, peer.clock, peer.addr, path, SESSION_TWO, key, body)
+            require(
+                again.status == 409 && again.replayed,
+                "the recovered receiver did not replay its refusal",
+            )
+        }
+    }
+    ((int.widen(first.status) : u64), clone(first.body))
+}
+
+fn real_peer(take job: FaultPeer[RealReceiver]) -> PeerEnd[RealReceiver] waits {
+    pump(take job, forward)
+}
+
+type Owed: send {
+    messages: List[u64],
+    values: List[Option[u64]],
+    orders: List[Cancelling],
+    expires: u64
+}
+
+// The receiver refuses every notice for C.
+fn target_name(index: u64) -> Bytes {
+    match index {
+        0 => b"A",
+        1 => b"B",
+        _ => b"C",
+    }
+}
+
+fn has(mask: u64, target: u64) -> bool {
+    (mask >> target) & 1 == 1
+}
+
+fn message_id(index: u64) -> Bytes {
+    encoded(index + 1)
+}
+
+fn told(index: u64, mask: u64) -> fanout.Message {
+    let mut items: List[fanout.Target] = list.new()
+    for t in 0u64 .. 3 {
+        if has(mask, t) {
+            list.push(mut items, notice_target(target_name(t)))
+        }
+    }
+    fanout.Message(
+        producer: b"checkout",
+        id: message_id(index),
+        targets: take items,
+        payload: encoded(mask),
+        budget: fanout.Budget(attempts: 3, elapsed_ms: 3600000, backoff_ms: 2),
+    )
+}
+
+fn said(value: Option[u64]) -> Option[Bytes] {
+    match value {
+        Some(n) => Some(encoded(n)),
+        None => None,
+    }
+}
+
+fn run_errand(
+    mut tx: store.Tx,
+    h: Producer,
+    owed: Owed,
+    errand: Errand,
+) -> Result[(), delivery.Error] {
+    match errand {
+        Tell(
+            mask,
+        ) => fanout.stage(
+            mut tx,
+            h.messages,
+            h.workers,
+            targets(),
+            told(list.len(owed.messages), mask),
+            3,
+        ),
+        Say(value) => {
+            let mut route = publish_route()
+            route.backoff_ms = 2
+            let version = outbox.stage(
+                mut tx,
+                h.publications,
+                h.workers,
+                targets(),
+                b"checkout",
+                b"statement",
+                said(value),
+                route,
+            )?
+            require(version == list.len(owed.values) + 1, "a publication skipped a version")
+            Ok(())
+        },
+        Buy(cancelling) => {
+            let id = list.len(owed.orders) + 1
+            let _ = submit(mut tx, h, split_plan(id, owed.expires))?
+            if let AtOnce = cancelling {
+                coordination.reservation.cancel(
+                    mut tx,
+                    h.orders,
+                    h.workers,
+                    targets(),
+                    buyer(),
+                    order_id(id),
+                )?
+            }
+            Ok(())
+        },
+    }
+}
+
+fn run_errands(
+    mut tx: store.Tx,
+    env: (Producer, Owed, List[Chore]),
+) -> Result[Owed, delivery.Error] {
+    let mut owed: Owed = clone(env.1)
+    for item in env.2 {
+        let done = store.rollback_writes_on_error(
+            mut tx,
+            scoped fn(mut draft: store.Tx) -> Result[(), delivery.Error] {
+                run_errand(mut draft, env.0, owed, item.errand)?
+                if item.abort {
+                    return Error(Exhausted)
+                }
+                Ok(())
+            },
+        )
+        if item.abort {
+            if let Error(Exhausted) = done {
+                continue
+            }
+        }
+        (take done)?
+        match item.errand {
+            Tell(mask) => list.push(mut owed.messages, mask),
+            Say(value) => list.push(mut owed.values, value),
+            Buy(cancelling) => list.push(mut owed.orders, clone(cancelling)),
+        }
+    }
+    Ok(take owed)
+}
+
+// What the receiver's own Store holds: effects per message and target, and the
+// row of every reservation leg.
+type Held: send {
+    effects: List[u64],
+    legs: List[Option[reservation.Row]],
+    account: Option[reservation.Account]
+}
+
+fn held(tx: store.Tx, env: (ReceiverTables, Owed)) -> Result[Held, store.Error] {
+    let mut effects: List[u64] = list.new()
+    for i in 0u64 .. list.len(env.1.messages) {
+        for t in 0u64 .. 3 {
+            let count = store.fetch(tx, env.0.effects, effect_key(target_name(t), message_id(i)))?
+            list.push(
+                mut effects,
+                match count {
+                    Some(n) => n,
+                    None => 0,
+                },
+            )
+        }
+    }
+    let mut legs: List[Option[reservation.Row]] = list.new()
+    for i in 0u64 .. list.len(env.1.orders) {
+        for leg in split_plan(i + 1, env.1.expires).legs {
+            list.push(mut legs, coordination.reservation.status(tx, env.0.reservations, leg.id)?)
+        }
+    }
+    Ok(Held(
+        effects: take effects,
+        legs: take legs,
+        account: store.fetch(tx, env.0.accounts, b"cash")?,
+    ))
+}
+
+// Compares every obligation with the receiver's own records, then redrives dead
+// letters and cancels late. Returns what is still open.
+fn audit_deliveries(
+    mut tx: store.Tx,
+    env: (Producer, Owed, Held),
+) -> Result[Option[String], delivery.Error] {
+    let h = view env.0
+    let owed = view env.1
+    let far = view env.2
+    let mut open: Option[String] = None
+    for i in 0u64 .. list.len(owed.messages) {
+        for t in 0u64 .. 3 {
+            let count = far.effects[i * 3 + t]
+            let id = message_id(i)
+            let saved = fanout.target_status(tx, h.workers, b"checkout", id, target_name(t))
+                ?=> Store
+            let Some(row) = saved else {
+                require(!has(owed.messages[i], t) && count == 0, "an obligation disappeared")
+                continue
+            }
+            require(has(owed.messages[i], t), "an aborted message left an obligation")
+            require(count <= 1, "a notice took effect twice")
+            match row.disposition {
+                Open => {
+                    open = Some("a notice")
+                },
+                Confirmed(_) => require(count == 1 && t != 2, "a confirmed notice had no effect"),
+                Dead(Refused(..)) => {
+                    require(count == 0 && t == 2, "a refused notice took effect")
+                },
+                Dead(NoProof) => {
+                    open = Some("a dead letter")
+                    let _ = fanout.redrive(
+                        mut tx,
+                        h.workers,
+                        targets(),
+                        b"checkout",
+                        id,
+                        target_name(t),
+                        row.job.generation,
+                        store.Caller(issuer: 9, subject: b"checkout"),
+                        fn(c: runner.Caller, who: Bytes) -> bool {
+                            c.subject == who
+                        },
+                    )?
+                },
+                _ => fail("a notice ended in an impossible state"),
+            }
+        }
+    }
+    let sayings = list.len(owed.values)
+    match outbox.state(tx, h.publications, b"checkout", b"statement") ?=> Store {
+        None => require(sayings == 0, "a publication disappeared"),
+        Some(state) => {
+            require(
+                state.latest.version == sayings
+                    && state.latest.value == said(owed.values[sayings - 1]),
+                "the producer holds another publication",
+            )
+            if let Some(_) = state.drain {
+                open = Some("a publication")
+            }
+        },
+    }
+    let mut busy = false
+    for i in 0u64 .. list.len(owed.orders) {
+        let id = order_id(i + 1)
+        let Some(state) = coordination.reservation.checkout(tx, h.orders, id) ?=> Store else {
+            fail("an order disappeared")
+        }
+        if !reservation.order.complete(state.order) {
+            busy = true
+            if let Later = owed.orders[i] {
+                coordination.reservation.cancel(
+                    mut tx,
+                    h.orders,
+                    h.workers,
+                    targets(),
+                    buyer(),
+                    id,
+                )?
+            }
+            continue
+        }
+        let commits = state.order.decision == (CommitDecided : reservation.Decision)
+        if let AtOnce = owed.orders[i] {
+            require(!commits, "a cancelled order committed")
+        }
+        for leg in 0u64 .. 3 {
+            let Some(row) = view far.legs[i * 3 + leg] else {
+                fail("the receiver lost a finished leg")
+            }
+            require(
+                row.terminal_receipt == state.order.progress[leg].terminal_receipt,
+                "the receiver and coordinator hold different endings",
+            )
+            let posted = option.unwrap(clone(row.terminal_receipt)).outcome
+                == (Posted : reservation.Outcome)
+            require(posted == commits, "an order ended with mixed legs")
+        }
+    }
+    if busy {
+        open = Some("an order")
+    } else if list.len(owed.orders) > 0 {
+        let cash = option.unwrap(clone(far.account))
+        require(
+            cash.available == 10 && cash.pending_debits == 0 && cash.pending_credits == 0,
+            "finished orders moved the balance or kept a hold",
+        )
+    }
+    Ok(take open)
+}
+
+fn count_asked(mut asked: u64, note: Note) -> Result[(), String] {
+    match note {
+        Asked => {
+            asked += 1
+        },
+        Broken(reason) => return Error(string.from(reason)),
+        _ => (),
+    }
+    Ok(())
+}
+
+fn end_disk(take mount: Task[std.sim.fs.Fs], ending: Ending, seed: u64) -> std.sim.fs.Fs waits {
+    match ending {
+        PowerCut => result.unwrap(std.sim.fs.power_cut(take mount, std.sim.world.plan(seed))),
+        _ => result.unwrap(task.join(take mount)),
+    }
+}
+
+fn delivery_case(
+    take input: std.prop.Case[DeliveryCase, CommandWorld],
+) -> Result[(), String] waits {
+    let w = input.context
+    let tasks = input.tasks
+    let (notes, seen): (Sender[Note], Receiver[Note]) = channel.new(4096)
+    let (auth_time, take auth_hand) = provide.clock(0, 1500000)
+    let valid = verifier(auth_time)
+    let mut line = PeerLine(turn: 0, late: None)
+    let mut gates = 0u64
+    let mut asked = 0u64
+    let mut owed = Owed(
+        messages: list.new(),
+        values: list.new(),
+        orders: list.new(),
+        expires: host.wall_ms(w.clock) + 3600000,
+    )
+    let mut near = std.sim.fs.new()
+    let mut far = std.sim.fs.new()
+    let mut round = 0u64
+    let batches = list.len(input.value.batches)
+    loop {
+        let mode: store.Mode = if round == 0 {
+            Migrate
+        } else {
+            Open
+        }
+        let (
+            far_dir,
+            far_mount,
+        ) = std.sim.fs.mount(tasks, w.clock, take far, 262144, bytes 33554432)
+        let mut sink = result.unwrap(store.open(tasks, far_dir, w.clock, w.random, settings()))
+        let rows = result.unwrap(store.bind_declaration(mut sink, mode, receiver_schema))
+        let looked = result
+            .unwrap(store.look(
+            result.unwrap(store.reader(sink)),
+            store.snapshot(sink),
+            None,
+            ((clone(rows) : ReceiverTables), (clone(owed) : Owed)),
+            held,
+        ))
+        let Seen(store.Seen(value: Ok(take facts), ..)) = take looked else {
+            fail("the receiver's Store did not open")
+        }
+        result.unwrap(store.close(take sink))
+        let (dir, mount) = std.sim.fs.mount(tasks, w.clock, take near, 262144, bytes 33554432)
+        let mut db = result.unwrap(store.open(tasks, dir, w.clock, w.random, settings()))
+        let h = result.unwrap(store.bind_declaration(mut db, mode, producer_schema))
+        let checked = store.run(
+            mut db,
+            None,
+            ((clone(h) : Producer), (clone(owed) : Owed), take facts),
+            audit_deliveries,
+        )
+        let mut open = committed(mut db, take checked)
+        if round < batches {
+            let work: List[Chore] = clone(input.value.batches[round].tasks)
+            let change = store.run(
+                mut db,
+                None,
+                ((clone(h) : Producer), (clone(owed) : Owed), take work),
+                run_errands,
+            )
+            owed = committed(mut db, take change)
+            open = Some("new work")
+        }
+        result.unwrap(store.close(take db))
+        if round > batches + 40 {
+            return Error(
+                "after \(asked) requests the producer still owes \(option.unwrap_or(take open, "nothing"))",
+            )
+        }
+        let server = start_receiver(
+            far_dir,
+            w.clock,
+            w.random,
+            tasks,
+            w.net,
+            jwtbind.public_grant(valid),
+            w.telemetry,
+            code.describe(patient_register),
+        )
+        if round >= batches && open == None {
+            let sayings = list.len(owed.values)
+            if sayings > 0 {
+                let last = delivery.Publication(
+                    writer: b"checkout",
+                    key: b"statement",
+                    version: sayings,
+                    value: said(owed.values[sayings - 1]),
+                )
+                let sink_now = post(
+                    w.net,
+                    w.clock,
+                    server.addr,
+                    "/lookup",
+                    SESSION_ONE,
+                    b"final",
+                    Publish(clone(last)),
+                )
+                require(
+                    sink_now.proof == Some(Published(take last)),
+                    "the receiver holds another publication",
+                )
+            }
+            stop_receiver(take server)
+            drop(take dir)
+            drop(take far_dir)
+            let _ = result.unwrap(task.join(take mount))
+            let _ = result.unwrap(task.join(take far_mount))
+            break
+        }
+        let (ending, receiver): (Ending, Ending) = if round < batches {
+            (clone(input.value.batches[round].ending), clone(input.value.batches[round].receiver))
+        } else {
+            (Stop, Stop)
+        }
+        let (outside, port) = provide.net(bytes 65536)
+        let (resume, resumed): (Sender[()], Receiver[()]) = channel.new(1)
+        let peer = task.spawn(
+            tasks,
+            bytes 8388608,
+            FaultPeer(
+                port: take port,
+                notes: channel.sender(notes),
+                resume: take resumed,
+                faults: clone(input.value.faults),
+                line: take line,
+                state: RealReceiver(net: w.net, clock: w.clock, addr: server.addr, gate: gates),
+            ),
+            real_peer,
+        )
+        let ProducerHostRun(
+            stop: take stop,
+            finished: take finished,
+            run: take run,
+        ) = start_producer(dir, w.clock, w.random, tasks, w.net, outside, w.telemetry)
+        drop(take finished)
+        serve_round(
+            w.clock,
+            take stop,
+            take run,
+            seen,
+            take resume,
+            ending,
+            open != None,
+            mut asked,
+            count_asked,
+        )?
+        drop(take dir)
+        hang_up(outside)
+        let PeerEnd(line: take next, state: take after) = result.unwrap(task.join(take peer))
+        while let Ok(take note) = channel.try_receive(seen) {
+            count_asked(mut asked, note)?
+        }
+        line = take next
+        gates = after.gate
+        match receiver {
+            Stop => stop_receiver(take server),
+            _ => {
+                let Server(head: take running, ..) = take server
+                let mut head = take running
+                task.cancel(mut head)
+                let _ = task.join(take head)
+            },
+        }
+        drop(take far_dir)
+        near = end_disk(take mount, ending, input.world_seed + round * 2)
+        far = end_disk(take far_mount, receiver, input.world_seed + round * 2 + 1)
+        round += 1
+    }
+    let _ = take auth_hand
+    Ok(())
+}
+
+/// bug: a receiver that refused and recovered never accepts the resend, or accepts it twice; an acknowledged effect is lost, repeated or left half done.
+/// oracle: the accepted errands, against the effects, reservation rows and balance in the real receiver's own Store.
+@test
+fn generated_deliveries(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let mut cfg = std.prop.config()
+    cfg.seed = 4127
+    cfg.cases = 24
+    cfg.max_shrinks = 40
+    cfg.case_bytes = 1073741824
+    // Both Places reserve every nested step bound from this one.
+    cfg.case_steps = 1 << 44
+    std.prop.check_tasks(
+        tasks,
+        CommandWorld(clock: c, random: r, net: n, telemetry: trace_sink),
+        cfg,
+        delivery_cases(),
+        delivery_case,
+    )
+}

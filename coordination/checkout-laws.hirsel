@@ -37,6 +37,10 @@ fn buyer() -> runner.Caller {
     store.Caller(issuer: 9, subject: b"buyer")
 }
 
+fn deadline_timer() -> runner.triggers.Entry[coordination.reservation.OrderId] {
+    result.unwrap(runner.triggers.transact(code.describe(expiration)))
+}
+
 fn submit(
     mut tx: store.Tx,
     h: Producer,
@@ -47,7 +51,7 @@ fn submit(
         mut routes,
         reservation.order.Route(participant: b"merchant", resource_key: b"cash", unit: b"USD"),
     )
-    let timer = result.unwrap(runner.triggers.transact(code.describe(expiration)))
+    let timer = deadline_timer()
     let mut entries = runner.triggers.empty_entries()
     runner.triggers.allow(mut entries, timer) ?=> Trigger
     coordination.reservation.submit(
@@ -258,7 +262,16 @@ fn checkout_persistence(
     let (auth_time, take auth_hand) = provide.clock(0, 1500000)
     let valid = verifier(auth_time)
     let g = jwtbind.public_grant(valid)
-    let server = start_receiver(receiver, c, r, tasks, net, g, trace_sink)
+    let server = start_receiver(
+        receiver,
+        c,
+        r,
+        tasks,
+        net,
+        g,
+        trace_sink,
+        code.describe(receiver_register),
+    )
     let epoch = host.wall_ms(c)
     let (time, take hand) = provide.clock(0, epoch)
     let mut ticks = take hand

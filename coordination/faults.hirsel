@@ -1,0 +1,306 @@
+// Faults and process endings shared by the generated laws, and the network peer
+// that applies them between a real producer and a receiver.
+type PeerFault: send = Deliver | LoseReply | LoseRequest | Busy | Retired | Late | Cut(bool)
+
+type Ending: send = Stop | Kill | PowerCut
+
+fn pick_ending(mut s: std.prop.Source) -> Ending {
+    match std.prop.below(mut s, 3) {
+        0 => Stop,
+        1 => Kill,
+        _ => PowerCut,
+    }
+}
+
+fn ending_name(ending: Ending) -> String {
+    string.from(
+        match ending {
+            Stop => "stop",
+            Kill => "kill",
+            PowerCut => "power-cut",
+        },
+    )
+}
+
+fn pick_fault(mut s: std.prop.Source) -> PeerFault {
+    match std.prop.below(mut s, 10) {
+        0 => Deliver,
+        1 => LoseReply,
+        2 => LoseRequest,
+        3 => Busy,
+        4 => Retired,
+        5 => Late,
+        6 => Cut(true),
+        7 => Cut(false),
+        _ => Deliver,
+    }
+}
+
+fn pick_faults(mut s: std.prop.Source) -> List[PeerFault] {
+    let mut faults: List[PeerFault] = list.new()
+    for _i in 0u64 .. std.prop.below(mut s, 12) {
+        list.push(mut faults, std.prop.span(mut s, 3, pick_fault))
+    }
+    take faults
+}
+
+fn show_faults(faults: List[PeerFault], mut out: String) {
+    string.push(mut out, "faults:")
+    for fault in faults {
+        string.push(
+            mut out,
+            match fault {
+                Deliver => " deliver",
+                LoseReply => " lose-reply",
+                LoseRequest => " lose-request",
+                Busy => " busy",
+                Retired => " retired",
+                Late => " late",
+                Cut(true) => " cut-after",
+                Cut(false) => " cut-before",
+            },
+        )
+    }
+}
+
+type Note: send = Asked | Replied | Ran(bool) | Applied(u64, u64) | Killed | Broken(String)
+
+type PeerLine: send {
+    turn: u64,
+    late: Option[(Bytes, Bytes)]
+}
+
+type FaultPeer[S: send]: send {
+    port: Served[NetOp],
+    notes: Sender[Note],
+    resume: Receiver[()],
+    faults: List[PeerFault],
+    line: PeerLine,
+    state: S
+}
+
+type PeerEnd[S: send]: send {
+    line: PeerLine,
+    state: S
+}
+
+type Talk: send {
+    head: Bytes,
+    body: Bytes,
+    response: Option[Bytes],
+    offset: u64
+}
+
+fn http_answer(status: u64, body: Bytes) -> Bytes {
+    let mut head = string.from("HTTP/1.1 ")
+    string.push(mut head, "\(status)")
+    string.push(
+        mut head,
+        " Answer\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ",
+    )
+    string.push(mut head, "\(list.len(body))")
+    string.push(mut head, "\r\n\r\n")
+    let mut out = string.into_bytes(take head)
+    list.append(mut out, body)
+    take out
+}
+
+// Serves one round. The port ends once every task in the run waits, which joining
+// the round's disk brings about. A live Place never lets that happen, so a case
+// that runs one calls `hang_up`. The receiver's state goes on to the next round.
+fn pump[S: send](
+    take job: FaultPeer[S],
+    answer: fn(mut S, Bytes, Bytes, PeerFault, Sender[Note]) -> (u64, Bytes) waits,
+) -> PeerEnd[S] waits {
+    let FaultPeer(
+        port: take incoming,
+        notes: take notes,
+        resume: take resume,
+        faults: take faults,
+        line: take before,
+        state: take receiver,
+    ) = take job
+    let mut port = take incoming
+    let mut line = take before
+    let mut state = take receiver
+    let mut talks: Map[u64, Talk] = map.new()
+    let mut sockets = 8u64
+    while let Some(take call) = provide.next(mut port) {
+        let mut request = take call
+        let reply: NetReply = match provide.net_op(request) {
+            Resolve(..) => {
+                let mut ip: Bytes = list.with_capacity(17)
+                list.fill(mut ip, 13, 0u8)
+                list.append(mut ip, b"\x7f\x00\x00\x01")
+                let _ = provide.fill(mut port, mut request, ip)
+                Count(1)
+            },
+            Connect(addr, ..) => {
+                sockets += 1
+                map.insert(
+                    mut talks,
+                    sockets,
+                    Talk(
+                        head: list.with_capacity(8192),
+                        body: list.with_capacity(65536),
+                        response: None,
+                        offset: 0,
+                    ),
+                )
+                Socket(sockets, addr)
+            },
+            Handshake(system, ..) => {
+                let negotiated = if system {
+                    b"\x00\x01\x04\x03\x1d\x00\x02\x13\x01\x00"
+                } else {
+                    b"\x00\x01\x04\x03\x1d\x00\x02\x13\x02\x00"
+                }
+                assert(provide.fill(mut port, mut request, negotiated) == list.len(negotiated))
+                Secured(Handshake(protocol: Some(0), peer: (0, 0, 0, 0)))
+            },
+            SendSecret(socket: id, secrets: 1, ..) => {
+                let mut talk = option.unwrap(map.remove(mut talks, id))
+                provide.payload(request, 1, mut talk.head)
+                map.insert(mut talks, id, take talk)
+                Done
+            },
+            Send(socket: id, prefix: prefix, tail: tail) => {
+                let mut talk = option.unwrap(map.remove(mut talks, id))
+                provide.payload(request, 1, mut talk.body)
+                provide.payload(request, 2, mut talk.body)
+                map.insert(mut talks, id, take talk)
+                Count(prefix + tail)
+            },
+            Recv(socket: id, room: room, max: limit) => {
+                let mut talk = option.unwrap(map.remove(mut talks, id))
+                if let None = talk.response {
+                    let fault: PeerFault = if line.turn < list.len(faults) {
+                        clone(faults[line.turn])
+                    } else {
+                        Deliver
+                    }
+                    line.turn += 1
+                    result.unwrap(channel.send(notes, Asked))
+                    let held = replace(mut line.late, None)
+                    let runs = match fault {
+                        LoseRequest => false,
+                        Late => false,
+                        Cut(executed) => executed,
+                        _ => true,
+                    }
+                    let mut data: Bytes = list.new()
+                    if runs {
+                        let (status, body) = answer(mut state, talk.head, talk.body, fault, notes)
+                        data = http_answer(status, body)
+                    }
+                    if let Some((old_head, old_body)) = view held {
+                        let _ = answer(mut state, old_head, old_body, Deliver, notes)
+                    }
+                    match fault {
+                        LoseReply => list.clear(mut data),
+                        Late => {
+                            line
+                                .late = Some((
+                                (clone(talk.head) : Bytes),
+                                (clone(talk.body) : Bytes),
+                            ))
+                        },
+                        Cut(_) => {
+                            list.clear(mut data)
+                            result.unwrap(channel.send(notes, Killed))
+                            let _ = channel.receive(resume)
+                        },
+                        _ => (),
+                    }
+                    talk.response = Some(take data)
+                    result.unwrap(channel.send(notes, Replied))
+                }
+                let mut n = 0u64
+                if let Some(data) = view talk.response {
+                    let end = talk.offset
+                        + order.min(list.len(data) - talk.offset, order.min(room, limit))
+                    n = provide.fill(mut port, mut request, list.slice(data, talk.offset, end))
+                }
+                talk.offset = talk.offset + n
+                map.insert(mut talks, id, take talk)
+                Count(n)
+            },
+            Released(id: id, ..) => {
+                let mut finished = false
+                if let Some(talk) = map.get(talks, id) {
+                    finished = talk.response != None
+                }
+                if finished {
+                    let _ = map.remove(mut talks, id)
+                }
+                Done
+            },
+            Listen(..) => break,
+            _ => fail("unexpected peer operation"),
+        }
+        let _ = provide.reply(mut port, take request, provide.net_reply(reply))
+    }
+    PeerEnd(line: take line, state: take state)
+}
+
+// Ends the peer after every request already sent to it.
+fn hang_up(outside: Net) waits {
+    let _ = host.listen(outside, std.net.localhost(0), 1)
+}
+
+// Runs one producer until it goes quiet or a request asks for a cut, then ends
+// it as the case says. `owed` allows the first request time to arrive. Dropping
+// `resume` lets a cut that comes after the end answer instead of waiting.
+fn serve_round[W](
+    clock: Clock,
+    take stop: Sender[()],
+    take run: Task[Result[runner.Ended, runner.StartError]],
+    seen: Receiver[Note],
+    take resume: Sender[()],
+    ending: Ending,
+    owed: bool,
+    mut want: W,
+    absorb: fn(mut W, Note) -> Result[(), String],
+) -> Result[(), String] waits {
+    let mut head = take run
+    let mut cut = false
+    let mut quiet_ms = if owed {
+        1000u64
+    } else {
+        25
+    }
+    loop {
+        let bound = std.clock.deadline_after_ms(host.mono_ns(clock), quiet_ms)
+        let Ok(take note) = channel.receive_until(seen, At(clock, bound)) else {
+            break
+        }
+        quiet_ms = 25
+        if let Asked = note {
+            quiet_ms = 10000
+        }
+        if let Killed = note {
+            cut = true
+            break
+        }
+        absorb(mut want, note)?
+    }
+    let orderly = match ending {
+        Stop => !cut,
+        _ => false,
+    }
+    if orderly {
+        drop(take resume)
+        result.unwrap(channel.send(stop, ()))
+        let Ok(Ok(Stopped(_))) = task.join(take head) else {
+            return Error("the producer did not stop in order")
+        }
+    } else {
+        task.cancel(mut head)
+        drop(take resume)
+        let _ = task.join(take head)
+    }
+    while let Ok(take note) = channel.try_receive(seen) {
+        absorb(mut want, note)?
+    }
+    Ok(())
+}

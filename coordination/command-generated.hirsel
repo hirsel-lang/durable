@@ -1,14 +1,8 @@
-// The receiver here is a model of docs/spec/http.md K-4 and K-5: every response
-// it completes, refusals included, is kept under its request key.
-type PeerFault: send = Deliver | LoseReply | LoseRequest | Busy | Retired | Late | Cut(bool)
-
 type Submit: send {
     value: u64,
     broken: bool,
     abort: bool
 }
-
-type Ending: send = Stop | Kill | PowerCut
 
 type Batch: send {
     submits: List[Submit],
@@ -20,20 +14,6 @@ type CommandCase: send {
     faults: List[PeerFault]
 }
 
-fn pick_fault(mut s: std.prop.Source) -> PeerFault {
-    match std.prop.below(mut s, 10) {
-        0 => Deliver,
-        1 => LoseReply,
-        2 => LoseRequest,
-        3 => Busy,
-        4 => Retired,
-        5 => Late,
-        6 => Cut(true),
-        7 => Cut(false),
-        _ => Deliver,
-    }
-}
-
 fn pick_submit(mut s: std.prop.Source) -> Submit {
     Submit(
         value: std.prop.below(mut s, 20),
@@ -43,11 +23,7 @@ fn pick_submit(mut s: std.prop.Source) -> Submit {
 }
 
 fn pick_batch(mut s: std.prop.Source) -> Batch {
-    let ending: Ending = match std.prop.below(mut s, 3) {
-        0 => Stop,
-        1 => Kill,
-        _ => PowerCut,
-    }
+    let ending = pick_ending(mut s)
     let mut submits: List[Submit] = list.new()
     for _i in 0u64 .. 1 + std.prop.below(mut s, 3) {
         list.push(mut submits, std.prop.span(mut s, 2, pick_submit))
@@ -67,31 +43,9 @@ fn show_commands(value: CommandCase, mut out: String) {
                 string.push(mut out, " abort")
             }
         }
-        string.push(
-            mut out,
-            match batch.ending {
-                Stop => " ] stop ",
-                Kill => " ] kill ",
-                PowerCut => " ] power-cut ",
-            },
-        )
+        string.push(mut out, " ] \(ending_name(batch.ending)) ")
     }
-    string.push(mut out, "faults:")
-    for fault in value.faults {
-        string.push(
-            mut out,
-            match fault {
-                Deliver => " deliver",
-                LoseReply => " lose-reply",
-                LoseRequest => " lose-request",
-                Busy => " busy",
-                Retired => " retired",
-                Late => " late",
-                Cut(true) => " cut-after",
-                Cut(false) => " cut-before",
-            },
-        )
-    }
+    show_faults(value.faults, mut out)
 }
 
 fn command_cases() -> std.prop.Gen[CommandCase] {
@@ -101,26 +55,14 @@ fn command_cases() -> std.prop.Gen[CommandCase] {
             for _i in 0u64 .. 1 + std.prop.below(mut s, 4) {
                 list.push(mut batches, std.prop.span(mut s, 1, pick_batch))
             }
-            let mut faults: List[PeerFault] = list.new()
-            for _i in 0u64 .. std.prop.below(mut s, 12) {
-                list.push(mut faults, std.prop.span(mut s, 3, pick_fault))
-            }
-            CommandCase(batches: take batches, faults: take faults)
+            CommandCase(batches: take batches, faults: pick_faults(mut s))
         },
         show_commands,
     )
 }
 
-type Note: send = Asked | Ran(bool) | Applied(u64, u64) | Killed | Broken(String)
-
-type ModelPeer: send {
-    port: Served[NetOp],
-    notes: Sender[Note],
-    resume: Receiver[()],
-    faults: List[PeerFault],
-    model: ReceiverModel
-}
-
+// The receiver here is a model of docs/spec/http.md K-4 and K-5: every response
+// it completes, refusals included, is kept under its request key.
 type Kept: send {
     body: Bytes,
     status: u64,
@@ -128,8 +70,6 @@ type Kept: send {
 }
 
 type ReceiverModel: send {
-    turn: u64,
-    late: Option[(Bytes, Bytes)],
     last: u64,
     request: Bytes,
     answer: Bytes,
@@ -241,125 +181,8 @@ fn handle(
     (status, take reply)
 }
 
-fn http_answer(status: u64, body: Bytes) -> Bytes {
-    let mut head = string.from("HTTP/1.1 ")
-    string.push(mut head, "\(status)")
-    string.push(
-        mut head,
-        " Answer\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ",
-    )
-    string.push(mut head, "\(list.len(body))")
-    string.push(mut head, "\r\n\r\n")
-    let mut out = string.into_bytes(take head)
-    list.append(mut out, body)
-    take out
-}
-
-// Serves one round. The port ends when the run settles, which joining the
-// round's disk makes it do, so the receiver's state goes on to the next round.
-fn model_peer(take job: ModelPeer) -> ReceiverModel waits {
-    let ModelPeer(
-        port: take incoming,
-        notes: take notes,
-        resume: take resume,
-        faults: take faults,
-        model: take before,
-    ) = take job
-    let mut port = take incoming
-    let mut model = take before
-    let mut head: Bytes = list.with_capacity(8192)
-    let mut body: Bytes = list.with_capacity(65536)
-    let mut response: Option[Bytes] = None
-    let mut offset = 0u64
-    while let Some(take call) = provide.next(mut port) {
-        let mut request = take call
-        let answer: NetReply = match provide.net_op(request) {
-            Resolve(..) => {
-                let mut ip: Bytes = list.with_capacity(17)
-                list.fill(mut ip, 13, 0u8)
-                list.append(mut ip, b"\x7f\x00\x00\x01")
-                let _ = provide.fill(mut port, mut request, ip)
-                Count(1)
-            },
-            Connect(addr, ..) => {
-                list.clear(mut head)
-                list.clear(mut body)
-                response = None
-                offset = 0
-                Socket(8, addr)
-            },
-            Handshake(system, ..) => {
-                let negotiated = if system {
-                    b"\x00\x01\x04\x03\x1d\x00\x02\x13\x01\x00"
-                } else {
-                    b"\x00\x01\x04\x03\x1d\x00\x02\x13\x02\x00"
-                }
-                assert(provide.fill(mut port, mut request, negotiated) == list.len(negotiated))
-                Secured(Handshake(protocol: Some(0), peer: (0, 0, 0, 0)))
-            },
-            SendSecret(secrets: 1, ..) => {
-                provide.payload(request, 1, mut head)
-                Done
-            },
-            Send(prefix, tail, ..) => {
-                provide.payload(request, 1, mut body)
-                provide.payload(request, 2, mut body)
-                Count(prefix + tail)
-            },
-            Recv(room: room, max: limit, ..) => {
-                if let None = response {
-                    let fault: PeerFault = if model.turn < list.len(faults) {
-                        clone(faults[model.turn])
-                    } else {
-                        Deliver
-                    }
-                    model.turn += 1
-                    result.unwrap(channel.send(notes, Asked))
-                    let held = replace(mut model.late, None)
-                    let runs = match fault {
-                        LoseRequest => false,
-                        Late => false,
-                        Cut(executed) => executed,
-                        _ => true,
-                    }
-                    let mut data: Bytes = list.new()
-                    if runs {
-                        let (status, reply) = handle(mut model, head, body, fault, notes)
-                        data = http_answer(status, reply)
-                    }
-                    if let Some((old_head, old_body)) = view held {
-                        let _ = handle(mut model, old_head, old_body, Deliver, notes)
-                    }
-                    match fault {
-                        LoseReply => list.clear(mut data),
-                        Late => {
-                            model.late = Some(((clone(head) : Bytes), (clone(body) : Bytes)))
-                        },
-                        Cut(_) => {
-                            list.clear(mut data)
-                            result.unwrap(channel.send(notes, Killed))
-                            let Ok(()) = channel.receive(resume) else {
-                                return take model
-                            }
-                        },
-                        _ => (),
-                    }
-                    response = Some(take data)
-                }
-                let Some(data) = view response else {
-                    fail("missing peer response")
-                }
-                let end = offset + order.min(list.len(data) - offset, order.min(room, limit))
-                let n = provide.fill(mut port, mut request, list.slice(data, offset, end))
-                offset = offset + n
-                Count(n)
-            },
-            Released(..) => Done,
-            _ => fail("unexpected peer operation"),
-        }
-        let _ = provide.reply(mut port, take request, provide.net_reply(answer))
-    }
-    take model
+fn model_peer(take job: FaultPeer[ReceiverModel]) -> PeerEnd[ReceiverModel] waits {
+    pump(take job, handle)
 }
 
 type Books: shareable + send {
@@ -730,56 +553,7 @@ fn absorb(mut want: Expected, note: Note) -> Result[(), String] {
             want.ran += 1
         },
         Killed => (),
-    }
-    Ok(())
-}
-
-fn serve_books(
-    w: CommandWorld,
-    dir: Dir,
-    tasks: Tasks,
-    outside: Net,
-    notes: Sender[Note],
-    seen: Receiver[Note],
-    resume: Sender[()],
-    ending: Ending,
-    mut want: Expected,
-) -> Result[(), String] waits {
-    let Server(stop: take stop, head: take run, ..) = start_books(w, dir, tasks, outside, notes)
-    let mut head = take run
-    let mut cut = false
-    loop {
-        let bound = std.clock.deadline_after_ms(host.mono_ns(w.clock), 25)
-        let Ok(take note) = channel.receive_until(seen, At(w.clock, bound)) else {
-            break
-        }
-        if let Killed = note {
-            cut = true
-            break
-        }
-        absorb(mut want, note)?
-    }
-    let orderly = match ending {
-        Stop => !cut,
-        _ => false,
-    }
-    if orderly {
-        result.unwrap(channel.send(stop, ()))
-        let Ok(Ok(Stopped(_))) = task.join(take head) else {
-            return Error("the producer did not stop in order")
-        }
-    } else {
-        task.cancel(mut head)
-        if cut {
-            result.unwrap(channel.send(resume, ()))
-        }
-        let _ = task.join(take head)
-    }
-    while let Ok(take note) = channel.try_receive(seen) {
-        if let Killed = note {
-            result.unwrap(channel.send(resume, ()))
-        }
-        absorb(mut want, note)?
+        Replied => (),
     }
     Ok(())
 }
@@ -800,14 +574,13 @@ fn command_case(take input: std.prop.Case[CommandCase, CommandWorld]) -> Result[
     let tasks = input.tasks
     let (notes, seen): (Sender[Note], Receiver[Note]) = channel.new(4096)
     let mut model = ReceiverModel(
-        turn: 0,
-        late: None,
         last: 0,
         request: list.new(),
         answer: list.new(),
         total: 0,
         kept: map.new(),
     )
+    let mut line = PeerLine(turn: 0, late: None)
     let mut want = Expected(sent: list.new(), applied: 0, asked: 0, ran: 0)
     let mut image = std.sim.fs.new()
     let mut round = 0u64
@@ -869,16 +642,28 @@ fn command_case(take input: std.prop.Case[CommandCase, CommandWorld]) -> Result[
         let peer = task.spawn(
             tasks,
             bytes 4194304,
-            ModelPeer(
+            FaultPeer(
                 port: take port,
                 notes: channel.sender(notes),
                 resume: take resumed,
                 faults: clone(input.value.faults),
-                model: take model,
+                line: take line,
+                state: take model,
             ),
             model_peer,
         )
-        serve_books(w, dir, tasks, outside, notes, seen, resume, ending, mut want)?
+        let Server(stop: take stop, head: take run, ..) = start_books(w, dir, tasks, outside, notes)
+        serve_round(
+            w.clock,
+            take stop,
+            take run,
+            seen,
+            take resume,
+            ending,
+            settled < list.len(want.sent),
+            mut want,
+            absorb,
+        )?
         drop(take dir)
         image = match ending {
             PowerCut => result
@@ -888,7 +673,12 @@ fn command_case(take input: std.prop.Case[CommandCase, CommandWorld]) -> Result[
             )),
             _ => result.unwrap(task.join(take mount)),
         }
-        model = result.unwrap(task.join(take peer))
+        let PeerEnd(line: take next, state: take after) = result.unwrap(task.join(take peer))
+        while let Ok(take note) = channel.try_receive(seen) {
+            absorb(mut want, note)?
+        }
+        line = take next
+        model = take after
         round += 1
     }
     Ok(())
