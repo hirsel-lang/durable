@@ -49,7 +49,7 @@ jobs:
           hirsel pack source/auth --frozen -o consumer/auth.hpkg > consumer/AUTH.pack
           hirsel run source/ci/prepare --frozen --dir . -- interop
           hirsel run ci-testing/tools/consumer --frozen --dir consumer -- stage AUTH
-          hirsel lock consumer --offline
+          hirsel lock consumer
           hirsel check consumer --frozen
       - name: Check streamed passkey forms
         run: hirsel test consumer --all --frozen --rerun --test-timeout 300 -j 2 --grant Tasks --grant Clock --grant Net

@@ -79,7 +79,7 @@ jobs:
           hirsel pack source/auth --frozen -o consumer/auth.hpkg > consumer/AUTH.pack
           hirsel run source/ci/prepare --frozen --dir . -- escape
           hirsel run ci-testing/tools/consumer --frozen --dir consumer -- stage AUTH
-          hirsel lock consumer --offline
+          hirsel lock consumer
           hirsel test consumer --all --frozen --rerun --test-timeout 300 -j 2
 
   reopen:
@@ -101,12 +101,12 @@ jobs:
           hirsel run ci-testing/tools/consumer --frozen --dir . -- init source/auth/tests/reopen
           hirsel run source/ci/prepare --frozen --dir . -- previous
           hirsel run ci-testing/tools/consumer --frozen --dir consumer -- stage AUTH
-          hirsel lock consumer --offline
+          hirsel lock consumer
           hirsel build consumer --frozen --dir data --grant Args --grant Random --grant Tasks --grant Stdout -o seed
           hirsel launcher run ./seed -- seed >data/seeded
           hirsel pack source/auth --frozen -o consumer/auth.hpkg > consumer/AUTH.pack
           hirsel run source/ci/prepare --frozen --dir . -- reopen
           hirsel run ci-testing/tools/consumer --frozen --dir consumer -- stage AUTH
-          hirsel lock consumer --offline
+          hirsel lock consumer
           hirsel build consumer --frozen --dir data --grant Args --grant Random --grant Tasks --grant Stdout -o reopen
           hirsel launcher run ./reopen -- reopen
