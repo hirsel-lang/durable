@@ -69,9 +69,10 @@ pub fn census(
         return Error(Denied)
     }
     let mut out: List[places.Child] = list.new()
-    let mut after: Option[places.PlaceKey] = None
+    let generation = places.generation(class)
+    let mut after: Option[Bytes] = None
     loop {
-        let page = places.list(class, after, PAGE)?
+        let page = places.list(class, generation, after, PAGE)?
         let n = list.len(page)
         for child in page {
             list.push(mut out, clone(child))
@@ -79,7 +80,7 @@ pub fn census(
         if n < int.widen(PAGE) {
             return Ok(take out)
         }
-        after = Some(clone(page[n - 1].reach.place))
+        after = Some(clone(page[n - 1].key))
     }
 }
 

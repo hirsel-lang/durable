@@ -8,12 +8,12 @@ pub type Grant: send {
 }
 
 pub type Call: codec + send =
-    Ensure(u32, Bytes, Option[places.Template], Option[places.PlaceKey])
+    Ensure(u32, Bytes, places.Room, Option[places.PlaceKey])
     | Remove(places.PlaceKey)
     | Upgrade(u32, places.PlaceKey, u64, places.Template, places.Fates)
 
 /// `key` is the class key the call names. `Ensure` carries the application's seed bytes and
-/// the entry's template, and `Upgrade` the template to move to and the fates of the move.
+/// the entry's room, and `Upgrade` the template to move to and the fates of the move.
 pub type Job: codec + send {
     directory: String,
     key: Bytes,
@@ -74,7 +74,7 @@ pub fn register[G: send, H: shareable + inert + send, App: inert + send, R: code
 }
 
 fn schedule(mut tx: store.Tx, w: Worker, take job: Job) -> Result[(), directory.Error] {
-    let _ = runner.steps.schedule(mut tx, w.steps, w.entries, w.target, job, 2, AfterCommit)
+    let _ = runner.steps.schedule(mut tx, w.steps, w.entries, w.target, job, 3, AfterCommit)
         ?=> Trigger
     Ok(())
 }
@@ -122,7 +122,12 @@ pkg fn stage_ensure(
     let job = Job(
         directory: directory.name(dir),
         key: clone(id),
-        call: Ensure(epoch, clone(saved.seed), clone(saved.template), clone(saved.retiring)),
+        call: Ensure(
+            epoch,
+            clone(saved.seed),
+            option.unwrap_or(saved.room, Process),
+            clone(saved.retiring),
+        ),
     )
     saved.ensuring = Some(epoch)
     directory.save(mut tx, dir, id, saved)?
@@ -165,40 +170,53 @@ pkg fn stage_move(
     )
 }
 
-// outside_key encodes both the durable run and the step index. Bind the
-// complete key into the 16-byte request ID required by places.upgrade.
-fn request_id(step: Bytes) -> Bytes {
-    let digest = std.sha256.hash(step)
-    let mut id: Bytes = list.with_capacity(16)
-    for i in 0u64 .. 16 {
-        list.push(mut id, digest[i])
-    }
-    take id
+// One call of a job. `generation` is the namespace generation its first step recorded.
+type Request: codec + send {
+    generation: u64,
+    job: Job
 }
 
-fn send(grant: Grant, step: Bytes, take job: Job) -> Result[Answer, ()] waits {
+// `step` is the outside key, which encodes both the durable run and the step index, so a
+// repeated step sends the same Intent. `part` separates the two calls of an `Ensure`.
+fn intent(generation: u64, step: Bytes, part: u8) -> places.Intent {
+    let mut named = clone(step)
+    list.push(mut named, part)
+    let digest = std.sha256.hash(named)
+    let mut operation: Inline[u8, 16] = [0u8; 16]
+    for i in 0u64 .. 16 {
+        operation[i] = digest[i]
+    }
+    places.Intent(generation, operation)
+}
+
+fn generation_of(grant: Grant, take label: String) -> Result[Option[u64], ()] waits {
+    Ok(match map.get(grant.classes, label) {
+        Some(class) => Some(places.generation(class)),
+        None => None,
+    })
+}
+
+fn send(grant: Grant, step: Bytes, take request: Request) -> Result[Answer, ()] waits {
+    let Request(generation, job: take job) = take request
     let Some(class) = map.get(grant.classes, job.directory) else {
         return Ok(Refused(Denied))
     }
+    let call = intent(generation, step, 0u8)
     match job.call {
-        Ensure(_, seed, template, observed) => {
+        Ensure(_, seed, room, observed) => {
             if let Some(expected) = observed {
-                if let Error(why) = places.remove(class, job.key, expected) {
+                let retire = intent(generation, step, 1u8)
+                if let Error(why) = places.remove(class, job.key, expected, retire) {
                     return Ok(Refused(clone(why)))
                 }
             }
-            let target = match template {
-                Some(t) => places.on(class, t),
-                None => clone(class),
-            }
-            let ensured = places.ensure(target, job.key, seed)
-            match ensured {
+            match places.ensure(class, job.key, seed, room, call) {
                 Ok(Created(reach)) => Ok(Reached(clone(reach))),
                 Ok(Exists(reach)) => Ok(Reached(clone(reach))),
                 Error(why) => Ok(Refused(clone(why))),
             }
         },
-        Remove(expected) => match places.remove(class, job.key, expected) {
+        Remove(expected) => match places.remove(class, job.key, expected, call) {
             Ok(()) => Ok(Removed),
             Error(why) => Ok(Refused(clone(why))),
         },
@@ -209,12 +227,13 @@ fn send(grant: Grant, step: Bytes, take job: Job) -> Result[Answer, ()] waits {
             template,
             fates,
         ) => match places.upgrade(
-            places.on(class, template),
+            class,
             job.key,
             expected,
+            template,
             activation,
-            request_id(step),
             fates,
+            call,
         ) {
             Ok(how) => Ok(Moved(clone(how))),
             Error(why) => Ok(Unmoved(clone(why))),
@@ -222,21 +241,39 @@ fn send(grant: Grant, step: Bytes, take job: Job) -> Result[Answer, ()] waits {
     }
 }
 
-/// The body of the Hub's granted worker: the call as one keyed step, then `fold` as one
-/// fenced transaction. A step left in doubt makes the same call again, which is safe.
+/// The body of the Hub's granted worker. The first step records the namespace generation,
+/// so a restore cannot move a job's call to another namespace. The call is one keyed step,
+/// then `fold` is one fenced transaction. A step left in doubt makes the same call again,
+/// which is safe.
 pub fn drive[H: inert + send](
     mut ctx: runner.steps.Ctx[Grant],
     take job: Job,
     fold: StaticFn[fn(mut store.Tx, H, Ack) -> Result[(), ()]],
 ) -> Result[(), runner.steps.StepError[()]] waits {
-    let answer = match runner.steps.keyed(mut ctx, (clone(job) : Job), code.describe(send)) {
+    let label = clone(job.directory)
+    let read = match runner.steps.step(mut ctx, clone(label), code.describe(generation_of)) {
+        Ok(known) => known,
+        Error(
+            InDoubt(doubt),
+        ) => runner.steps.resolve(
+            mut ctx,
+            doubt,
+            take label,
+            code.describe(generation_of),
+            code.describe(generation_of),
+        )?,
+        Error(take error) => return Error(take error),
+    }
+    // Zero names no generation. `send` answers `Denied` without a call, as the class is absent.
+    let request = Request(generation: option.unwrap_or(read, 0u64), job: clone(job))
+    let answer = match runner.steps.keyed(mut ctx, clone(request), code.describe(send)) {
         Ok(take known) => take known,
         Error(
             InDoubt(doubt),
         ) => runner.steps.resolve_keyed(
             mut ctx,
             doubt,
-            (clone(job) : Job),
+            take request,
             code.describe(send),
             code.describe(send),
         )?,
@@ -252,7 +289,13 @@ pub fn run(
     body: fn(mut runner.steps.Ctx[Grant], take Job) -> Result[(), runner.steps.StepError[()]] waits,
 ) -> Result[(), runner.steps.StepError[()]] waits {
     let mut grants: Map[u64, Grant] = map.new()
+    let mut again: Map[String, places.Places] = map.new()
+    for (label, class) in grant.classes {
+        map.insert(mut again, clone(label), clone(class))
+    }
+    // One grant for each outside step of `drive`.
     map.insert(mut grants, 0u64, take grant)
+    map.insert(mut grants, 1u64, Grant(classes: take again))
     runner.steps.run(context, take grants, take job, body)
 }
 

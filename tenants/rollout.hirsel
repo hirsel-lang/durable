@@ -1,8 +1,9 @@
 //! Phased template rollout coordination across open child Place classes.
 
-// TEN-8. Moving the children of an open class from one template to another. A granted
-// entry reads one page of `places.list(places.on(p, old))`, one transaction stages an
-// `upgrade` job for each child of the page, and each job answers through `effects.settle`.
+// TEN-8. Moving the children of an open class from one template to another. One transaction
+// reads the entries whose rows name the old template, a granted entry reads one page of the
+// class's children and keeps theirs, another transaction stages an `upgrade` job for each
+// child kept, and each job answers through `effects.settle`.
 pub type Candidate: codec + send {
     child: places.Child,
     activation: u64
@@ -10,7 +11,7 @@ pub type Candidate: codec + send {
 
 pub type Page: codec + send {
     children: List[Candidate],
-    next: Option[places.PlaceKey]
+    next: Option[Bytes]
 }
 
 /// `staged` is each class key the step staged a move of, and `refused` each entry whose
@@ -22,29 +23,53 @@ pub type Step: codec + send {
 
 const PAGE: u32 = 256
 
-/// One page of the children of the directory's class that run `old`, after `after`, and
-/// where the next page starts, or `None` after the last.
+/// The id of each entry whose row names `old`, for `page`.
+pub fn running(
+    tx: store.Tx,
+    dir: directory.Directory,
+    old: places.Template,
+) -> Result[List[Bytes], directory.Error] {
+    let mut out: List[Bytes] = list.new()
+    for (id, saved) in directory.entries(tx, dir)? {
+        if saved.template == Some(clone(old)) {
+            list.push(mut out, clone(id))
+        }
+    }
+    Ok(take out)
+}
+
+/// Reads one page of the children of the directory's class, after the key `after`, and
+/// keeps those `running` names. `next` is where the next page starts, or `None` after the
+/// last. A page can keep no child and still have a next one.
 pub fn page(
     grant: effects.Grant,
     take directory: String,
-    old: places.Template,
-    after: Option[places.PlaceKey],
+    running: List[Bytes],
+    after: Option[Bytes],
 ) -> Result[Page, places.Refused] waits {
     let Some(class) = map.get(grant.classes, directory) else {
         return Error(Denied)
     }
-    let listed = places.list(places.on(class, old), after, PAGE)?
+    let mut wanted: Map[Bytes, ()] = map.new()
+    for id in running {
+        map.insert(mut wanted, clone(id), ())
+    }
+    let generation = places.generation(class)
+    let listed = places.list(class, generation, after, PAGE)?
     let n = list.len(listed)
-    let next: Option[places.PlaceKey] = if n < int.widen(PAGE) {
+    let next: Option[Bytes] = if n < int.widen(PAGE) {
         None
     } else {
-        Some(clone(listed[n - 1].reach.place))
+        Some(clone(listed[n - 1].key))
     }
     // Bind the activation to this observation, before scheduling. Replaying a
     // pending move must never inspect again and silently adopt a later activation.
     let mut children: List[Candidate] = list.new()
     for take child in take listed {
-        let guard = places.inspect(places.on(class, old), child.key)?
+        if option.is_none(map.get(wanted, child.key)) {
+            continue
+        }
+        let guard = places.inspect(class, generation, child.key, Some(clone(child.reach.place)))?
         if guard.place != child.reach.place {
             return Error(Conflict)
         }

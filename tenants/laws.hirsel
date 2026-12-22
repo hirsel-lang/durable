@@ -379,7 +379,7 @@ fn refused_gone(key: Bytes) -> effects.Ack {
         job: effects.Job(
             directory: "sessions",
             key: clone(key),
-            call: Ensure(1u32, b"seed", None, None),
+            call: Ensure(1u32, b"seed", Process, None),
         ),
         answer: Refused(Gone),
     )
@@ -414,8 +414,10 @@ fn an_answer_settles_the_entry_and_epoch_its_key_names(r: Random) -> Result[(), 
             let d = view t.sessions
             let a = tenant(0)
             let b = tenant(1)
-            if directory.add(mut tx, d, a, b"seed", None)? != (Ensure(1) : lifecycle.Effect)
-                || directory.add(mut tx, d, b, b"seed", None)? != (Ensure(1) : lifecycle.Effect) {
+            let first_a = directory.add(mut tx, d, a, b"seed", Process, None)?
+            let first_b = directory.add(mut tx, d, b, b"seed", Process, None)?
+            if first_a != (Ensure(1) : lifecycle.Effect)
+                || first_b != (Ensure(1) : lifecycle.Effect) {
                 fail("a new entry does not ask for its first child")
             }
             let first = clone(a)
@@ -424,7 +426,8 @@ fn an_answer_settles_the_entry_and_epoch_its_key_names(r: Random) -> Result[(), 
                 || state_of(tx, d, b)? != (1u32, (Creating : lifecycle.State)) {
                 fail("Gone for A's key did not remove A alone")
             }
-            if directory.add(mut tx, d, a, b"seed", None)? != (Ensure(2) : lifecycle.Effect) {
+            let again = directory.add(mut tx, d, a, b"seed", Process, None)?
+            if again != (Ensure(2) : lifecycle.Effect) {
                 fail("A added again does not take a new membership epoch")
             }
             effects.settle(mut tx, hub_jobs(t.steps), d, refused_gone(first))?
@@ -462,11 +465,11 @@ fn readd_while_ensure_is_outstanding(r: Random) -> Result[(), store.Error] waits
             let w = hub_jobs(h.steps)
             let dir = view h.sessions
             let key = tenant(0)
-            let first = directory.add(mut tx, dir, key, b"unchanged", None)?
+            let first = directory.add(mut tx, dir, key, b"unchanged", Process, None)?
             effects.stage(mut tx, w, dir, key, first)?
             let gone = directory.apply(mut tx, dir, key, Remove)?
             effects.stage(mut tx, w, dir, key, gone)?
-            let next = directory.add(mut tx, dir, key, b"unchanged", None)?
+            let next = directory.add(mut tx, dir, key, b"unchanged", Process, None)?
             effects.stage(mut tx, w, dir, key, next)?
             let waiting = option.unwrap(directory.row(tx, dir, key)?)
             if waiting.ensuring != Some(1u32) || waiting.entry.epoch != 2u32 {
@@ -476,7 +479,7 @@ fn readd_while_ensure_is_outstanding(r: Random) -> Result[(), store.Error] waits
             let old = effects.Job(
                 directory: "sessions",
                 key: clone(key),
-                call: Ensure(1u32, b"unchanged", None, None),
+                call: Ensure(1u32, b"unchanged", Process, None),
             )
             effects.settle(
                 mut tx,
@@ -494,7 +497,7 @@ fn readd_while_ensure_is_outstanding(r: Random) -> Result[(), store.Error] waits
             let current = effects.Job(
                 directory: "sessions",
                 key: clone(key),
-                call: Ensure(2u32, b"unchanged", None, clone(staged.retiring)),
+                call: Ensure(2u32, b"unchanged", Process, clone(staged.retiring)),
             )
             effects.settle(
                 mut tx,

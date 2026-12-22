@@ -10,7 +10,9 @@ pub opaque type Directory: shareable + send {
 
 /// `template` is the template the child was ensured or last moved on, and `None` only in
 /// a directory of a fixed class, whose children run the class line's template. `unmoved`
-/// is the refusal of the last move the entry's child was asked to make (TEN-8).
+/// is the refusal of the last move the entry's child was asked to make (TEN-8). `room` is
+/// where the child runs: a live key ensured in another room answers `Conflict`. `None` is a
+/// row written before entries named a room, which stands for `Process`.
 pub type Row: codec + send {
     entry: lifecycle.Entry,
     seed: Bytes,
@@ -19,6 +21,7 @@ pub type Row: codec + send {
     // A previous membership's keyed step may still create a child after re-add.
     ensuring: Option[u32] = None,
     retiring: Option[places.PlaceKey] = None,
+    room: Option[places.Room] = None,
 }
 
 /// A refused move: the template the child was asked to move to and the platform's answer.
@@ -80,13 +83,14 @@ pkg fn save(mut tx: store.Tx, dir: Directory, id: Bytes, row: Row) -> Result[(),
 }
 
 /// Adds entry `id`, or adds it again after its removal at the next epoch. `seed` is the
-/// child's complete application seed, and `template` the template of an open
-/// class its child is ensured on, `None` in a directory of a fixed class.
+/// child's complete application seed, `room` where its child runs, and `template` the
+/// template the open class serves its new child on, `None` in a directory of a fixed class.
 pub fn add(
     mut tx: store.Tx,
     dir: Directory,
     id: Bytes,
     seed: Bytes,
+    room: places.Room,
     template: Option[places.Template],
 ) -> Result[lifecycle.Effect, Error] {
     let previous = row(tx, dir, id)?
@@ -106,6 +110,7 @@ pub fn add(
         unmoved: None,
         ensuring,
         retiring,
+        room: Some(room),
     )
     save(mut tx, dir, id, saved)?
     Ok(clone(next.effect))
@@ -179,6 +184,7 @@ pkg fn moved(
             unmoved: take unmoved,
             ensuring: saved.ensuring,
             retiring: clone(saved.retiring),
+            room: saved.room,
         ),
     )
         ?=> Store

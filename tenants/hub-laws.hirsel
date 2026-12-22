@@ -7,9 +7,14 @@ fn session_id(tenant_name: Bytes, session: Bytes) -> Bytes {
     keys.join(parts)
 }
 
+// The Intent of a law's own call. `tag` names the operation within one class.
+fn asked(p: places.Places, tag: u8) -> places.Intent {
+    places.Intent(generation: places.generation(p), operation: [tag; 16])
+}
+
 // The registered keys of the class, ascending, read through the grant itself.
 fn registered(p: places.Places) -> List[Bytes] waits {
-    let Ok(page) = places.list(p, None, 64) else {
+    let Ok(page) = places.list(p, places.generation(p), None, 64) else {
         fail("the class could not be listed")
     }
     let mut out: List[Bytes] = list.new()
@@ -35,21 +40,21 @@ fn a_places_narrowed_to_one_tenant_is_denied_the_keys_of_another(
     list.push(mut lead, b"ab")
     let own = places.within(p, keys.prefix(lead))
     let other = session_id(b"abc", b"s")
-    let Ok(Created(theirs)) = places.ensure(p, other, b"seed") else {
+    let Ok(Created(theirs)) = places.ensure(p, other, b"seed", Process, asked(p, 1u8)) else {
         return Error("the wide grant did not create the other tenant's child")
     }
-    let denied = match places.ensure(own, other, b"seed") {
+    let denied = match places.ensure(own, other, b"seed", Process, asked(p, 2u8)) {
         Error(Denied) => true,
         _ => false
     }
     require(denied, "ensure outside the narrowing was not Denied")?
-    let kept = match places.remove(own, other, theirs.place) {
+    let kept = match places.remove(own, other, theirs.place, asked(p, 20u8)) {
         Error(Denied) => true,
         _ => false
     }
     require(kept, "remove outside the narrowing was not Denied")?
     let mine = session_id(b"ab", b"s")
-    let made = match places.ensure(own, mine, b"seed") {
+    let made = match places.ensure(own, mine, b"seed", Process, asked(p, 3u8)) {
         Ok(Created(_)) => true,
         _ => false
     }
@@ -71,12 +76,12 @@ type Hash: codec {
     hash: Bytes
 }
 
-/// bug: a call through `places.on` reaches a fixed class's catalog and registers or removes a child, or `publish` on a fixed class compiles or answers another refusal.
-/// oracle: launch.md "Published classes", by hand: on a Pinned class's grant `publish` answers `Denied("the class pins its code")` and every operation through `on` answers `Denied`.
+/// bug: `upgrade` moves a child of a fixed class, or `publish` on a fixed class compiles or answers another refusal.
+/// oracle: launch.md "Published classes", by hand: on a Pinned class's grant `publish` answers `Denied("the class pins its code")` and `upgrade` answers `Denied`.
 @test
 fn a_fixed_class_refuses_every_open_class_operation(p: places.Places) -> Result[(), String] waits {
     let tree = places.Tree(package: ".", grants: list.new(), files: list.new(), assets: None)
-    let closed = match places.publish(p, tree, b"fixed-publish-01", None) {
+    let closed = match places.publish(p, tree, None, asked(p, 21u8)) {
         Error(Denied(why)) => why == "the class pins its code",
         _ => false
     }
@@ -88,39 +93,24 @@ fn a_fixed_class_refuses_every_open_class_operation(p: places.Places) -> Result[
     let Ok(template) = std.codec.decode(as_template, image) else {
         fail("a template could not be named")
     }
-    let on = places.on(p, template)
     let key = session_id(b"t", b"s")
-    let refused_ensure = match places.ensure(on, key, b"seed") {
-        Error(Denied) => true,
-        _ => false
-    }
-    require(refused_ensure, "ensure through `on` of a fixed class was not Denied")?
-    let listed = match places.list(on, None, 64) {
-        Error(Denied) => true,
-        _ => false
-    }
-    require(listed, "list through `on` of a fixed class was not Denied")?
-    let Ok(Created(known)) = places.ensure(p, key, b"seed") else {
+    let Ok(Created(known)) = places.ensure(p, key, b"seed", Process, asked(p, 4u8)) else {
         return Error("the wide grant did not create the child")
     }
     let moved = match places.upgrade(
-        on,
+        p,
         key,
         known.place,
-        result.unwrap(places.inspect(p, key)).activation,
-        b"fixed-upgrade-01",
+        template,
+        result.unwrap(places.inspect(p, places.generation(p), key, None)).activation,
         places.Fates(all: None, entries: list.new()),
+        asked(p, 22u8),
     ) {
         Error(Denied) => true,
         _ => false
     }
-    require(moved, "upgrade through `on` of a fixed class was not Denied")?
-    let refused_remove = match places.remove(on, key, known.place) {
-        Error(Denied) => true,
-        _ => false
-    }
-    require(refused_remove, "remove through `on` of a fixed class was not Denied")?
-    require(list.len(registered(p)) == 1, "a call through `on` changed the class")
+    require(moved, "upgrade of a fixed class was not Denied")?
+    require(list.len(registered(p)) == 1, "a refused call changed the class")
 }
 
 type Hub: shareable + send {
@@ -392,8 +382,10 @@ fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(
         None,
         h,
         fn(mut tx, t) -> Result[(), directory.Error] {
-            let _ = directory.add(mut tx, t.sessions, session_id(b"ab", b"s"), b"seed", None)?
-            let _ = directory.add(mut tx, t.sessions, session_id(b"abc", b"s"), b"seed", None)?
+            let key_ab = session_id(b"ab", b"s")
+            let _ = directory.add(mut tx, t.sessions, key_ab, b"seed", Process, None)?
+            let key_abc = session_id(b"abc", b"s")
+            let _ = directory.add(mut tx, t.sessions, key_abc, b"seed", Process, None)?
             Ok(())
         },
     )
@@ -401,8 +393,10 @@ fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(
     let mut held_before: List[Bytes] = list.new()
     list.push(mut held_before, clone(b))
     list.push(mut held_before, (clone(orphan) : Bytes))
+    let mut tag = 5u8
     for key in held_before {
-        let Ok(Created(_)) = places.ensure(p, key, b"seed") else {
+        tag += 1u8
+        let Ok(Created(_)) = places.ensure(p, key, b"seed", Process, asked(p, tag)) else {
             fail("the class did not create a child before the round")
         }
     }
@@ -461,7 +455,7 @@ fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(
     let Ok(Ok(Stopped(_))) = task.join(take run) else {
         fail("the Hub's place did not stop cleanly")
     }
-    let Ok(listed) = places.list(p, None, 64) else {
+    let Ok(listed) = places.list(p, places.generation(p), None, 64) else {
         fail("the class could not be listed after the round")
     }
     for item in listed {
@@ -490,7 +484,7 @@ fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(
     let Some(listing) = reached else {
         fail("the class does not list the missing entry's child")
     }
-    let Ok(Exists(same)) = places.ensure(p, a, b"seed") else {
+    let Ok(Exists(same)) = places.ensure(p, a, b"seed", Process, asked(p, 9u8)) else {
         fail("the worker changed the application seed")
     }
     if same.place != listing.place {
@@ -548,7 +542,7 @@ type OpenClass {
     held: Bytes
 }
 
-// `list(on(p, template), after, limit)`: the keys on `template` after `after`, ascending.
+// What `rollout.page` keeps of the class: the keys on `template` after `after`, ascending.
 fn listed_on(
     class: OpenClass,
     template: u8,
@@ -584,7 +578,7 @@ fn listed_on(
     (take page, take next)
 }
 
-// `upgrade(on(p, to), key, fates)` by the table of "`upgrade`": `Current` when the child
+// `upgrade` of `key` to `to` by the table of "`upgrade`": `Current` when the child
 // already runs `to`, `Unsettled` for the held child, and otherwise the move.
 fn moved_on(mut class: OpenClass, key: Bytes, to: u8) -> effects.Answer {
     if key == class.held {
@@ -695,7 +689,7 @@ fn hub_with(mut db: store.Db, ids: List[Bytes], on: places.Template) -> Hub wait
         inputs,
         fn(mut tx, t) -> Result[(), directory.Error] {
             for id in t.1 {
-                let _ = directory.add(mut tx, t.0.sessions, id, b"seed", Some(clone(t.2)))?
+                let _ = directory.add(mut tx, t.0.sessions, id, b"seed", Process, Some(clone(t.2)))?
                 let _ = directory.apply(
                     mut tx,
                     t.0.sessions,
@@ -729,7 +723,7 @@ fn unsettled(why: places.MoveRefused) -> bool {
 }
 
 /// bug: A rollout leaves a moved child's row naming the template it left, so the Hub ensures or moves it on the wrong template, or it records a refused child as moved, or asks the refused child again on every step without returning why.
-/// oracle: launch.md "Published classes" (`upgrade`'s table) and TEN-8, on a hand-built class: A, B and C run `old`, C's held runs have no fate. After steps until one stages nothing, A's and B's rows name `new`, `list(on(p, old))` holds only C, C's row names `old` with the `Unsettled` refusal, and the last step returns it.
+/// oracle: launch.md "Published classes" (`upgrade`'s table) and TEN-8, on a hand-built class: A, B and C run `old`, C's held runs have no fate. After steps until one stages nothing, A's and B's rows name `new`, only C still runs `old`, C's row names `old` with the `Unsettled` refusal, and the last step returns it.
 @test
 fn a_rollout_moves_every_child_but_a_refused_one_and_returns_its_refusal(
     r: Random,
@@ -796,7 +790,7 @@ fn a_rollout_moves_every_child_but_a_refused_one_and_returns_its_refusal(
     let (remaining, _) = listed_on(class, 1u8, None, 64u64)
     let mut only_c: List[Bytes] = list.new()
     list.push(mut only_c, clone(c))
-    require(remaining == only_c, "list(on(p, old)) holds a child other than the refused one")?
+    require(remaining == only_c, "a child other than the refused one still runs the old template")?
     require(
         list.len(last) == 1 && last[0].0 == c && unsettled(last[0].1),
         "the last step did not return the refused child's Unsettled refusal",
