@@ -62,10 +62,20 @@ pkg_v1.Package(
             ("worker-laws.hirsel", "laws"),
             ("command-laws.hirsel", "laws"),
             ("command-model.hirsel", "laws"),
-            ("faults.hirsel", "laws"),
             ("command-generated.hirsel", "laws"),
             ("delivery-generated.hirsel", "laws"),
         ],
+        dependencies: Some([
+            (
+                "faults",
+                Path(
+                    package: "local/faults",
+                    major: 1,
+                    path: "../faults",
+                    authority: [Dir, Net, Clock, Random, Telemetry, Stderr, Tasks, Secret, Places],
+                ),
+            ),
+        ]),
         root_limit: Some(268435456),
         grants: [
             Dir("."),

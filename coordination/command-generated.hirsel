@@ -6,12 +6,12 @@ type Submit: send {
 
 type Batch: send {
     submits: List[Submit],
-    ending: Ending
+    ending: faults.Ending
 }
 
 type CommandCase: send {
     batches: List[Batch],
-    faults: List[PeerFault]
+    faults: List[faults.PeerFault]
 }
 
 fn pick_submit(mut s: std.prop.Source) -> Submit {
@@ -23,7 +23,7 @@ fn pick_submit(mut s: std.prop.Source) -> Submit {
 }
 
 fn pick_batch(mut s: std.prop.Source) -> Batch {
-    let ending = pick_ending(mut s)
+    let ending = faults.pick_ending(mut s)
     let mut submits: List[Submit] = list.new()
     for _i in 0u64 .. 1 + std.prop.below(mut s, 3) {
         list.push(mut submits, std.prop.span(mut s, 2, pick_submit))
@@ -43,9 +43,9 @@ fn show_commands(value: CommandCase, mut out: String) {
                 string.push(mut out, " abort")
             }
         }
-        string.push(mut out, " ] \(ending_name(batch.ending)) ")
+        string.push(mut out, " ] \(faults.ending_name(batch.ending)) ")
     }
-    show_faults(value.faults, mut out)
+    faults.show_faults(value.faults, mut out)
 }
 
 fn command_cases() -> std.prop.Gen[CommandCase] {
@@ -55,7 +55,7 @@ fn command_cases() -> std.prop.Gen[CommandCase] {
             for _i in 0u64 .. 1 + std.prop.below(mut s, 4) {
                 list.push(mut batches, std.prop.span(mut s, 1, pick_batch))
             }
-            CommandCase(batches: take batches, faults: pick_faults(mut s))
+            CommandCase(batches: take batches, faults: faults.pick_faults(mut s))
         },
         show_commands,
     )
@@ -115,8 +115,8 @@ fn decide(
     mut model: ReceiverModel,
     req: command.Request,
     lookup: bool,
-    fault: PeerFault,
-    notes: Sender[Note],
+    fault: faults.PeerFault,
+    notes: Sender[faults.Note],
 ) -> (u64, Bytes) waits {
     if let Busy = fault {
         return (409, b"null")
@@ -151,22 +151,17 @@ fn handle(
     mut model: ReceiverModel,
     head: Bytes,
     body: Bytes,
-    fault: PeerFault,
-    notes: Sender[Note],
+    fault: faults.PeerFault,
+    notes: Sender[faults.Note],
 ) -> (u64, Bytes) waits {
     let text = result.unwrap(string.from_utf8(clone(head)))
-    let mut lower = string.new()
-    std.string.push_lower(mut lower, text)
-    let mark = "idempotency-key: \""
-    let from = option.unwrap(std.string.find(lower, 0, mark)) + string.byte_len(mark)
-    let to = option.unwrap(std.string.find(lower, from, "\""))
     let lookup = std.string.starts_with(text, "POST /lookup ")
     let mut key: Bytes = if lookup {
         b"lookup "
     } else {
         b"change "
     }
-    list.append(mut key, list.slice(string.as_bytes(lower), from, to))
+    list.append(mut key, faults.request_key(head))
     if let Some(kept) = map.get(model.kept, key) {
         if kept.body != body {
             return (422, b"null")
@@ -181,8 +176,8 @@ fn handle(
     (status, take reply)
 }
 
-fn model_peer(take job: FaultPeer[ReceiverModel]) -> PeerEnd[ReceiverModel] waits {
-    pump(take job, handle)
+fn model_peer(take job: faults.FaultPeer[ReceiverModel]) -> faults.PeerEnd[ReceiverModel] waits {
+    faults.pump(take job, handle)
 }
 
 type Books: shareable + send {
@@ -243,7 +238,7 @@ type BookLink: send {
     net: Net,
     clock: Clock,
     tasks: Tasks,
-    notes: Sender[Note]
+    notes: Sender[faults.Note]
 }
 
 type BookGrant: send {
@@ -321,20 +316,13 @@ fn book_register(mut reg: runner.Registry[BookGrant, Books]) -> Result[(), runne
     )
 }
 
-type CommandWorld: send + plain {
-    clock: Clock,
-    random: Random,
-    net: Net,
-    telemetry: Telemetry
-}
-
 fn start_books(
-    w: CommandWorld,
+    w: faults.World,
     dir: Dir,
     tasks: Tasks,
     outside: Net,
-    notes: Sender[Note],
-) -> Server waits {
+    notes: Sender[faults.Note],
+) -> faults.Server waits {
     let auth = runner.Mint(
         seed: BookLink(net: outside, clock: w.clock, tasks, notes: channel.sender(notes)),
         mint: book_mint,
@@ -359,7 +347,7 @@ fn start_books(
         (),
     ] = runner.PlaceConfig(
         backing: runner.disk_backing(dir),
-        sizes: settings().settings,
+        sizes: faults.settings().settings,
         selection: Reopen,
         place: code.describe(book_register),
         n_place: 4194304,
@@ -382,7 +370,7 @@ fn start_books(
         http: None,
         members: None,
     )
-    start_place(take cfg)
+    faults.start_place(take cfg)
 }
 
 type Expected {
@@ -485,14 +473,14 @@ fn audit(
         let saved = store.fetch(tx, h.results, number) ?=> Store
         let seen = command.status(tx, h.commands, local_ticket(number), digit_contract())?
         if let Some((times, got)) = view saved {
-            require(settled == i, "a callback ran before its predecessor")
-            require(times == 1, "a callback committed twice")
-            require(got == want, "a callback received the wrong outcome")
+            faults.require(settled == i, "a callback ran before its predecessor")
+            faults.require(times == 1, "a callback committed twice")
+            faults.require(got == want, "a callback received the wrong outcome")
             settled = number
             match seen {
                 Retired => (),
-                Confirmed(value) => require(want == Ok(value), "wrong confirmed value"),
-                Refused(value) => require(want == Error(value), "wrong refused value"),
+                Confirmed(value) => faults.require(want == Ok(value), "wrong confirmed value"),
+                Refused(value) => faults.require(want == Error(value), "wrong refused value"),
                 _ => fail("a settled command reports unfinished work"),
             }
             continue
@@ -500,14 +488,14 @@ fn audit(
         let head = number == settled + 1
         match seen {
             Pending => (),
-            Uncertain => require(head, "a queued command started"),
+            Uncertain => faults.require(head, "a queued command started"),
             AwaitingCallback(result, generation) => {
-                require(head && result == want, "wrong saved outcome")
+                faults.require(head && result == want, "wrong saved outcome")
                 let _ = store.delete(mut tx, h.broken, number) ?=> Store
                 command.retry(mut tx, h.commands, book_target(), local_ticket(number), generation)?
             },
             Blocked(reason, generation) => {
-                require(head, "a queued command blocked")
+                faults.require(head, "a queued command blocked")
                 if let Launch = reason {
                     let run = option.unwrap(command.usage(tx, h.commands, limited_stream())?.run)
                     let end = runner.triggers.fetch_outcome(tx, h.triggers, run) ?=> Store
@@ -524,17 +512,17 @@ fn audit(
             _ => fail("an accepted command disappeared"),
         }
     }
-    require(settled <= applied, "a callback ran without an execution")
-    require(applied <= settled + 1, "the receiver ran ahead of the settled head")
+    faults.require(settled <= applied, "a callback ran without an execution")
+    faults.require(applied <= settled + 1, "the receiver ran ahead of the settled head")
     let used = command.usage(tx, h.commands, limited_stream())?
-    require(used.pending == list.len(sent) - settled, "wrong queue length")
+    faults.require(used.pending == list.len(sent) - settled, "wrong queue length")
     if used.pending == 0 {
-        require(used.charged == 0, "a drained queue kept its charge")
+        faults.require(used.charged == 0, "a drained queue kept its charge")
     }
     Ok((settled, take why))
 }
 
-fn absorb(mut want: Expected, note: Note) -> Result[(), String] {
+fn absorb(mut want: Expected, note: faults.Note) -> Result[(), String] {
     match note {
         Applied(number, value) => {
             if number != want.applied + 1 || number > list.len(want.sent) {
@@ -558,8 +546,8 @@ fn absorb(mut want: Expected, note: Note) -> Result[(), String] {
     Ok(())
 }
 
-fn open_books(w: CommandWorld, dir: Dir, tasks: Tasks, first: bool) -> (store.Db, Books) waits {
-    let mut db = result.unwrap(store.open(tasks, dir, w.clock, w.random, settings()))
+fn open_books(w: faults.World, dir: Dir, tasks: Tasks, first: bool) -> (store.Db, Books) waits {
+    let mut db = result.unwrap(store.open(tasks, dir, w.clock, w.random, faults.settings()))
     let mode: store.Mode = if first {
         Migrate
     } else {
@@ -569,10 +557,10 @@ fn open_books(w: CommandWorld, dir: Dir, tasks: Tasks, first: bool) -> (store.Db
     (take db, take h)
 }
 
-fn command_case(take input: std.prop.Case[CommandCase, CommandWorld]) -> Result[(), String] waits {
+fn command_case(take input: std.prop.Case[CommandCase, faults.World]) -> Result[(), String] waits {
     let w = input.context
     let tasks = input.tasks
-    let (notes, seen): (Sender[Note], Receiver[Note]) = channel.new(4096)
+    let (notes, seen): (Sender[faults.Note], Receiver[faults.Note]) = channel.new(4096)
     let mut model = ReceiverModel(
         last: 0,
         request: list.new(),
@@ -580,7 +568,7 @@ fn command_case(take input: std.prop.Case[CommandCase, CommandWorld]) -> Result[
         total: 0,
         kept: map.new(),
     )
-    let mut line = PeerLine(turn: 0, late: None)
+    let mut line = faults.PeerLine(turn: 0, late: None)
     let mut want = Expected(sent: list.new(), applied: 0, asked: 0, ran: 0)
     let mut image = std.sim.fs.new()
     let mut round = 0u64
@@ -598,7 +586,7 @@ fn command_case(take input: std.prop.Case[CommandCase, CommandWorld]) -> Result[
                 ((clone(h) : Books), (clone(want.sent) : List[Submit]), want.applied),
                 audit,
             )
-            let (at, reason) = committed(mut db, take checked)
+            let (at, reason) = faults.committed(mut db, take checked)
             settled = at
             why = take reason
         }
@@ -610,13 +598,13 @@ fn command_case(take input: std.prop.Case[CommandCase, CommandWorld]) -> Result[
                 ((clone(h) : Books), (clone(batch.submits) : List[Submit])),
                 submit_all,
             )
-            let numbers = committed(mut db, take change)
+            let numbers = faults.committed(mut db, take change)
             for item in batch.submits {
                 if !item.abort {
                     list.push(mut want.sent, clone(item))
                 }
             }
-            require(
+            faults.require(
                 list.is_empty(numbers) || numbers[list.len(numbers) - 1] == list.len(want.sent),
                 "an aborted send consumed a ticket",
             )
@@ -632,7 +620,7 @@ fn command_case(take input: std.prop.Case[CommandCase, CommandWorld]) -> Result[
                 "stopped at \(settled) of \(list.len(want.sent)) commands after \(want.asked) requests in \(want.ran) runs: \(why)",
             )
         }
-        let ending: Ending = if round < batches {
+        let ending: faults.Ending = if round < batches {
             clone(input.value.batches[round].ending)
         } else {
             Stop
@@ -642,7 +630,7 @@ fn command_case(take input: std.prop.Case[CommandCase, CommandWorld]) -> Result[
         let peer = task.spawn(
             tasks,
             bytes 4194304,
-            FaultPeer(
+            faults.FaultPeer(
                 port: take port,
                 notes: channel.sender(notes),
                 resume: take resumed,
@@ -652,8 +640,12 @@ fn command_case(take input: std.prop.Case[CommandCase, CommandWorld]) -> Result[
             ),
             model_peer,
         )
-        let Server(stop: take stop, head: take run, ..) = start_books(w, dir, tasks, outside, notes)
-        serve_round(
+        let faults.Server(
+            stop: take stop,
+            head: take run,
+            ..,
+        ) = start_books(w, dir, tasks, outside, notes)
+        faults.serve_round(
             w.clock,
             take stop,
             take run,
@@ -673,7 +665,7 @@ fn command_case(take input: std.prop.Case[CommandCase, CommandWorld]) -> Result[
             )),
             _ => result.unwrap(task.join(take mount)),
         }
-        let PeerEnd(line: take next, state: take after) = result.unwrap(task.join(take peer))
+        let faults.PeerEnd(line: take next, state: take after) = faults.joined(task.join(take peer))
         while let Ok(take note) = channel.try_receive(seen) {
             absorb(mut want, note)?
         }
@@ -700,7 +692,7 @@ fn generated_commands(
     cfg.case_steps = 20000000000
     std.prop.check_tasks(
         tasks,
-        CommandWorld(clock: c, random: r, net: n, telemetry: trace_sink),
+        faults.World(clock: c, random: r, net: n, telemetry: trace_sink),
         cfg,
         command_cases(),
         command_case,

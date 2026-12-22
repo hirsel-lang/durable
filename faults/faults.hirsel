@@ -1,10 +1,18 @@
-// Faults and process endings shared by the generated laws, and the network peer
-// that applies them between a real producer and a receiver.
-type PeerFault: send = Deliver | LoseReply | LoseRequest | Busy | Retired | Late | Cut(bool)
+//! Faults and process endings for the generated laws in this workspace, and the
+//! network peer that applies them between a producer and a receiver. Tests only:
+//! never publish this package or list it outside `tests.dependencies`.
+pub type PeerFault: key + send =
+    Deliver
+    | LoseReply
+    | LoseRequest
+    | Busy
+    | Retired
+    | Late
+    | Cut(bool)
 
-type Ending: send = Stop | Kill | PowerCut
+pub type Ending: send = Stop | Kill | PowerCut
 
-fn pick_ending(mut s: std.prop.Source) -> Ending {
+pub fn pick_ending(mut s: std.prop.Source) -> Ending {
     match std.prop.below(mut s, 3) {
         0 => Stop,
         1 => Kill,
@@ -12,7 +20,7 @@ fn pick_ending(mut s: std.prop.Source) -> Ending {
     }
 }
 
-fn ending_name(ending: Ending) -> String {
+pub fn ending_name(ending: Ending) -> String {
     string.from(
         match ending {
             Stop => "stop",
@@ -36,7 +44,7 @@ fn pick_fault(mut s: std.prop.Source) -> PeerFault {
     }
 }
 
-fn pick_faults(mut s: std.prop.Source) -> List[PeerFault] {
+pub fn pick_faults(mut s: std.prop.Source) -> List[PeerFault] {
     let mut faults: List[PeerFault] = list.new()
     for _i in 0u64 .. std.prop.below(mut s, 12) {
         list.push(mut faults, std.prop.span(mut s, 3, pick_fault))
@@ -44,7 +52,7 @@ fn pick_faults(mut s: std.prop.Source) -> List[PeerFault] {
     take faults
 }
 
-fn show_faults(faults: List[PeerFault], mut out: String) {
+pub fn show_faults(faults: List[PeerFault], mut out: String) {
     string.push(mut out, "faults:")
     for fault in faults {
         string.push(
@@ -63,14 +71,14 @@ fn show_faults(faults: List[PeerFault], mut out: String) {
     }
 }
 
-type Note: send = Asked | Replied | Ran(bool) | Applied(u64, u64) | Killed | Broken(String)
+pub type Note: send = Asked | Replied | Ran(bool) | Applied(u64, u64) | Killed | Broken(String)
 
-type PeerLine: send {
+pub type PeerLine: send {
     turn: u64,
     late: Option[(Bytes, Bytes)]
 }
 
-type FaultPeer[S: send]: send {
+pub type FaultPeer[S: send]: send {
     port: Served[NetOp],
     notes: Sender[Note],
     resume: Receiver[()],
@@ -79,7 +87,7 @@ type FaultPeer[S: send]: send {
     state: S
 }
 
-type PeerEnd[S: send]: send {
+pub type PeerEnd[S: send]: send {
     line: PeerLine,
     state: S
 }
@@ -108,7 +116,7 @@ fn http_answer(status: u64, body: Bytes) -> Bytes {
 // Serves one round. The port ends once every task in the run waits, which joining
 // the round's disk brings about. A live Place never lets that happen, so a case
 // that runs one calls `hang_up`. The receiver's state goes on to the next round.
-fn pump[S: send](
+pub fn pump[S: send](
     take job: FaultPeer[S],
     answer: fn(mut S, Bytes, Bytes, PeerFault, Sender[Note]) -> (u64, Bytes) waits,
 ) -> PeerEnd[S] waits {
@@ -244,14 +252,14 @@ fn pump[S: send](
 }
 
 // Ends the peer after every request already sent to it.
-fn hang_up(outside: Net) waits {
+pub fn hang_up(outside: Net) waits {
     let _ = host.listen(outside, std.net.localhost(0), 1)
 }
 
 // Runs one producer until it goes quiet or a request asks for a cut, then ends
 // it as the case says. `owed` allows the first request time to arrive. Dropping
 // `resume` lets a cut that comes after the end answer instead of waiting.
-fn serve_round[W](
+pub fn serve_round[W](
     clock: Clock,
     take stop: Sender[()],
     take run: Task[Result[runner.Ended, runner.StartError]],
@@ -303,4 +311,177 @@ fn serve_round[W](
         absorb(mut want, note)?
     }
     Ok(())
+}
+
+type Hosted[G: send, H: shareable + inert + send, S: send, A: shareable + send]: send {
+    config: runner.PlaceConfig[G, H, S, A],
+    stop: Receiver[()],
+    status: Latest[runner.Status],
+    watch: Sender[Receiver[runner.Phase]]
+}
+
+fn host_place[G: send, H: shareable + inert + send, S: send, A: shareable + send](
+    take job: Hosted[G, H, S, A],
+) -> Result[runner.Ended, runner.StartError] waits {
+    let Hosted(
+        config: take config,
+        stop: take stop,
+        status: take status,
+        watch: take watch,
+    ) = take job
+    runner.operate(take config, take stop, status, Some(take watch))
+}
+
+pub type Server {
+    addr: Addr,
+    stop: Sender[()],
+    head: Task[Result[runner.Ended, runner.StartError]]
+}
+
+pub fn start_place[G: send, H: shareable + inert + send, S: send, A: shareable + send](
+    take config: runner.PlaceConfig[G, H, S, A],
+) -> Server waits {
+    let tasks = config.tasks
+    let (stop, ending): (Sender[()], Receiver[()]) = channel.new(1)
+    let (
+        watch,
+        watching,
+    ): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) = channel.new(1)
+    let status = result.unwrap(runner.status_root())
+    let need = match runner.operate_task_bytes(config) {
+        Ok(n) => n,
+        Error(problem) => fail(runner.start_text(problem)),
+    }
+    let run: fn(
+        take Hosted[G, H, S, A],
+    ) -> Result[runner.Ended, runner.StartError] waits = host_place
+    let head = task.spawn(
+        tasks,
+        bytes need,
+        Hosted(
+            config: take config,
+            stop: take ending,
+            status: latest.handle(status),
+            watch: take watch,
+        ),
+        run,
+    )
+    let mut ready = false
+    if let Ok(take phases) = channel.receive(watching) {
+        while let Ok(phase) = channel.receive(phases) {
+            if let Ready = phase {
+                ready = true
+                break
+            }
+        }
+    }
+    if !ready {
+        match task.join(take head) {
+            Ok(Error(problem)) => fail(runner.start_text(problem)),
+            _ => fail("the Place ended before it was Ready"),
+        }
+    }
+    Server(addr: option.unwrap(latest.read(status).addr), stop: take stop, head: take head)
+}
+
+pub fn stop_place(take server: Server) waits {
+    let Server(stop: take stop, head: take head, ..) = take server
+    result.unwrap(channel.send(stop, ()))
+    let Ok(Ok(Stopped(_))) = task.join(take head) else {
+        fail("the Place did not stop in order")
+    }
+}
+
+pub fn end_disk(take mount: Task[std.sim.fs.Fs], ending: Ending, seed: u64) -> std.sim.fs.Fs waits {
+    match ending {
+        PowerCut => result.unwrap(std.sim.fs.power_cut(take mount, std.sim.world.plan(seed))),
+        _ => result.unwrap(task.join(take mount)),
+    }
+}
+
+/// The transport key of a request, as the hexadecimal text the sender wrote.
+pub fn request_key(head: Bytes) -> Bytes {
+    let mut lower = string.new()
+    std.string.push_lower(mut lower, result.unwrap(string.from_utf8(clone(head))))
+    let mark = "idempotency-key: \""
+    let from = option.unwrap(std.string.find(lower, 0, mark)) + string.byte_len(mark)
+    let to = option.unwrap(std.string.find(lower, from, "\""))
+    clone(list.slice(string.as_bytes(lower), from, to))
+}
+
+pub fn require(condition: bool, reason: String) {
+    if !condition {
+        fail(string.from(reason))
+    }
+}
+
+pub fn settings() -> store.Opening {
+    let mut options = store.default_settings()
+    options.limits = Some(store.small_place_limits())
+    options.resident_limit = Some(2097152)
+    options.checkpoint_bytes = Some(262144)
+    options.pack_bytes = Some(262144)
+    options.group_bytes = Some(65536)
+    store.writer_opening(Directory, 67108864, options)
+}
+
+pub fn committed[R, E](
+    mut db: store.Db,
+    take change: Result[store.Outcome[R, E], store.Error],
+) -> R waits {
+    let Ok(Committed(store.Done(value: take value, ticket, ..))) = take change else {
+        fail("transaction did not commit")
+    }
+    result.unwrap(store.durable(mut db, ticket))
+    take value
+}
+
+pub fn http_config() -> std.http.Config {
+    std.http.Config(
+        sockets_max: 2u64,
+        http_max: 2u64,
+        upgrades_max: 0u64,
+        conns_max: 2u64,
+        ip_sockets_max: 2u64,
+        refuse_max: 1u64,
+        refuse_ms: 1000u64,
+        inbox_cap: 8u64,
+        head_max: 8192u64,
+        fields_max: 64u64,
+        pipeline_max: 8192u64,
+        body_inline: 16384u64,
+        body_max: 16384,
+        out_cap: 1024u64,
+        handler_bytes: 1048576u64,
+        first_head_ms: 1000u64,
+        idle_ms: 2000u64,
+        head_ms: 1000u64,
+        body_ms: 1000u64,
+        handler_ms: 2000u64,
+        write_ms: 1000u64,
+        drain_ms: 100u64,
+        linger_ms: 5u64,
+        drain_max: 1024u64,
+        streams_max: 0u64,
+        state_max: 0u64,
+        reads_max: 0u64,
+        heartbeat_ms: 0u64,
+        lease: std.stream.DEFAULT_LEASE,
+    )
+}
+
+pub type World: send + plain {
+    clock: Clock,
+    random: Random,
+    net: Net,
+    telemetry: Telemetry
+}
+
+// The task's value. A failed task fails its joiner for the same reason.
+pub fn joined[T](take end: Result[T, JoinError]) -> T {
+    match take end {
+        Ok(take value) => take value,
+        Error(Failed(take causes)) => fail_causes(take causes),
+        Error(Cancelled(take causes)) => fail_causes(take causes),
+    }
 }

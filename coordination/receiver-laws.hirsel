@@ -247,111 +247,7 @@ fn mint(
     Ok(jwtbind.share_public(seed))
 }
 
-type Hosted[G: send, H: shareable + inert + send, S: send, A: shareable + send]: send {
-    config: runner.PlaceConfig[G, H, S, A],
-    stop: Receiver[()],
-    status: Latest[runner.Status],
-    watch: Sender[Receiver[runner.Phase]]
-}
-
-fn host_place[G: send, H: shareable + inert + send, S: send, A: shareable + send](
-    take job: Hosted[G, H, S, A],
-) -> Result[runner.Ended, runner.StartError] waits {
-    let Hosted(
-        config: take config,
-        stop: take stop,
-        status: take status,
-        watch: take watch,
-    ) = take job
-    runner.operate(take config, take stop, status, Some(take watch))
-}
-
-type Server {
-    addr: Addr,
-    stop: Sender[()],
-    head: Task[Result[runner.Ended, runner.StartError]]
-}
-
 // Runs the Place under `runner.operate` on its own directory and returns once it is Ready.
-fn start_place[G: send, H: shareable + inert + send, S: send, A: shareable + send](
-    take config: runner.PlaceConfig[G, H, S, A],
-) -> Server waits {
-    let tasks = config.tasks
-    let (stop, ending): (Sender[()], Receiver[()]) = channel.new(1)
-    let (
-        watch,
-        watching,
-    ): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) = channel.new(1)
-    let status = result.unwrap(runner.status_root())
-    let need = match runner.operate_task_bytes(config) {
-        Ok(n) => n,
-        Error(problem) => fail(runner.start_text(problem)),
-    }
-    let run: fn(
-        take Hosted[G, H, S, A],
-    ) -> Result[runner.Ended, runner.StartError] waits = host_place
-    let head = task.spawn(
-        tasks,
-        bytes need,
-        Hosted(
-            config: take config,
-            stop: take ending,
-            status: latest.handle(status),
-            watch: take watch,
-        ),
-        run,
-    )
-    let mut ready = false
-    if let Ok(take phases) = channel.receive(watching) {
-        while let Ok(phase) = channel.receive(phases) {
-            if let Ready = phase {
-                ready = true
-                break
-            }
-        }
-    }
-    if !ready {
-        match task.join(take head) {
-            Ok(Error(problem)) => fail(runner.start_text(problem)),
-            _ => fail("the Place ended before it was Ready"),
-        }
-    }
-    Server(addr: option.unwrap(latest.read(status).addr), stop: take stop, head: take head)
-}
-
-fn http_config() -> std.http.Config {
-    std.http.Config(
-        sockets_max: 2u64,
-        http_max: 2u64,
-        upgrades_max: 0u64,
-        conns_max: 2u64,
-        ip_sockets_max: 2u64,
-        refuse_max: 1u64,
-        refuse_ms: 1000u64,
-        inbox_cap: 8u64,
-        head_max: 8192u64,
-        fields_max: 64u64,
-        pipeline_max: 8192u64,
-        body_inline: 16384u64,
-        body_max: 16384,
-        out_cap: 1024u64,
-        handler_bytes: 1048576u64,
-        first_head_ms: 1000u64,
-        idle_ms: 2000u64,
-        head_ms: 1000u64,
-        body_ms: 1000u64,
-        handler_ms: 2000u64,
-        write_ms: 1000u64,
-        drain_ms: 100u64,
-        linger_ms: 5u64,
-        drain_max: 1024u64,
-        streams_max: 0u64,
-        state_max: 0u64,
-        reads_max: 0u64,
-        heartbeat_ms: 0u64,
-        lease: std.stream.DEFAULT_LEASE,
-    )
-}
 
 fn start_receiver(
     dir: Dir,
@@ -362,7 +258,7 @@ fn start_receiver(
     g: jwtbind.PublicGrant,
     trace_sink: Telemetry,
     place: ReceiverPlace,
-) -> Server waits {
+) -> faults.Server waits {
     let grants: runner.Grants[
         jwtbind.PublicGrant,
         ReceiverTables,
@@ -383,7 +279,7 @@ fn start_receiver(
             mint_steps: runner.DEFAULT_STEPS,
         )),
     )
-    let mut sizes = settings().settings
+    let mut sizes = faults.settings().settings
     // Each open keyed claim reserves enough resident pages for its terminal write.
     sizes.resident_limit = Some(16777216)
     let (err, _) = provide.stderr(bytes 0, None)
@@ -396,7 +292,7 @@ fn start_receiver(
         app: runner.no_http_app(),
         managed: list.new(),
         fallback: None,
-        http: http_config(),
+        http: faults.http_config(),
         err,
         relay: runner.RelayConfig(http_max: 2, sends_max: 2, positions_max: 2, arg_max: 262144),
         server_bytes: Some(25165824),
@@ -437,15 +333,7 @@ fn start_receiver(
         http: Some(take app),
         members: None,
     )
-    start_place(take config)
-}
-
-fn stop_receiver(take server: Server) waits {
-    let Server(stop: take stop, head: take head, ..) = take server
-    result.unwrap(channel.send(stop, ()))
-    let Ok(Ok(Stopped(_))) = task.join(take head) else {
-        fail("the receiver did not stop in order")
-    }
+    faults.start_place(take config)
 }
 
 const PUBLIC_KEYS: String =
@@ -598,7 +486,7 @@ fn reservation_op(id: u64, phase: reservation.Phase) -> delivery.Operation {
 fn send_proof(
     net: Net,
     c: Clock,
-    server: Server,
+    server: faults.Server,
     token: String,
     key: Bytes,
     op: delivery.Operation,
@@ -619,7 +507,7 @@ fn phase_result(proof: delivery.Proof, outcome: reservation.Outcome) {
     let Phase(receipt) = view proof else {
         fail("expected phase receipt")
     }
-    require(receipt.outcome == outcome, "unexpected business receipt")
+    faults.require(receipt.outcome == outcome, "unexpected business receipt")
 }
 
 /// bug: transport eviction or reopening the participant loses a prepare, repeats settlement or revives a voided leg.
@@ -652,7 +540,10 @@ fn participant_persistence(
     let Ok(person) = identity else {
         fail("signed fixture did not bind")
     }
-    require(authorized(person.caller, prepare), "fixture issuer, target or coordinator differs")
+    faults.require(
+        authorized(person.caller, prepare),
+        "fixture issuer, target or coordinator differs",
+    )
     let format: std.json.Format[delivery.Wire] = result.unwrap(std.json.typed())
     let input = delivery.Wire(operation: clone(prepare))
     let mut text = string.new()
@@ -660,7 +551,7 @@ fn participant_persistence(
     result.unwrap(std.json.push_typed(mut text, format, input, mut scratch))
     let body = string.into_bytes(take text)
     let parsed = result.unwrap(std.json.decode_typed(format, (clone(body) : Bytes), 262144))
-    require(parsed.operation == prepare, "wire request changed in JSON")
+    faults.require(parsed.operation == prepare, "wire request changed in JSON")
     let mut headers: List[(String, Bytes)] = list.new()
     list.push(mut headers, ("idempotency-key", b"\"70726570617265\""))
     list.push(mut headers, ("authorization", clone(string.as_bytes(SESSION_ONE))))
@@ -675,11 +566,11 @@ fn participant_persistence(
         fail("valid claim refused before HTTP")
     }
     let bad = post(net, c, first.addr, "/receive", "unauthenticated", b"prepare", prepare)
-    require(bad.status == 401, "unauthenticated reserve")
+    faults.require(bad.status == 401, "unauthenticated reserve")
     let held = send_proof(net, c, first, SESSION_ONE, b"prepare", prepare)
     phase_result(held, Held)
     let duplicate = post(net, c, first.addr, "/receive", SESSION_ONE, b"prepare", prepare)
-    require(
+    faults.require(
         duplicate.replayed && duplicate.proof == Some((clone(held) : delivery.Proof)),
         "transport replay",
     )
@@ -692,7 +583,7 @@ fn participant_persistence(
         reservation_op(2, Void(Deadline)),
     )
     phase_result(voided, Released(Deadline))
-    stop_receiver(take first)
+    faults.stop_place(take first)
     host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 1501))
     let second = start_receiver(
         dir,
@@ -705,13 +596,13 @@ fn participant_persistence(
         code.describe(receiver_register),
     )
     let replay = post(net, c, second.addr, "/receive", SESSION_TWO, b"prepare", prepare)
-    require(
+    faults.require(
         !replay.replayed && replay.proof == Some((clone(held) : delivery.Proof)),
         "business replay after transport expiry",
     )
     let terminal = send_proof(net, c, second, SESSION_TWO, b"commit", reservation_op(1, Commit))
     phase_result(terminal, Posted)
-    require(
+    faults.require(
         send_proof(net, c, second, SESSION_TWO, b"late-prepare", prepare) == held,
         "original reserve receipt after commit",
     )
@@ -728,18 +619,24 @@ fn participant_persistence(
         b"fresh-status",
         reservation_op(1, Commit),
     )
-    require(found.proof == Some((clone(terminal) : delivery.Proof)), "lost reply did not resolve")
-    stop_receiver(take second)
-    let mut db = store.open(tasks, dir, c, r, settings())?
+    faults.require(
+        found.proof == Some((clone(terminal) : delivery.Proof)),
+        "lost reply did not resolve",
+    )
+    faults.stop_place(take second)
+    let mut db = store.open(tasks, dir, c, r, faults.settings())?
     let h = store.bind_declaration(mut db, Open, receiver_schema)?
     let rd = store.reader(db)?
     let snap = store.snapshot(db)
     let cash = option.unwrap(store.get(rd, snap, h.accounts, b"cash")?)
-    require(
+    faults.require(
         cash.available == 7 && cash.pending_debits == 0 && cash.pending_credits == 0,
         "participant ledger after reopen",
     )
-    require(store.get(rd, snap, h.effects, b"postings")? == Some(4u64), "participant write count")
+    faults.require(
+        store.get(rd, snap, h.effects, b"postings")? == Some(4u64),
+        "participant write count",
+    )
     let _ = take auth_hand
     store.close(take db)
 }

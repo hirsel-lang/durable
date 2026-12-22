@@ -142,7 +142,7 @@ fn admission_bytes(mut tx: store.Tx, h: Local) -> Result[(), command.Error] {
     let Error(cost) = measure else {
         fail("measurement committed")
     }
-    require(cost > 8, "missing framing")
+    faults.require(cost > 8, "missing framing")
     for budget in [cost - 1, cost] {
         let mut policy = local_policy()
         policy.pending_bytes = budget
@@ -152,13 +152,13 @@ fn admission_bytes(mut tx: store.Tx, h: Local) -> Result[(), command.Error] {
                 command.open_sender(mut draft, h.commands, route, local_target(), policy, 1)?
                 let _ = queue_change(mut draft, h)?
                 let used = command.usage(draft, h.commands, limited_stream())?
-                require(used.pending == 1 && used.charged == budget, "reservation")
+                faults.require(used.pending == 1 && used.charged == budget, "reservation")
                 Error(Conflict)
             },
         )
         match trial {
-            Error(Conflict) => require(budget == cost, "over budget accepted"),
-            Error(Exhausted) => require(budget < cost, "exact budget refused"),
+            Error(Conflict) => faults.require(budget == cost, "over budget accepted"),
+            Error(Exhausted) => faults.require(budget < cost, "exact budget refused"),
             _ => fail("unexpected budget response"),
         }
     }
@@ -239,7 +239,7 @@ fn fences(mut tx: store.Tx, h: Local) -> Result[(), command.Error] {
         fail("stale worker authorized")
     }
     runner.triggers.park_doubt(mut tx, h.triggers, active, 1, 1) ?=> Trigger
-    require(
+    faults.require(
         command.status(tx, h.commands, local_ticket(1), digit_contract())? == Blocked(Parked, 0u64),
         "lost operator hold",
     )
@@ -248,7 +248,7 @@ fn fences(mut tx: store.Tx, h: Local) -> Result[(), command.Error] {
     }
     runner.triggers.release(mut tx, h.triggers, run, None) ?=> Trigger
     runner.triggers.cancel_obligation(mut tx, h.triggers, run) ?=> Trigger
-    require(
+    faults.require(
         command.status(tx, h.commands, local_ticket(1), digit_contract())?
             == Blocked(Cancelled, 0u64),
         "lost cancellation",
@@ -257,7 +257,7 @@ fn fences(mut tx: store.Tx, h: Local) -> Result[(), command.Error] {
         fail("escaped cancel")
     }
     runner.triggers.finish_cancel(mut tx, h.triggers, p) ?=> Trigger
-    require(
+    faults.require(
         command.status(tx, h.commands, local_ticket(1), digit_contract())?
             == Blocked(Interrupted, 0u64),
         "lost head",
@@ -289,7 +289,7 @@ fn restored_writer(
         capture,
         c,
         r,
-        settings(),
+        faults.settings(),
         b"0123456789abcdef",
     ))
     let child = result
@@ -299,13 +299,13 @@ fn restored_writer(
         branch,
         c,
         r,
-        settings(),
+        faults.settings(),
         Latest,
         store.restore_attempt(r),
     ))
-    let mut db = store.open(tasks, branch, c, r, settings())?
+    let mut db = store.open(tasks, branch, c, r, faults.settings())?
     let h = store.bind_declaration(mut db, Open, local_schema)?
-    require(
+    faults.require(
         store.identity(db) == child.child && !runner.triggers.serving_origin(run, child.child),
         "restored job gained authority",
     )
@@ -313,17 +313,17 @@ fn restored_writer(
     let Aborted(store.Undone(value: Conflict, ..)) = change else {
         fail("restored writer admitted")
     }
-    require(usage(db, h).pending == 2, "restored queue changed")
+    faults.require(usage(db, h).pending == 2, "restored queue changed")
     store.close(take db)
 }
 
 @test
 fn ordered_commands(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Error] waits {
     let dir = directory(root)
-    let mut db = store.open(tasks, dir, c, r, settings())?
+    let mut db = store.open(tasks, dir, c, r, faults.settings())?
     let h = store.bind_declaration(mut db, Migrate, local_schema)?
     let change = store.run(mut db, None, h, register_local)
-    committed(mut db, take change)
+    faults.committed(mut db, take change)
     let aborted = store.run(
         mut db,
         None,
@@ -336,7 +336,7 @@ fn ordered_commands(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), 
     let Aborted(store.Undone(value: Conflict, ..)) = aborted else {
         fail("rollback")
     }
-    require(
+    faults.require(
         usage(db, h).pending == 0
             && usage(db, h).charged == 0
             && store.get(store.reader(db)?, store.snapshot(db), h.business, b"changed")? == None,
@@ -345,8 +345,8 @@ fn ordered_commands(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), 
     let mut observed: List[u64] = list.new()
     for number in [1u64, 2u64] {
         let change = store.run(mut db, None, h, queue_change)
-        let actual = committed(mut db, take change)
-        require(actual == local_ticket(number), "ticket order")
+        let actual = faults.committed(mut db, take change)
+        faults.require(actual == local_ticket(number), "ticket order")
         list.push(mut observed, actual.number)
     }
     observed_trace(observed)
@@ -355,7 +355,7 @@ fn ordered_commands(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), 
         fail("queue overflow")
     }
     let guarded = store.run(mut db, None, h, fences)
-    committed(mut db, take guarded)
+    faults.committed(mut db, take guarded)
     let before = usage(db, h)
     let run = option.unwrap(before.run)
     let launched = store.run(
@@ -374,28 +374,28 @@ fn ordered_commands(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), 
             runner.triggers.finish_launch_refused(mut tx, env.0.triggers, attempt, 8192, 4096)
         },
     )
-    committed(mut db, take launched)
+    faults.committed(mut db, take launched)
     store.close(take db)?
     restored_writer(root, dir, c, r, tasks, run)?
-    let mut reopened = store.open(tasks, dir, c, r, settings())?
+    let mut reopened = store.open(tasks, dir, c, r, faults.settings())?
     let v = store.bind_declaration(mut reopened, Open, local_schema)?
-    require(usage(reopened, v) == before, "restart changed pending reservations")
+    faults.require(usage(reopened, v) == before, "restart changed pending reservations")
     for _i in 0u64 .. 10u64 {
         let retry = store.run(
             mut reopened,
             None,
             v,
             fn(mut tx, t) -> Result[(), command.Error] {
-                require(
+                faults.require(
                     command.status(tx, t.commands, local_ticket(1), digit_contract())?
                         == Blocked(Launch, 1u64),
                     "launch refusal",
                 )
-                require(
+                faults.require(
                     command.status(tx, t.commands, local_ticket(2), digit_contract())? == Pending,
                     "head overtaken",
                 )
-                require(
+                faults.require(
                     command.status(tx, t.commands, local_ticket(3), digit_contract())? == Unknown,
                     "unissued",
                 )
@@ -406,7 +406,7 @@ fn ordered_commands(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), 
             fail("retried while outstanding refusal retained")
         }
     }
-    require(
+    faults.require(
         runner.triggers.count_outcomes(
             store.reader(reopened)?,
             store.snapshot(reopened),

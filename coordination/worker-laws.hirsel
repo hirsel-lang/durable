@@ -64,7 +64,7 @@ fn start_producer(
         (),
     ] = runner.PlaceConfig(
         backing: runner.disk_backing(dir),
-        sizes: settings().settings,
+        sizes: faults.settings().settings,
         selection: Reopen,
         place: code.describe(producer_register),
         n_place: 4194304,
@@ -87,7 +87,7 @@ fn start_producer(
         http: None,
         members: None,
     )
-    let Server(stop: take stop, head: take run, ..) = start_place(take cfg)
+    let faults.Server(stop: take stop, head: take run, ..) = faults.start_place(take cfg)
     ProducerHostRun(stop: take stop, finished: take seen, run: take run)
 }
 
@@ -167,7 +167,7 @@ fn request_at(c: Clock, from: Receiver[Bytes], path: String) -> bool waits {
         return false
     }
     let head = result.unwrap(string.from_utf8(take raw))
-    require(std.string.find(head, 0, path) != None, "wrong recovery endpoint")
+    faults.require(std.string.find(head, 0, path) != None, "wrong recovery endpoint")
     true
 }
 
@@ -181,7 +181,7 @@ fn worker_recovery(
     trace_sink: Telemetry,
 ) -> Result[(), store.Error] waits {
     let dir = directory(root)
-    let mut db = store.open(tasks, dir, c, r, settings())?
+    let mut db = store.open(tasks, dir, c, r, faults.settings())?
     let h = store.bind_declaration(mut db, Migrate, producer_schema)?
     let change = store.run(
         mut db,
@@ -195,7 +195,7 @@ fn worker_recovery(
             fanout.stage(mut tx, t.messages, t.workers, targets(), m, 1)
         },
     )
-    committed(mut db, take change)
+    faults.committed(mut db, take change)
     let original = work(db, h, Target(b"A"))
     store.close(take db)?
     for boundary in 0u64 .. 2u64 {
@@ -229,7 +229,7 @@ fn worker_recovery(
                 Error(_) => fail("producer task fault"),
                 _ => (),
             }
-            let mut idle_db = store.open(tasks, dir, c, r, settings())?
+            let mut idle_db = store.open(tasks, dir, c, r, faults.settings())?
             let handles = store.bind_declaration(mut idle_db, Open, producer_schema)?
             let outcome = runner.triggers.outcome(
                 store.reader(idle_db)?,
@@ -287,14 +287,14 @@ fn worker_recovery(
             let mut bytes_out = string.into_bytes(take response)
             list.append(mut bytes_out, body)
             result.unwrap(channel.send(reply, take bytes_out))
-            require(result.unwrap(channel.receive(completed)), "recorded worker fold failed")
+            faults.require(result.unwrap(channel.receive(completed)), "recorded worker fold failed")
             result.unwrap(channel.send(stop, ()))
             let Ok(Ok(Stopped(_))) = task.join(take run) else {
                 fail("the producer did not stop in order")
             }
-            result.unwrap(task.join(take peer))
+            faults.joined(task.join(take peer))
         }
-        let mut inspected = store.open(tasks, dir, c, r, settings())?
+        let mut inspected = store.open(tasks, dir, c, r, faults.settings())?
         let schema = store.bind_declaration(mut inspected, Open, producer_schema)?
         let observed = work(inspected, schema, Target(b"A"))
         let recorded: Option[
@@ -311,22 +311,22 @@ fn worker_recovery(
             schema.steps,
             runner.steps.StepId(run: original.run, index: 1),
         )?
-        require(
+        faults.require(
             observed.run == original.run && observed.wire_key == original.wire_key,
             "durable worker identity changed",
         )
         if boundary == 0 {
-            require(
+            faults.require(
                 recorded == None && folded == None && observed.disposition == Open,
                 "in-flight send crossed acknowledgement cut",
             )
         } else {
-            require(
+            faults.require(
                 recorded == Some(Ok((clone(verified) : delivery.Proof))),
                 "lookup journal lacks the receiver proof",
             )
-            require(folded == Some(Ok(())), "missing committed fold")
-            require(
+            faults.require(folded == Some(Ok(())), "missing committed fold")
+            faults.require(
                 observed.disposition == Confirmed(clone(verified)),
                 "obligation lacks the receiver proof",
             )

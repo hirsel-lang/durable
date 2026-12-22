@@ -9,13 +9,13 @@ type Chore: send {
 
 type DeliveryBatch: send {
     tasks: List[Chore],
-    ending: Ending,
-    receiver: Ending
+    ending: faults.Ending,
+    receiver: faults.Ending
 }
 
 type DeliveryCase: send {
     batches: List[DeliveryBatch],
-    faults: List[PeerFault]
+    faults: List[faults.PeerFault]
 }
 
 fn pick_errand(mut s: std.prop.Source) -> Chore {
@@ -43,8 +43,8 @@ fn pick_errand(mut s: std.prop.Source) -> Chore {
 }
 
 fn pick_delivery_batch(mut s: std.prop.Source) -> DeliveryBatch {
-    let ending = pick_ending(mut s)
-    let receiver = pick_ending(mut s)
+    let ending = faults.pick_ending(mut s)
+    let receiver = faults.pick_ending(mut s)
     let mut tasks: List[Chore] = list.new()
     for _i in 0u64 .. 1 + std.prop.below(mut s, 3) {
         list.push(mut tasks, std.prop.span(mut s, 2, pick_errand))
@@ -69,10 +69,10 @@ fn show_deliveries(value: DeliveryCase, mut out: String) {
             }
         }
         string.push(
-            mut out, " ] \(ending_name(batch.ending)) receiver \(ending_name(batch.receiver)) ",
+            mut out, " ] \(faults.ending_name(batch.ending)) receiver \(faults.ending_name(batch.receiver)) ",
         )
     }
-    show_faults(value.faults, mut out)
+    faults.show_faults(value.faults, mut out)
 }
 
 fn delivery_cases() -> std.prop.Gen[DeliveryCase] {
@@ -82,7 +82,7 @@ fn delivery_cases() -> std.prop.Gen[DeliveryCase] {
             for _i in 0u64 .. 1 + std.prop.below(mut s, 3) {
                 list.push(mut batches, std.prop.span(mut s, 1, pick_delivery_batch))
             }
-            DeliveryCase(batches: take batches, faults: pick_faults(mut s))
+            DeliveryCase(batches: take batches, faults: faults.pick_faults(mut s))
         },
         show_deliveries,
     )
@@ -113,7 +113,7 @@ fn turn_gate(mut peer: RealReceiver, shut: bool) waits {
         encoded(mark),
         Publish(gate(peer.gate, shut)),
     )
-    require(reply.status == 200, "the gate did not turn")
+    faults.require(reply.status == 200, "the gate did not turn")
 }
 
 // Passes a request to the real receiver Place. A refusing receiver recovers
@@ -122,18 +122,13 @@ fn forward(
     mut peer: RealReceiver,
     head: Bytes,
     body: Bytes,
-    fault: PeerFault,
-    _notes: Sender[Note],
+    fault: faults.PeerFault,
+    _notes: Sender[faults.Note],
 ) -> (u64, Bytes) waits {
     let text = result.unwrap(string.from_utf8(clone(head)))
-    let mut lower = string.new()
-    std.string.push_lower(mut lower, text)
-    let mark = "idempotency-key: \""
-    let from = option.unwrap(std.string.find(lower, 0, mark)) + string.byte_len(mark)
-    let to = option.unwrap(std.string.find(lower, from, "\""))
     let mut key: Bytes = list.new()
-    require(
-        std.hex.decode(mut key, list.slice(string.as_bytes(lower), from, to)),
+    faults.require(
+        std.hex.decode(mut key, faults.request_key(head)),
         "the producer sent a malformed key",
     )
     let path = if std.string.starts_with(text, "POST /lookup ") {
@@ -153,9 +148,9 @@ fn forward(
     if refuses {
         turn_gate(mut peer, false)
         if !first.replayed {
-            require(first.status == 409, "a shut receiver accepted a request")
+            faults.require(first.status == 409, "a shut receiver accepted a request")
             let again = post_raw(peer.net, peer.clock, peer.addr, path, SESSION_TWO, key, body)
-            require(
+            faults.require(
                 again.status == 409 && again.replayed,
                 "the recovered receiver did not replay its refusal",
             )
@@ -164,8 +159,8 @@ fn forward(
     ((int.widen(first.status) : u64), clone(first.body))
 }
 
-fn real_peer(take job: FaultPeer[RealReceiver]) -> PeerEnd[RealReceiver] waits {
-    pump(take job, forward)
+fn real_peer(take job: faults.FaultPeer[RealReceiver]) -> faults.PeerEnd[RealReceiver] waits {
+    faults.pump(take job, forward)
 }
 
 type Owed: send {
@@ -245,7 +240,7 @@ fn run_errand(
                 said(value),
                 route,
             )?
-            require(version == list.len(owed.values) + 1, "a publication skipped a version")
+            faults.require(version == list.len(owed.values) + 1, "a publication skipped a version")
             Ok(())
         },
         Buy(cancelling) => {
@@ -349,18 +344,20 @@ fn audit_deliveries(
             let saved = fanout.target_status(tx, h.workers, b"checkout", id, target_name(t))
                 ?=> Store
             let Some(row) = saved else {
-                require(!has(owed.messages[i], t) && count == 0, "an obligation disappeared")
+                faults.require(!has(owed.messages[i], t) && count == 0, "an obligation disappeared")
                 continue
             }
-            require(has(owed.messages[i], t), "an aborted message left an obligation")
-            require(count <= 1, "a notice took effect twice")
+            faults.require(has(owed.messages[i], t), "an aborted message left an obligation")
+            faults.require(count <= 1, "a notice took effect twice")
             match row.disposition {
                 Open => {
                     open = Some("a notice")
                 },
-                Confirmed(_) => require(count == 1 && t != 2, "a confirmed notice had no effect"),
+                Confirmed(
+                    _,
+                ) => faults.require(count == 1 && t != 2, "a confirmed notice had no effect"),
                 Dead(Refused(..)) => {
-                    require(count == 0 && t == 2, "a refused notice took effect")
+                    faults.require(count == 0 && t == 2, "a refused notice took effect")
                 },
                 Dead(NoProof) => {
                     open = Some("a dead letter")
@@ -384,9 +381,9 @@ fn audit_deliveries(
     }
     let sayings = list.len(owed.values)
     match outbox.state(tx, h.publications, b"checkout", b"statement") ?=> Store {
-        None => require(sayings == 0, "a publication disappeared"),
+        None => faults.require(sayings == 0, "a publication disappeared"),
         Some(state) => {
-            require(
+            faults.require(
                 state.latest.version == sayings
                     && state.latest.value == said(owed.values[sayings - 1]),
                 "the producer holds another publication",
@@ -418,26 +415,26 @@ fn audit_deliveries(
         }
         let commits = state.order.decision == (CommitDecided : reservation.Decision)
         if let AtOnce = owed.orders[i] {
-            require(!commits, "a cancelled order committed")
+            faults.require(!commits, "a cancelled order committed")
         }
         for leg in 0u64 .. 3 {
             let Some(row) = view far.legs[i * 3 + leg] else {
                 fail("the receiver lost a finished leg")
             }
-            require(
+            faults.require(
                 row.terminal_receipt == state.order.progress[leg].terminal_receipt,
                 "the receiver and coordinator hold different endings",
             )
             let posted = option.unwrap(clone(row.terminal_receipt)).outcome
                 == (Posted : reservation.Outcome)
-            require(posted == commits, "an order ended with mixed legs")
+            faults.require(posted == commits, "an order ended with mixed legs")
         }
     }
     if busy {
         open = Some("an order")
     } else if list.len(owed.orders) > 0 {
         let cash = option.unwrap(clone(far.account))
-        require(
+        faults.require(
             cash.available == 10 && cash.pending_debits == 0 && cash.pending_credits == 0,
             "finished orders moved the balance or kept a hold",
         )
@@ -445,7 +442,7 @@ fn audit_deliveries(
     Ok(take open)
 }
 
-fn count_asked(mut asked: u64, note: Note) -> Result[(), String] {
+fn count_asked(mut asked: u64, note: faults.Note) -> Result[(), String] {
     match note {
         Asked => {
             asked += 1
@@ -456,22 +453,15 @@ fn count_asked(mut asked: u64, note: Note) -> Result[(), String] {
     Ok(())
 }
 
-fn end_disk(take mount: Task[std.sim.fs.Fs], ending: Ending, seed: u64) -> std.sim.fs.Fs waits {
-    match ending {
-        PowerCut => result.unwrap(std.sim.fs.power_cut(take mount, std.sim.world.plan(seed))),
-        _ => result.unwrap(task.join(take mount)),
-    }
-}
-
 fn delivery_case(
-    take input: std.prop.Case[DeliveryCase, CommandWorld],
+    take input: std.prop.Case[DeliveryCase, faults.World],
 ) -> Result[(), String] waits {
     let w = input.context
     let tasks = input.tasks
-    let (notes, seen): (Sender[Note], Receiver[Note]) = channel.new(4096)
+    let (notes, seen): (Sender[faults.Note], Receiver[faults.Note]) = channel.new(4096)
     let (auth_time, take auth_hand) = provide.clock(0, 1500000)
     let valid = verifier(auth_time)
-    let mut line = PeerLine(turn: 0, late: None)
+    let mut line = faults.PeerLine(turn: 0, late: None)
     let mut gates = 0u64
     let mut asked = 0u64
     let mut owed = Owed(
@@ -494,7 +484,8 @@ fn delivery_case(
             far_dir,
             far_mount,
         ) = std.sim.fs.mount(tasks, w.clock, take far, 262144, bytes 33554432)
-        let mut sink = result.unwrap(store.open(tasks, far_dir, w.clock, w.random, settings()))
+        let mut sink = result
+            .unwrap(store.open(tasks, far_dir, w.clock, w.random, faults.settings()))
         let rows = result.unwrap(store.bind_declaration(mut sink, mode, receiver_schema))
         let looked = result
             .unwrap(store.look(
@@ -509,7 +500,7 @@ fn delivery_case(
         }
         result.unwrap(store.close(take sink))
         let (dir, mount) = std.sim.fs.mount(tasks, w.clock, take near, 262144, bytes 33554432)
-        let mut db = result.unwrap(store.open(tasks, dir, w.clock, w.random, settings()))
+        let mut db = result.unwrap(store.open(tasks, dir, w.clock, w.random, faults.settings()))
         let h = result.unwrap(store.bind_declaration(mut db, mode, producer_schema))
         let checked = store.run(
             mut db,
@@ -517,7 +508,7 @@ fn delivery_case(
             ((clone(h) : Producer), (clone(owed) : Owed), take facts),
             audit_deliveries,
         )
-        let mut open = committed(mut db, take checked)
+        let mut open = faults.committed(mut db, take checked)
         if round < batches {
             let work: List[Chore] = clone(input.value.batches[round].tasks)
             let change = store.run(
@@ -526,7 +517,7 @@ fn delivery_case(
                 ((clone(h) : Producer), (clone(owed) : Owed), take work),
                 run_errands,
             )
-            owed = committed(mut db, take change)
+            owed = faults.committed(mut db, take change)
             open = Some("new work")
         }
         result.unwrap(store.close(take db))
@@ -563,19 +554,19 @@ fn delivery_case(
                     b"final",
                     Publish(clone(last)),
                 )
-                require(
+                faults.require(
                     sink_now.proof == Some(Published(take last)),
                     "the receiver holds another publication",
                 )
             }
-            stop_receiver(take server)
+            faults.stop_place(take server)
             drop(take dir)
             drop(take far_dir)
             let _ = result.unwrap(task.join(take mount))
             let _ = result.unwrap(task.join(take far_mount))
             break
         }
-        let (ending, receiver): (Ending, Ending) = if round < batches {
+        let (ending, receiver): (faults.Ending, faults.Ending) = if round < batches {
             (clone(input.value.batches[round].ending), clone(input.value.batches[round].receiver))
         } else {
             (Stop, Stop)
@@ -585,7 +576,7 @@ fn delivery_case(
         let peer = task.spawn(
             tasks,
             bytes 8388608,
-            FaultPeer(
+            faults.FaultPeer(
                 port: take port,
                 notes: channel.sender(notes),
                 resume: take resumed,
@@ -601,7 +592,7 @@ fn delivery_case(
             run: take run,
         ) = start_producer(dir, w.clock, w.random, tasks, w.net, outside, w.telemetry)
         drop(take finished)
-        serve_round(
+        faults.serve_round(
             w.clock,
             take stop,
             take run,
@@ -613,25 +604,25 @@ fn delivery_case(
             count_asked,
         )?
         drop(take dir)
-        hang_up(outside)
-        let PeerEnd(line: take next, state: take after) = result.unwrap(task.join(take peer))
+        faults.hang_up(outside)
+        let faults.PeerEnd(line: take next, state: take after) = faults.joined(task.join(take peer))
         while let Ok(take note) = channel.try_receive(seen) {
             count_asked(mut asked, note)?
         }
         line = take next
         gates = after.gate
         match receiver {
-            Stop => stop_receiver(take server),
+            Stop => faults.stop_place(take server),
             _ => {
-                let Server(head: take running, ..) = take server
+                let faults.Server(head: take running, ..) = take server
                 let mut head = take running
                 task.cancel(mut head)
                 let _ = task.join(take head)
             },
         }
         drop(take far_dir)
-        near = end_disk(take mount, ending, input.world_seed + round * 2)
-        far = end_disk(take far_mount, receiver, input.world_seed + round * 2 + 1)
+        near = faults.end_disk(take mount, ending, input.world_seed + round * 2)
+        far = faults.end_disk(take far_mount, receiver, input.world_seed + round * 2 + 1)
         round += 1
     }
     let _ = take auth_hand
@@ -657,7 +648,7 @@ fn generated_deliveries(
     cfg.case_steps = 1 << 44
     std.prop.check_tasks(
         tasks,
-        CommandWorld(clock: c, random: r, net: n, telemetry: trace_sink),
+        faults.World(clock: c, random: r, net: n, telemetry: trace_sink),
         cfg,
         delivery_cases(),
         delivery_case,

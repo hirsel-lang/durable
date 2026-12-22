@@ -190,7 +190,7 @@ fn park(mut db: store.Db, h: Producer, row: delivery.Row, mark: Mark) waits {
             Ok(())
         },
     )
-    committed(mut db, take done)
+    faults.committed(mut db, take done)
 }
 
 fn check_park(
@@ -243,7 +243,7 @@ fn supervise_row(mut db: store.Db, h: Producer, row: delivery.Row) waits {
             )
         },
     )
-    committed(mut db, take edit)
+    faults.committed(mut db, take edit)
 }
 
 /// bug: admission, deadline or the last acknowledgement commits without its obligations, or a restored writer dispatches a parent's payment.
@@ -275,14 +275,14 @@ fn checkout_persistence(
     let epoch = host.wall_ms(c)
     let (time, take hand) = provide.clock(0, epoch)
     let mut ticks = take hand
-    let mut db = store.open(tasks, dir, time, r, settings())?
+    let mut db = store.open(tasks, dir, time, r, faults.settings())?
     let h = store.bind_declaration(mut db, Migrate, producer_schema)?
     let p = split_plan(1, epoch + 120000)
-    require(
+    faults.require(
         !submit_call(mut db, h, p, true) && inspect_order(db, h, 1) == None,
         "admission rollback left an order",
     )
-    require(
+    faults.require(
         submit_call(mut db, h, p, false) && submit_call(mut db, h, p, false),
         "submission replay",
     )
@@ -305,18 +305,18 @@ fn checkout_persistence(
                 fail("checkout wake has no obligation")
             }
             let at = option.unwrap(map.remove(mut wakes, key))
-            require(
+            faults.require(
                 runner.triggers.pending_due(pending) == At(at),
                 "checkout wake changed its deadline",
             )
         }
     }
-    require(map.len(wakes) == 0, "missing checkout wake")
+    faults.require(map.len(wakes) == 0, "missing checkout wake")
     let mut changed: reservation.order.Plan = clone(p)
     changed.legs[0].amount = 4
-    require(!submit_call(mut db, h, changed, false), "changed original plan")
+    faults.require(!submit_call(mut db, h, changed, false), "changed original plan")
     store.close(take db)?
-    let mut writer = store.open(tasks, dir, time, r, settings())?
+    let mut writer = store.open(tasks, dir, time, r, faults.settings())?
     let heads = store.bind_declaration(mut writer, Open, producer_schema)?
     let marks: Inline[Mark, 3] = [Doubt, Fingerprint, Revision]
     for i in 0u64 .. 3u64 {
@@ -340,7 +340,7 @@ fn checkout_persistence(
                 runner.triggers.release(mut tx, env.0.triggers, env.1, Some(b"original"))
             },
         )
-        committed(mut writer, take edit)
+        faults.committed(mut writer, take edit)
     }
     for row in frozen {
         let receipt = send_proof(net, c, server, SESSION_ONE, row.wire_key, row.job.op)
@@ -348,14 +348,14 @@ fn checkout_persistence(
         observe(mut writer, heads, row, receipt)
     }
     let decided = option.unwrap(inspect_order(writer, heads, 1))
-    require(
+    faults.require(
         decided.order.decision == CommitDecided
             && phase_work(writer, heads, p.legs[1], Commit) == None,
         "credit eligible at decision",
     )
     store.close(take writer)?
     clock.set_wall(mut ticks, epoch + 121000)
-    let mut checkout = store.open(tasks, dir, time, r, settings())?
+    let mut checkout = store.open(tasks, dir, time, r, faults.settings())?
     let tables = store.bind_declaration(mut checkout, Open, producer_schema)?
     for i in 0u64 .. 3u64 {
         let row = option.unwrap(phase_work(checkout, tables, p.legs[i], Commit))
@@ -370,17 +370,17 @@ fn checkout_persistence(
             row.wire_key,
             row.job.op,
         )
-        require(
+        faults.require(
             lookup_reply.proof == Some((clone(receipt) : delivery.Proof)),
             "lost terminal reply",
         )
         observe(mut checkout, tables, row, receipt)
         observe(mut checkout, tables, row, receipt)
         let current = option.unwrap(inspect_order(checkout, tables, 1))
-        require(reservation.order.complete(current.order) == (i == 2), "completion cut")
+        faults.require(reservation.order.complete(current.order) == (i == 2), "completion cut")
     }
     let late = split_plan(2, epoch + 180000)
-    require(submit_call(mut checkout, tables, late, false), "deadline admission")
+    faults.require(submit_call(mut checkout, tables, late, false), "deadline admission")
     let last = option.unwrap(phase_work(checkout, tables, late.legs[2], Reserve))
     clock.set_wall(mut ticks, epoch + 180000)
     let advance = store.run(
@@ -397,7 +397,7 @@ fn checkout_persistence(
             )
         },
     )
-    committed(mut checkout, take advance)
+    faults.committed(mut checkout, take advance)
     for leg in late.legs {
         let row = option.unwrap(phase_work(checkout, tables, leg, Void(Deadline)))
         let receipt = send_proof(net, c, server, SESSION_TWO, row.wire_key, row.job.op)
@@ -408,7 +408,7 @@ fn checkout_persistence(
     phase_result(delayed, Declined(Aborted(Deadline)))
     observe(mut checkout, tables, last, delayed)
     let aborted = option.unwrap(inspect_order(checkout, tables, 2))
-    require(
+    faults.require(
         aborted.order.decision == AbortDecided(Deadline)
             && reservation.order.complete(aborted.order),
         "deadline cut",
@@ -428,13 +428,13 @@ fn checkout_persistence(
         child,
         time,
         r,
-        settings(),
+        faults.settings(),
         Latest,
         store.restore_attempt(r),
     ))
-    let mut restored = store.open(tasks, child, time, r, settings())?
+    let mut restored = store.open(tasks, child, time, r, faults.settings())?
     let inherited = store.bind_declaration(mut restored, Open, producer_schema)?
-    require(
+    faults.require(
         !submit_call(mut restored, inherited, split_plan(3, epoch + 240000), false),
         "restored coordinator admitted original namespace",
     )
@@ -451,7 +451,7 @@ fn checkout_persistence(
         fail("foreign trigger is live")
     }
     store.close(take restored)?
-    stop_receiver(take server)
+    faults.stop_place(take server)
     let _ = take auth_hand
     Ok(())
 }

@@ -12,9 +12,30 @@ pkg_v1.Package(
         ("runner", Toolchain(package: "runner", major: 1, authority: [])),
     ],
     tests: Some(Tests(
-        sources: [("laws.hirsel", "laws")],
+        sources: [("laws.hirsel", "laws"), ("generated.hirsel", "laws")],
+        dependencies: Some([
+            (
+                "faults",
+                Path(
+                    package: "local/faults",
+                    major: 1,
+                    path: "../faults",
+                    authority: [Dir, Net, Clock, Random, Telemetry, Stderr, Tasks, Secret, Places],
+                ),
+            ),
+        ]),
         root_limit: Some(134217728),
-        grants: [Clock, Random, Tasks, Dir(".")],
-        runs: [],
+        grants: [
+            Clock,
+            Random,
+            Telemetry,
+            Tasks,
+            Dir("."),
+            Net(Listen(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535)),
+            Net(Connect(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535)),
+        ],
+        runs: [
+            ("hirsel.ai/effect@1/laws/generated_effects", TestRun(root_limit: Some(1342177280))),
+        ],
     )),
 )

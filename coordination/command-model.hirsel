@@ -49,10 +49,16 @@ fn enabled(s: History, mut actions: List[Event]) {
                 list.push(mut actions, Lose)
             }
             if s.received == s.settled {
-                require(command.replay(s.received, s.settled + 1, false) == None, "next refused")
+                faults.require(
+                    command.replay(s.received, s.settled + 1, false) == None,
+                    "next refused",
+                )
                 list.push(mut actions, Apply)
             } else {
-                require(command.replay(s.received, s.received, true) == None, "replay refused")
+                faults.require(
+                    command.replay(s.received, s.received, true) == None,
+                    "replay refused",
+                )
                 if command.head(s.settled, s.tail, s.received, s.generation, s.generation) {
                     list.push(mut actions, Fold)
                     if s.generation == 0 {
@@ -201,7 +207,7 @@ fn observed_trace(observed: List[u64]) {
     let FollowedTrace(witnesses) = std.model.follow(m, bounds, path) else {
         fail("missing recovery path")
     }
-    require(list.len(witnesses) == 2, "missing goals")
+    faults.require(list.len(witnesses) == 2, "missing goals")
     let boundary: std.model.Boundary[
         History,
         Event,
@@ -238,11 +244,11 @@ fn observed_trace(observed: List[u64]) {
     let Conforms(n, _) = std.model.conforms(m, bounds, boundary, trace) else {
         fail("implementation diverged")
     }
-    require(n == list.len(observed), "partial observation")
+    faults.require(n == list.len(observed), "partial observation")
     if n == 8 {
         return
     }
-    require(n == 2, "missing admissions")
+    faults.require(n == 2, "missing admissions")
     list.push(mut trace, std.model.Seen(hint: Send, seen: 1))
     list.push(mut trace, std.model.Seen(hint: Apply, seen: 3))
     list.push(mut trace, std.model.Seen(hint: Send, seen: 2))

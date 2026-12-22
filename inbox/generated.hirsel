@@ -1,0 +1,726 @@
+type Letter: send {
+    source: u64,
+    value: u64
+}
+
+type LetterBatch: send {
+    letters: List[Letter],
+    ending: faults.Ending
+}
+
+type LetterCase: send {
+    batches: List[LetterBatch],
+    faults: List[faults.PeerFault]
+}
+
+fn pick_letter(mut s: std.prop.Source) -> Letter {
+    Letter(
+        source: match std.prop.below(mut s, 7) {
+            0 => 2,
+            n => n % 2,
+        },
+        value: std.prop.below(mut s, 5),
+    )
+}
+
+fn pick_letter_batch(mut s: std.prop.Source) -> LetterBatch {
+    let ending = faults.pick_ending(mut s)
+    let mut letters: List[Letter] = list.new()
+    for _i in 0u64 .. 1 + std.prop.below(mut s, 4) {
+        list.push(mut letters, std.prop.span(mut s, 2, pick_letter))
+    }
+    LetterBatch(letters: take letters, ending: take ending)
+}
+
+fn show_letters(value: LetterCase, mut out: String) {
+    for batch in value.batches {
+        string.push(mut out, "[")
+        for item in batch.letters {
+            string.push(mut out, " \(item.source):\(item.value)")
+        }
+        string.push(mut out, " ] \(faults.ending_name(batch.ending)) ")
+    }
+    faults.show_faults(value.faults, mut out)
+}
+
+fn letter_cases() -> std.prop.Gen[LetterCase] {
+    std.prop.make(
+        fn(mut s: std.prop.Source) -> LetterCase {
+            let mut batches: List[LetterBatch] = list.new()
+            for _i in 0u64 .. 1 + std.prop.below(mut s, 4) {
+                list.push(mut batches, std.prop.span(mut s, 1, pick_letter_batch))
+            }
+            LetterCase(batches: take batches, faults: faults.pick_faults(mut s))
+        },
+        show_letters,
+    )
+}
+
+type Post: codec {
+    number: u64,
+    value: u64
+}
+
+type Letterbox: shareable + send {
+    counts: store.Table[Bytes, u64],
+    letters: store.Table[u64, (u64, u64, Bytes)]
+}
+
+fn letterbox_schema(mut d: store.Declare) -> Result[Letterbox, store.Error] {
+    let counts: store.TableDecl[Bytes, u64] = store.declare_table(mut d, "counts")?
+    let letters: store.TableDecl[u64, (u64, u64, Bytes)] = store.declare_table(mut d, "letters")?
+    Ok(Letterbox(
+        counts: store.finish(mut d, take counts)?,
+        letters: store.finish(mut d, take letters)?,
+    ))
+}
+
+fn source_name(source: u64) -> Bytes {
+    match source {
+        0 => b"a",
+        1 => b"b",
+        _ => b"revoked",
+    }
+}
+
+fn admit(_tx: store.Tx, _h: Letterbox, author: runner.Caller, _post: Post) -> Result[(), ()] {
+    if author.subject == b"revoked" {
+        return Error(())
+    }
+    Ok(())
+}
+
+// Writes before it refuses a zero, so a refusal must undo them.
+fn file_letter(
+    mut tx: store.Tx,
+    h: Letterbox,
+    proof: inbox.Verified,
+    take post: Post,
+) -> Result[u64, ()] {
+    let count = match store.fetch(tx, h.counts, inbox.subject(proof)) ?=> |_| () {
+        Some(n) => n + 1,
+        None => 1u64,
+    }
+    store.put(mut tx, h.counts, inbox.subject(proof), count) ?=> |_| ()
+    let times = match store.fetch(tx, h.letters, post.number) ?=> |_| () {
+        Some(row) => row.0 + 1,
+        None => 1u64,
+    }
+    let who: Bytes = clone(inbox.subject(proof))
+    store.put(mut tx, h.letters, post.number, (times, count, take who)) ?=> |_| ()
+    if post.value == 0 {
+        return Error(())
+    }
+    Ok(count)
+}
+
+fn claim_letter(_g: (), request: runner.ClaimRequest) -> Result[runner.Claimed, ()] {
+    let mut key: Bytes = list.new()
+    let mut who: Bytes = list.new()
+    for field in request.headers {
+        if field.0 == "x-source" {
+            who = clone(field.1)
+        } else {
+            key = clone(field.1)
+        }
+    }
+    if list.is_empty(key) || list.is_empty(who) {
+        return Error(())
+    }
+    Ok(runner.Claimed(caller: store.Caller(issuer: 9, subject: take who), key: take key))
+}
+
+fn letter_binding(take key: Bytes) -> runner.HttpBinding {
+    let mut fields: List[runner.FieldSource] = list.new()
+    list.push(mut fields, runner.FieldSource(field: "number", source: Body))
+    list.push(mut fields, runner.FieldSource(field: "value", source: Body))
+    runner.HttpBinding(
+        op: "letter",
+        method: Post,
+        path: "/letter",
+        entry: take key,
+        fields: take fields,
+        mode: Keyed,
+        ok_status: 201,
+        error_status: 422,
+        body_max: 1024,
+        arg_max: 4096,
+        deadline_ms: 4000,
+        steps: runner.DEFAULT_STEPS,
+    )
+}
+
+fn letter_register(mut reg: runner.Registry[(), Letterbox]) -> Result[(), runner.RegisterError] {
+    let mut headers: List[String] = list.new()
+    list.push(mut headers, "idempotency-key")
+    list.push(mut headers, "x-source")
+    let check = runner.Claim(
+        f: code.describe(claim_letter),
+        headers: take headers,
+        claim_bytes: 8192,
+        claim_steps: runner.DEFAULT_STEPS,
+    )
+    inbox.bind(
+        mut reg,
+        code.describe(admit),
+        code.describe(file_letter),
+        letter_binding,
+        runner.KeyedRule(
+            claim: take check,
+            retention_ms: 3600000,
+            keys_max: 256,
+            principal_keys_max: 128,
+        ),
+        131072,
+        runner.DEFAULT_STEPS,
+    )
+}
+
+fn letter_wire(
+    _g: (),
+    _raw: Bytes,
+) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal] {
+    Error(Rejected)
+}
+
+fn letter_mint(_s: (), _h: Letterbox, _input: ()) -> Result[(), Capacity] {
+    Ok(())
+}
+
+fn start_letterbox(w: faults.World, dir: Dir, tasks: Tasks) -> faults.Server waits {
+    let grants: runner.Grants[
+        (),
+        Letterbox,
+        (),
+    ] = runner.Grants(
+        attempt: None,
+        call: None,
+        claim: Some(runner.Mint(
+            seed: (),
+            mint: letter_mint,
+            mint_bytes: 8192,
+            mint_steps: runner.DEFAULT_STEPS,
+        )),
+        bind: Some(runner.Mint(
+            seed: (),
+            mint: letter_mint,
+            mint_bytes: 8192,
+            mint_steps: runner.DEFAULT_STEPS,
+        )),
+    )
+    let mut sizes = faults.settings().settings
+    // Each open keyed claim reserves enough resident pages for its terminal write.
+    sizes.resident_limit = Some(16777216)
+    // A doubled request and a delayed one can overlap while their sockets close.
+    let mut http = faults.http_config()
+    http.sockets_max = 4
+    http.http_max = 4
+    http.conns_max = 4
+    http.ip_sockets_max = 4
+    let (err, _) = provide.stderr(bytes 0, None)
+    let app: runner.PlaceHttp[
+        (),
+        Letterbox,
+        (),
+    ] = runner.PlaceHttp(
+        raw: std.router.builder(),
+        app: runner.no_http_app(),
+        managed: list.new(),
+        fallback: None,
+        http: take http,
+        err,
+        relay: runner.RelayConfig(http_max: 4, sends_max: 4, positions_max: 4, arg_max: 4096),
+        server_bytes: Some(25165824),
+        state_bytes: Some(4194304),
+        request_bytes: Some(1048576),
+        subscription_read_bytes: None,
+        frame_bytes: Some(65536),
+        stream_queue: Some(4),
+        services: runner.no_services(),
+    )
+    let cfg: runner.PlaceConfig[
+        (),
+        Letterbox,
+        (),
+        (),
+    ] = runner.PlaceConfig(
+        backing: runner.disk_backing(dir),
+        sizes: take sizes,
+        selection: Reopen,
+        place: code.describe(letter_register),
+        n_place: 4194304,
+        schema: code.describe(letterbox_schema),
+        session: runner.wire_defaults(262144u64, std.http_origin.native_origin()),
+        max_sessions: 2u64,
+        proxies: list.new(),
+        publisher_bytes: Some(8388608),
+        listen: Network(std.net.localhost(0u16)),
+        net: w.net,
+        tasks,
+        clock: w.clock,
+        random: w.random,
+        telemetry: w.telemetry,
+        stop: runner.Stop(lag_ms: 1u64, grace_ms: 2000u64),
+        wire: Some(runner.wire(code.describe(letter_wire), 8192, runner.DEFAULT_STEPS)),
+        grants: Some(take grants),
+        triggers: None,
+        idle: None,
+        http: Some(take app),
+        members: None,
+    )
+    faults.start_place(take cfg)
+}
+
+type Answer: send {
+    status: u16,
+    replayed: bool,
+    body: Bytes
+}
+
+type Knock: send {
+    net: Net,
+    clock: Clock,
+    addr: Addr,
+    source: Bytes,
+    key: Bytes,
+    body: Bytes
+}
+
+fn knock(take job: Knock) -> Answer waits {
+    let mut headers: List[std.http_client.Header] = list.new()
+    for pair in [
+        ("Content-Type", b"application/json"),
+        ("Idempotency-Key", (clone(job.key) : Bytes)),
+        ("X-Source", (clone(job.source) : Bytes)),
+    ] {
+        list.push(
+            mut headers,
+            std.http_client.Header(name: clone(pair.0), value: Public(clone(pair.1))),
+        )
+    }
+    let req = std.http_client.Request(
+        method: "POST",
+        target: "/letter",
+        headers: take headers,
+        body: Fixed(list.len(job.body)),
+    )
+    let end = std.clock.deadline_after_ms(host.mono_ns(job.clock), 4000)
+    let mut client = match std.http_client.dial(
+        job.net,
+        job.addr,
+        "inbox.test",
+        job.clock,
+        req,
+        end,
+    ) {
+        Ok(take open) => take open,
+        Error(_) => fail("the inbox took no connection"),
+    }
+    if let Error(_) = std.http_client.write(mut client, job.body) {
+        fail("the inbox took no body")
+    }
+    if let Error(_) = std.http_client.finish_request(mut client, 8192) {
+        fail("the inbox gave no answer")
+    }
+    let (status, replayed) = response_status(std.http_client.head(client))
+    let mut body: Bytes = list.with_capacity(8192)
+    loop {
+        match std.http_client.read(mut client, mut body) {
+            Ok(0) => break,
+            Ok(_) => (),
+            Error(_) => fail("the inbox cut its answer short"),
+        }
+    }
+    Answer(status, replayed, body: take body)
+}
+
+type LetterLine: send {
+    net: Net,
+    clock: Clock,
+    tasks: Tasks,
+    addr: Addr,
+    kept: Map[(Bytes, Bytes), (u16, Bytes)]
+}
+
+fn to_inbox(line: LetterLine, source: Bytes, key: Bytes, body: Bytes) -> Knock {
+    Knock(
+        net: line.net,
+        clock: line.clock,
+        addr: line.addr,
+        source: clone(source),
+        key: clone(key),
+        body: clone(body),
+    )
+}
+
+// Passes a request to the real inbox. A retired line carries it twice at once. A
+// busy line then offers another body under the same key.
+fn carry(
+    mut line: LetterLine,
+    head: Bytes,
+    body: Bytes,
+    fault: faults.PeerFault,
+    _notes: Sender[faults.Note],
+) -> (u64, Bytes) waits {
+    let text = result.unwrap(string.from_utf8(clone(head)))
+    let source = if std.string.starts_with(text, "POST /from/0 ") {
+        source_name(0)
+    } else if std.string.starts_with(text, "POST /from/1 ") {
+        source_name(1)
+    } else {
+        source_name(2)
+    }
+    let key = faults.request_key(head)
+    let mut twin: Option[Answer] = None
+    let first = if fault == Retired {
+        let other = task.spawn(line.tasks, bytes 2097152, to_inbox(line, source, key, body), knock)
+        let mine = knock(to_inbox(line, source, key, body))
+        twin = Some(faults.joined(task.join(take other)))
+        take mine
+    } else {
+        knock(to_inbox(line, source, key, body))
+    }
+    if let Some(second) = view twin {
+        faults.require(
+            second.status == first.status
+                && second.body
+                    == first
+                        .body, "two copies sent at once got \(first.status) and \(second.status)",
+        )
+    }
+    let slot: (Bytes, Bytes) = (clone(source), clone(key))
+    match map.get(line.kept, slot) {
+        Some(
+            kept,
+        ) => faults.require(
+            first.replayed
+                && first.status == kept.0
+                && first.body
+                    == kept
+                        .1, "a resend got \(first.status), replayed \(first.replayed), after \(kept.0)",
+        ),
+        None => (),
+    }
+    if fault == Busy {
+        let format: std.json.Format[Post] = result.unwrap(std.json.typed())
+        let mut post = result.unwrap(std.json.decode_typed(format, clone(body), 1024))
+        post.value += 1
+        let altered = post_bytes(post)
+        faults.require(
+            knock(to_inbox(line, source, key, altered)).status == 422,
+            "another message passed under a used key",
+        )
+        let again = knock(to_inbox(line, source, key, body))
+        faults.require(
+            again.replayed && again.status == first.status && again.body == first.body,
+            "another message replaced the saved answer",
+        )
+    }
+    map.insert(mut line.kept, take slot, (first.status, clone(first.body)))
+    ((int.widen(first.status) : u64), clone(first.body))
+}
+
+fn letter_line(take job: faults.FaultPeer[LetterLine]) -> faults.PeerEnd[LetterLine] waits {
+    faults.pump(take job, carry)
+}
+
+fn post_bytes(post: Post) -> Bytes {
+    let mut text = string.new()
+    let mut scratch: Bytes = list.new()
+    let format: std.json.Format[Post] = result.unwrap(std.json.typed())
+    result.unwrap(std.json.push_typed(mut text, format, post, mut scratch))
+    string.into_bytes(take text)
+}
+
+type Written: send {
+    letter: Letter,
+    key: u64,
+    answer: Option[(u16, Bytes)]
+}
+
+type Mailbag: send {
+    net: Net,
+    clock: Clock,
+    tasks: Tasks,
+    letters: List[(u64, Written)],
+    answers: Sender[(u64, u16, Bytes)],
+    notes: Sender[faults.Note]
+}
+
+fn letter_ref(source: u64) -> effect.place.PlaceRef {
+    effect.place.PlaceRef(place: "inbox", operation: "\(source)")
+}
+
+// Sends each letter in turn, again under its key while no answer arrives.
+fn deliver_bag(take bag: Mailbag) waits {
+    let mut limits = std.http_client.limits(4096)
+    limits.redirects = Return
+    limits.conns_max = 1
+    limits.waiters_max = 1
+    let pool = result
+        .unwrap(std.http_client.pool(bag.net, bag.clock, bag.tasks, System, PublicWeb1, limits))
+    let client = std.http_client.handle(pool)
+    let credential = result.unwrap(secret.seal(b"fixture", "tls_send(peer.test)"))
+    let mut routes = effect.place.resolver(bag.clock, 8000)
+    for source in 0u64 .. 3 {
+        effect.place.grant(
+            mut routes,
+            letter_ref(source),
+            result.unwrap(std.http_client.endpoint(client, "https://peer.test")), "/from/\(source)",
+            secret.share(credential),
+        )
+    }
+    let format: std.json.Format[Post] = result.unwrap(std.json.typed())
+    let keys: std.codec.Codec[u64] = std.codec.of()
+    for entry in bag.letters {
+        let (number, item) = view entry
+        let mut key: Bytes = list.new()
+        result.unwrap(std.codec.encode(keys, mut key, item.key))
+        for _try in 0u64 .. 4 {
+            let job = result
+                .unwrap(effect.place.command(
+                letter_ref(item.letter.source),
+                format,
+                Post(number: number, value: item.letter.value),
+            ))
+            let ack = match effect.place.send(routes, key, take job) {
+                None => continue,
+                Some(Ok(take ack)) => take ack,
+                Some(Error(Refused(take ack))) => take ack,
+                Some(Error(_)) => fail("the letter had no route or key"),
+            }
+            result.unwrap(channel.send(bag.answers, (number, ack.status, clone(ack.body))))
+            break
+        }
+    }
+    result.unwrap(channel.send(bag.notes, Ran(true)))
+}
+
+// Every letter against the receiver's own rows. Letters of one source share a
+// count, so their positions must be exactly 1 to that count.
+fn audit_letters(
+    tx: store.Tx,
+    env: (Letterbox, List[Written]),
+) -> Result[Result[(), String], store.Error] {
+    let h = view env.0
+    for source in 0u64 .. 3 {
+        let count = match store.fetch(tx, h.counts, source_name(source))? {
+            Some(n) => n,
+            None => 0u64,
+        }
+        let mut places: Map[u64, u64] = map.new()
+        for number in 0u64 .. list.len(env.1) {
+            let item = view env.1[number]
+            if item.letter.source != source {
+                continue
+            }
+            let row = store.fetch(tx, h.letters, number)?
+            let refused = source == 2 || item.letter.value == 0
+            if let Some(take known) = row {
+                if refused {
+                    return Ok(Error("refused letter \(number) left a row"))
+                }
+                if known.0 != 1 || known.2 != source_name(source) {
+                    return Ok(Error("letter \(number) took effect \(known.0) times"))
+                }
+                if known.1 == 0 || known.1 > count {
+                    return Ok(Error("letter \(number) lies past its source's count"))
+                }
+                if let Some(_) = map.get(places, known.1) {
+                    return Ok(Error("letter \(number) shares its position"))
+                }
+                map.insert(mut places, known.1, number)
+                if let Some(answer) = view item.answer {
+                    if answer.0 != 201 || answer.1 != string.as_bytes("\"\(known.1)\"") {
+                        return Ok(Error("letter \(number) was answered with another position"))
+                    }
+                }
+            } else if let Some(answer) = view item.answer {
+                if !refused || answer.0 != 422 {
+                    return Ok(Error("acknowledged letter \(number) is gone"))
+                }
+            }
+        }
+        if map.len(places) != count {
+            return Ok(Error("source \(source) counted letters it never filed"))
+        }
+    }
+    Ok(Ok(()))
+}
+
+fn letter_case(take input: std.prop.Case[LetterCase, faults.World]) -> Result[(), String] waits {
+    let w = input.context
+    let tasks = input.tasks
+    let (notes, seen): (Sender[faults.Note], Receiver[faults.Note]) = channel.new(4096)
+    let (
+        answers,
+        answered,
+    ): (Sender[(u64, u16, Bytes)], Receiver[(u64, u16, Bytes)]) = channel.new(4096)
+    let mut line = faults.PeerLine(turn: 0, late: None)
+    let mut kept: Map[(Bytes, Bytes), (u16, Bytes)] = map.new()
+    let mut written: List[Written] = list.new()
+    let mut keys: List[u64] = [0, 0, 0]
+    let mut image = std.sim.fs.new()
+    let mut round = 0u64
+    let mut echoed = false
+    let batches = list.len(input.value.batches)
+    loop {
+        let (dir, mount) = std.sim.fs.mount(tasks, w.clock, take image, 262144, bytes 33554432)
+        let mode: store.Mode = if round == 0 {
+            Migrate
+        } else {
+            Open
+        }
+        let mut db = result.unwrap(store.open(tasks, dir, w.clock, w.random, faults.settings()))
+        let h = result.unwrap(store.bind_declaration(mut db, mode, letterbox_schema))
+        let looked = result
+            .unwrap(store.look(
+            result.unwrap(store.reader(db)),
+            store.snapshot(db),
+            None,
+            ((clone(h) : Letterbox), (clone(written) : List[Written])),
+            audit_letters,
+        ))
+        let Seen(store.Seen(value: Ok(take verdict), ..)) = take looked else {
+            fail("the inbox's Store did not open")
+        }
+        (take verdict)?
+        result.unwrap(store.close(take db))
+        if round < batches {
+            for item in input.value.batches[round].letters {
+                list.push(
+                    mut written,
+                    Written(letter: clone(item), key: keys[item.source], answer: None),
+                )
+                keys[item.source] += 1
+            }
+        }
+        let mut bag: List[(u64, Written)] = list.new()
+        for number in 0u64 .. list.len(written) {
+            if written[number].answer == None {
+                list.push(mut bag, (number, clone(written[number])))
+            }
+        }
+        if round >= batches && list.is_empty(bag) {
+            if echoed {
+                drop(take dir)
+                let _ = result.unwrap(task.join(take mount))
+                break
+            }
+            // Every old key must still answer as it did.
+            echoed = true
+            for number in 0u64 .. list.len(written) {
+                list.push(mut bag, (number, clone(written[number])))
+            }
+        }
+        if round > batches + 40 {
+            return Error("\(list.len(bag)) letters are still unanswered")
+        }
+        let ending: faults.Ending = if round < batches {
+            clone(input.value.batches[round].ending)
+        } else {
+            Stop
+        }
+        let server = start_letterbox(w, dir, tasks)
+        let (outside, port) = provide.net(bytes 65536)
+        let (resume, resumed): (Sender[()], Receiver[()]) = channel.new(1)
+        let peer = task.spawn(
+            tasks,
+            bytes 8388608,
+            faults.FaultPeer(
+                port: take port,
+                notes: channel.sender(notes),
+                resume: take resumed,
+                faults: clone(input.value.faults),
+                line: take line,
+                state: LetterLine(
+                    net: w.net,
+                    clock: w.clock,
+                    tasks,
+                    addr: server.addr,
+                    kept: take kept,
+                ),
+            ),
+            letter_line,
+        )
+        let mut sender = task.spawn(
+            tasks,
+            bytes 8388608,
+            Mailbag(
+                net: outside,
+                clock: w.clock,
+                tasks,
+                letters: take bag,
+                answers: channel.sender(answers),
+                notes: channel.sender(notes),
+            ),
+            deliver_bag,
+        )
+        let mut cut = false
+        loop {
+            match channel.receive(seen) {
+                Ok(Ran(_)) => break,
+                Ok(Killed) => {
+                    cut = true
+                    break
+                },
+                Ok(_) => (),
+                Error(_) => fail("the line closed its notes"),
+            }
+        }
+        let orderly = match ending {
+            Stop => !cut,
+            _ => false,
+        }
+        if orderly {
+            faults.stop_place(take server)
+        } else {
+            let faults.Server(head: take running, ..) = take server
+            let mut head = take running
+            task.cancel(mut head)
+            let _ = task.join(take head)
+        }
+        task.cancel(mut sender)
+        drop(take resume)
+        let _ = task.join(take sender)
+        faults.hang_up(outside)
+        let faults.PeerEnd(line: take next, state: take after) = faults.joined(task.join(take peer))
+        line = take next
+        let LetterLine(kept: take saved, ..) = take after
+        kept = take saved
+        while let Ok(_) = channel.try_receive(seen) {}
+        while let Ok(take got) = channel.try_receive(answered) {
+            let (number, status, body) = take got
+            written[number].answer = Some((status, take body))
+        }
+        drop(take dir)
+        image = faults.end_disk(take mount, ending, input.world_seed + round)
+        round += 1
+    }
+    Ok(())
+}
+
+/// bug: a resent, doubled, delayed or altered message takes effect twice, gets another answer, or its acknowledged effect is lost in a crash.
+/// oracle: the letters sent and the answers received, against the rows in the inbox's own Store.
+@test
+fn generated_messages(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let mut cfg = std.prop.config()
+    cfg.seed = 6151
+    cfg.cases = 96
+    cfg.max_shrinks = 60
+    cfg.case_bytes = 1073741824
+    cfg.case_steps = 1 << 44
+    std.prop.check_tasks(
+        tasks,
+        faults.World(clock: c, random: r, net: n, telemetry: trace_sink),
+        cfg,
+        letter_cases(),
+        letter_case,
+    )
+}

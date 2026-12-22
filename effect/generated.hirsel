@@ -1,0 +1,561 @@
+type Horizon: send = Never | Closed | Hour
+
+type Emission: send {
+    value: u64,
+    horizon: Horizon,
+    abort: bool
+}
+
+type EffectBatch: send {
+    emissions: List[Emission],
+    ending: faults.Ending
+}
+
+type EffectCase: send {
+    batches: List[EffectBatch],
+    faults: List[faults.PeerFault]
+}
+
+fn pick_emission(mut s: std.prop.Source) -> Emission {
+    Emission(
+        value: std.prop.below(mut s, 6),
+        horizon: match std.prop.below(mut s, 4) {
+            0 => Never,
+            1 => Closed,
+            _ => Hour,
+        },
+        abort: std.prop.weighted(mut s, 1, 8),
+    )
+}
+
+fn pick_effect_batch(mut s: std.prop.Source) -> EffectBatch {
+    let ending = faults.pick_ending(mut s)
+    let mut emissions: List[Emission] = list.new()
+    for _i in 0u64 .. 1 + std.prop.below(mut s, 3) {
+        list.push(mut emissions, std.prop.span(mut s, 2, pick_emission))
+    }
+    EffectBatch(emissions: take emissions, ending: take ending)
+}
+
+fn show_effects(value: EffectCase, mut out: String) {
+    for batch in value.batches {
+        string.push(mut out, "[")
+        for item in batch.emissions {
+            string.push(mut out, " \(item.value)")
+            string.push(
+                mut out,
+                match item.horizon {
+                    Never => " never",
+                    Closed => " closed",
+                    Hour => " hour",
+                },
+            )
+            if item.abort {
+                string.push(mut out, " abort")
+            }
+        }
+        string.push(mut out, " ] \(faults.ending_name(batch.ending)) ")
+    }
+    faults.show_faults(value.faults, mut out)
+}
+
+fn effect_cases() -> std.prop.Gen[EffectCase] {
+    std.prop.make(
+        fn(mut s: std.prop.Source) -> EffectCase {
+            let mut batches: List[EffectBatch] = list.new()
+            for _i in 0u64 .. 1 + std.prop.below(mut s, 4) {
+                list.push(mut batches, std.prop.span(mut s, 1, pick_effect_batch))
+            }
+            EffectCase(batches: take batches, faults: faults.pick_faults(mut s))
+        },
+        show_effects,
+    )
+}
+
+type Errand: codec {
+    number: u64,
+    value: u64
+}
+
+// What the far side saw of one errand. It keeps each completed answer under the
+// request key, as docs/spec/http.md K-5 asks, but not an outage.
+type Sighting: send {
+    key: Bytes,
+    asked: u64,
+    ran: u64,
+    answer: Option[(u64, Bytes)]
+}
+
+type FarSide: send {
+    seen: Map[u64, Sighting]
+}
+
+fn errand_format() -> std.json.Format[Errand] {
+    result.unwrap(std.json.typed())
+}
+
+fn take_errand(
+    mut far: FarSide,
+    head: Bytes,
+    body: Bytes,
+    fault: faults.PeerFault,
+    notes: Sender[faults.Note],
+) -> (u64, Bytes) waits {
+    let key = faults.request_key(head)
+    let errand = result.unwrap(std.json.decode_typed(errand_format(), clone(body), 4096))
+    let mut row = match map.remove(mut far.seen, errand.number) {
+        Some(take known) => take known,
+        None => Sighting(key: clone(key), asked: 0, ran: 0, answer: None),
+    }
+    if row.key != key {
+        result.unwrap(channel.send(notes, Broken("a resend changed its key")))
+    }
+    row.asked += 1
+    let mut reply: (u64, Bytes) = (503, b"null")
+    if let Some(kept) = view row.answer {
+        reply = clone(kept)
+    } else if fault != Retired {
+        if fault == Busy {
+            reply = (409, b"null")
+        } else if errand.value == 0 {
+            reply = (422, b"null")
+        } else {
+            row.ran += 1
+            reply = (200, string.into_bytes("\(errand.number * 100 + errand.value)"))
+        }
+        row.answer = Some(clone(reply))
+    }
+    map.insert(mut far.seen, errand.number, take row)
+    take reply
+}
+
+fn far_side(take job: faults.FaultPeer[FarSide]) -> faults.PeerEnd[FarSide] waits {
+    faults.pump(take job, take_errand)
+}
+
+type ErrandLink: send {
+    net: Net,
+    clock: Clock,
+    tasks: Tasks
+}
+
+type ErrandGrant: send {
+    link: ErrandLink,
+    context: runner.TriggerContext
+}
+
+fn errand_mint(
+    s: ErrandLink,
+    _h: Tables,
+    ctx: runner.TriggerContext,
+) -> Result[ErrandGrant, Capacity] {
+    Ok(ErrandGrant(
+        link: ErrandLink(net: s.net, clock: s.clock, tasks: s.tasks),
+        context: runner.share_trigger_context(ctx),
+    ))
+}
+
+fn far_place() -> place.PlaceRef {
+    place.PlaceRef(place: "far", operation: "errand")
+}
+
+// An answer that confirms nothing leaves the trigger parked, so its value here
+// never reaches the Store.
+fn run_errand(
+    g: ErrandGrant,
+    take job: place.Command,
+    horizon_ms: Option[u64],
+) -> Result[place.Ack, Capacity] waits {
+    let mut limits = std.http_client.limits(4096)
+    limits.redirects = Return
+    limits.conns_max = 1
+    limits.waiters_max = 1
+    let pool = result
+        .unwrap(std.http_client.pool(
+        g.link.net,
+        g.link.clock,
+        g.link.tasks,
+        System,
+        PublicWeb1,
+        limits,
+    ))
+    let endpoint = result
+        .unwrap(std.http_client.endpoint(std.http_client.handle(pool), "https://peer.test"))
+    let credential = result.unwrap(secret.seal(b"fixture", "tls_send(peer.test)"))
+    let mut routes = place.resolver(g.link.clock, 4000)
+    place.grant(mut routes, far_place(), take endpoint, "/errand", take credential)
+    match effect.deliver(g.context, routes, take job, code.describe(place.send), horizon_ms) {
+        Ok(take ack) => Ok(take ack),
+        Error(Callback(Refused(take ack))) => Ok(take ack),
+        Error(_) => Ok(place.Ack(status: 0, body: list.new())),
+    }
+}
+
+fn never_again(
+    g: ErrandGrant,
+    _caller: runner.Caller,
+    take job: place.Command,
+) -> Result[place.Ack, Capacity] waits {
+    run_errand(g, take job, None)
+}
+
+fn already_closed(
+    g: ErrandGrant,
+    _caller: runner.Caller,
+    take job: place.Command,
+) -> Result[place.Ack, Capacity] waits {
+    run_errand(g, take job, Some(0))
+}
+
+fn within_hour(
+    g: ErrandGrant,
+    _caller: runner.Caller,
+    take job: place.Command,
+) -> Result[place.Ack, Capacity] waits {
+    run_errand(g, take job, Some(3600000))
+}
+
+fn errand_op(horizon: Horizon) -> effect.Op[place.Command] {
+    result.unwrap(
+        match horizon {
+            Never => effect.operation(code.describe(never_again)),
+            Closed => effect.operation(code.describe(already_closed)),
+            Hour => effect.operation(code.describe(within_hour)),
+        },
+    )
+}
+
+fn errand_entries() -> runner.triggers.Entries {
+    let mut allowed = runner.triggers.empty_entries()
+    result.unwrap(effect.allow(mut allowed, errand_op(Never)))
+    result.unwrap(effect.allow(mut allowed, errand_op(Closed)))
+    result.unwrap(effect.allow(mut allowed, errand_op(Hour)))
+    take allowed
+}
+
+fn errand_register(
+    mut reg: runner.Registry[ErrandGrant, Tables],
+) -> Result[(), runner.RegisterError] {
+    runner.use_trigger_tables(
+        mut reg,
+        fn(h: Tables) -> runner.triggers.Tables {
+            clone(h.triggers)
+        },
+    )
+    runner.steps.register(
+        mut reg,
+        fn(h: Tables) -> runner.steps.Tables {
+            clone(h.steps)
+        },
+        131072,
+        runner.DEFAULT_STEPS,
+    )?
+    runner.granted(mut reg, code.describe(never_again), 131072, runner.DEFAULT_STEPS)?
+    runner.granted(mut reg, code.describe(already_closed), 131072, runner.DEFAULT_STEPS)?
+    runner.granted(mut reg, code.describe(within_hour), 131072, runner.DEFAULT_STEPS)
+}
+
+fn start_errands(w: faults.World, dir: Dir, tasks: Tasks, outside: Net) -> faults.Server waits {
+    let mint = runner.Mint(
+        seed: ErrandLink(net: outside, clock: w.clock, tasks),
+        mint: errand_mint,
+        mint_bytes: 65536,
+        mint_steps: runner.DEFAULT_STEPS,
+    )
+    let drive = runner.TriggerConfig(
+        entries: errand_entries(),
+        author: store.Caller(issuer: 0, subject: b"worker"),
+    )
+    let grants: runner.Grants[
+        ErrandGrant,
+        Tables,
+        ErrandLink,
+    ] = runner.Grants(attempt: Some(take mint), call: None, claim: None, bind: None)
+    let cfg: runner.PlaceConfig[
+        ErrandGrant,
+        Tables,
+        ErrandLink,
+        (),
+    ] = runner.PlaceConfig(
+        backing: runner.disk_backing(dir),
+        sizes: faults.settings().settings,
+        selection: Reopen,
+        place: code.describe(errand_register),
+        n_place: 4194304,
+        schema: code.describe(schema),
+        session: runner.wire_defaults(65536u64, std.http_origin.native_origin()),
+        max_sessions: 1u64,
+        proxies: list.new(),
+        publisher_bytes: Some(8388608),
+        listen: Network(std.net.localhost(0u16)),
+        net: w.net,
+        tasks,
+        clock: w.clock,
+        random: w.random,
+        telemetry: w.telemetry,
+        stop: runner.Stop(lag_ms: 1u64, grace_ms: 2000u64),
+        wire: None,
+        grants: Some(take grants),
+        triggers: Some(take drive),
+        idle: None,
+        http: None,
+        members: None,
+    )
+    faults.start_place(take cfg)
+}
+
+type Emitted: send {
+    emission: Emission,
+    id: Option[runner.triggers.Id]
+}
+
+fn emit_batch(
+    mut tx: store.Tx,
+    env: (Tables, List[Emission], u64),
+) -> Result[List[Option[runner.triggers.Id]], runner.triggers.Error] {
+    let mut ids: List[Option[runner.triggers.Id]] = list.new()
+    let mut number = env.2
+    for item in env.1 {
+        let job = result
+            .unwrap(place.command(far_place(), errand_format(), Errand(number, value: item.value)))
+        number += 1
+        let sent = store.rollback_writes_on_error(
+            mut tx,
+            scoped fn(mut draft: store.Tx) -> Result[runner.triggers.Id, runner.triggers.Error] {
+                let id = effect.emit(
+                    mut draft,
+                    env.0.steps,
+                    errand_entries(),
+                    errand_op(item.horizon),
+                    job,
+                )?
+                if item.abort {
+                    return Error(StaleAttempt)
+                }
+                Ok(id)
+            },
+        )
+        if item.abort {
+            if let Error(StaleAttempt) = sent {
+                list.push(mut ids, None)
+                continue
+            }
+        }
+        list.push(mut ids, Some((take sent)?))
+    }
+    Ok(take ids)
+}
+
+fn release_all(
+    mut tx: store.Tx,
+    env: (Tables, List[runner.triggers.Id]),
+) -> Result[(), runner.triggers.Error] {
+    for id in env.1 {
+        runner.triggers.release(mut tx, env.0.triggers, id, None)?
+    }
+    Ok(())
+}
+
+type EffectAudit {
+    parked: List[runner.triggers.Id],
+    open: bool
+}
+
+// Compares each errand's durable status with what the far side saw. An errand
+// parked for good stays parked unless `poke` releases it.
+fn audit_effects(
+    db: store.Db,
+    h: Tables,
+    sent: List[Emitted],
+    far: FarSide,
+    poke: bool,
+) -> Result[EffectAudit, String] waits {
+    let reader = result.unwrap(store.reader(db))
+    let snap = store.snapshot(db)
+    let mut parked: List[runner.triggers.Id] = list.new()
+    let mut open = false
+    for number in 0u64 .. list.len(sent) {
+        let item = view sent[number]
+        let row = map.get(far.seen, number)
+        let Some(id) = view item.id else {
+            if let Some(_) = row {
+                return Error("aborted errand \(number) was sent")
+            }
+            continue
+        }
+        let (asked, ran) = match row {
+            Some(known) => (known.asked, known.ran),
+            None => (0u64, 0u64),
+        }
+        let resends = match item.emission.horizon {
+            Hour => true,
+            _ => false,
+        }
+        if ran > 1 || !resends && asked > 1 {
+            return Error("errand \(number) was sent \(asked) times and ran \(ran) times")
+        }
+        match result.unwrap(effect.status(reader, snap, h.triggers, id)) {
+            Pending => {
+                open = true
+            },
+            Parked(InDoubt(..)) => if resends || poke {
+                list.push(mut parked, id)
+            },
+            Finished(Returned(raw)) => {
+                let ack: place.Ack = result.unwrap(std.codec.decode(std.codec.of(), raw))
+                let Some(known) = row else {
+                    return Error("errand \(number) finished without a request")
+                }
+                let Some(answer) = view known.answer else {
+                    return Error("errand \(number) finished without an answer")
+                }
+                if (int.widen(ack.status) : u64) != answer.0 || ack.body != answer.1 {
+                    return Error("errand \(number) saved another answer")
+                }
+            },
+            _ => return Error("errand \(number) ended in an impossible state"),
+        }
+    }
+    Ok(EffectAudit(parked: take parked, open))
+}
+
+fn count_asked(mut asked: u64, note: faults.Note) -> Result[(), String] {
+    match note {
+        Asked => {
+            asked += 1
+        },
+        Broken(reason) => return Error(string.from(reason)),
+        _ => (),
+    }
+    Ok(())
+}
+
+fn effect_case(take input: std.prop.Case[EffectCase, faults.World]) -> Result[(), String] waits {
+    let w = input.context
+    let tasks = input.tasks
+    let (notes, seen): (Sender[faults.Note], Receiver[faults.Note]) = channel.new(4096)
+    let mut far = FarSide(seen: map.new())
+    let mut line = faults.PeerLine(turn: 0, late: None)
+    let mut sent: List[Emitted] = list.new()
+    let mut asked = 0u64
+    let mut image = std.sim.fs.new()
+    let mut round = 0u64
+    let batches = list.len(input.value.batches)
+    loop {
+        let (dir, mount) = std.sim.fs.mount(tasks, w.clock, take image, 262144, bytes 33554432)
+        let mode: store.Mode = if round == 0 {
+            Migrate
+        } else {
+            Open
+        }
+        let mut db = result.unwrap(store.open(tasks, dir, w.clock, w.random, faults.settings()))
+        let h = result.unwrap(store.bind_declaration(mut db, mode, schema))
+        let found = audit_effects(db, h, sent, far, round < batches)?
+        let mut owed = found.open
+        if !list.is_empty(found.parked) {
+            owed = true
+            let freed = store.run(
+                mut db,
+                None,
+                ((clone(h) : Tables), (clone(found.parked) : List[runner.triggers.Id])),
+                release_all,
+            )
+            faults.committed(mut db, take freed)
+        }
+        if round < batches {
+            owed = true
+            let batch = view input.value.batches[round]
+            let change = store.run(
+                mut db,
+                None,
+                ((clone(h) : Tables), (clone(batch.emissions) : List[Emission]), list.len(sent)),
+                emit_batch,
+            )
+            let ids = faults.committed(mut db, take change)
+            for i in 0u64 .. list.len(ids) {
+                list.push(mut sent, Emitted(emission: clone(batch.emissions[i]), id: clone(ids[i])))
+            }
+        }
+        result.unwrap(store.close(take db))
+        if !owed {
+            drop(take dir)
+            let _ = result.unwrap(task.join(take mount))
+            break
+        }
+        if round > batches + 40 {
+            return Error("errands are still open after \(asked) requests")
+        }
+        let ending: faults.Ending = if round < batches {
+            clone(input.value.batches[round].ending)
+        } else {
+            Stop
+        }
+        let (outside, port) = provide.net(bytes 65536)
+        let (resume, resumed): (Sender[()], Receiver[()]) = channel.new(1)
+        let peer = task.spawn(
+            tasks,
+            bytes 4194304,
+            faults.FaultPeer(
+                port: take port,
+                notes: channel.sender(notes),
+                resume: take resumed,
+                faults: clone(input.value.faults),
+                line: take line,
+                state: take far,
+            ),
+            far_side,
+        )
+        let faults.Server(
+            stop: take stop,
+            head: take run,
+            ..,
+        ) = start_errands(w, dir, tasks, outside)
+        faults.serve_round(
+            w.clock,
+            take stop,
+            take run,
+            seen,
+            take resume,
+            ending,
+            true,
+            mut asked,
+            count_asked,
+        )?
+        drop(take dir)
+        faults.hang_up(outside)
+        let faults.PeerEnd(line: take next, state: take after) = faults.joined(task.join(take peer))
+        while let Ok(take note) = channel.try_receive(seen) {
+            count_asked(mut asked, note)?
+        }
+        line = take next
+        far = take after
+        image = faults.end_disk(take mount, ending, input.world_seed + round)
+        round += 1
+    }
+    Ok(())
+}
+
+/// bug: a crash resends an effect that may not be resent, a resend changes its key, or a saved answer is lost or replaced.
+/// oracle: what the far side saw of each errand, against the durable status of the effect that carried it.
+@test
+fn generated_effects(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let mut cfg = std.prop.config()
+    cfg.seed = 5519
+    cfg.cases = 96
+    cfg.max_shrinks = 60
+    cfg.case_bytes = 1073741824
+    cfg.case_steps = 1 << 44
+    std.prop.check_tasks(
+        tasks,
+        faults.World(clock: c, random: r, net: n, telemetry: trace_sink),
+        cfg,
+        effect_cases(),
+        effect_case,
+    )
+}

@@ -33,14 +33,14 @@ pkg_v1.Lock(
                 version: "1.1.0",
                 dir: "coordination",
             ),
-            edges: ["hirsel.ai/effect@1", "hirsel.ai/inbox@1", "jwtbind@1", "reservation@1", "runner@1", "std@1", "store@1"],
+            edges: ["hirsel.ai/effect@1", "hirsel.ai/inbox@1", "jwtbind@1", "local/faults@1", "reservation@1", "runner@1", "std@1", "store@1"],
         )),
         ("hirsel.ai/effect@1", LockRow(
             kind: Member(
                 version: "1.0.3",
                 dir: "effect",
             ),
-            edges: ["runner@1", "std@1", "store@1"],
+            edges: ["local/faults@1", "runner@1", "std@1", "store@1"],
         )),
         ("hirsel.ai/h2@4", LockRow(
             kind: Published(
@@ -71,7 +71,7 @@ pkg_v1.Lock(
                 version: "1.0.3",
                 dir: "inbox",
             ),
-            edges: ["hirsel.ai/effect@1", "runner@1", "std@1", "store@1"],
+            edges: ["hirsel.ai/effect@1", "local/faults@1", "runner@1", "std@1", "store@1"],
         )),
         ("hirsel.ai/multipath@1", LockRow(
             kind: Published(
@@ -114,6 +114,13 @@ pkg_v1.Lock(
         )),
         ("jwtbind@1", LockRow(
             kind: Toolchain,
+            edges: ["runner@1", "std@1", "store@1"],
+        )),
+        ("local/faults@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "faults",
+            ),
             edges: ["runner@1", "std@1", "store@1"],
         )),
         ("local/fixtures@1", LockRow(
