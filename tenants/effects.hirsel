@@ -212,7 +212,7 @@ fn send(grant: Grant, step: Bytes, take request: Request) -> Result[Answer, ()] 
                     return Ok(Refused(clone(why)))
                 }
             }
-            match places.ensure(class, job.key, seed, room, call) {
+            match places.ensure(class, job.key, seed, room, None, call) {
                 Ok(Created(reach)) => Ok(Reached(clone(reach))),
                 Ok(Exists(reach)) => Ok(Reached(clone(reach))),
                 Error(why) => Ok(Refused(clone(why))),

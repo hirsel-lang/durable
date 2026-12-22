@@ -218,7 +218,7 @@ fn ensured(mut w: World, key: Bytes) -> places.Reach {
     }
     w.births += 1u64
     let reach = model_reach("birth-\(w.births)")
-    list.push(mut w.live, places.Child(key: clone(key), reach: clone(reach)))
+    list.push(mut w.live, places.Child(key: clone(key), reach: clone(reach), template: None))
     take reach
 }
 
