@@ -39,7 +39,7 @@ jobs:
           ref: ac3b82934a11fe045881be7056ff4d39f907f2f7
           path: ci-testing
           persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@bf44d0a19ff846c0a2dfbd813923d78e57371560
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@3500792fc2e122c3dc8c1ab70f0dba36bc0d5c5f
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24"

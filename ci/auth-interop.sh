@@ -85,7 +85,7 @@ start_dex() { # name dex_port app_port id_token_expiry cookie
 start_dex live 5556 5600 10m dex_session
 start_dex expired 5557 5601 -1h dex_expired_session
 
-# Direct binds the two app instances to the same executable. Each --dir .
+# Hirsel binds the two app instances to the same executable. Each --dir .
 # grant resolves in its own launch directory. The launcher supplies the
 # resolver channel. Only the four public fixture settings are arguments.
 roots=$(sha256sum "$work/ca.pem" | awk '{ print $1 }')

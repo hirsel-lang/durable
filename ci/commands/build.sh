@@ -29,4 +29,4 @@ sed -E "/$exclude/d; s/@ROLE@/$role/g; s/@ROOTS@/$roots/g" ci/commands/hirsel.hd
 printf 'pkg_v1.Workspace(members: ["effect", "inbox", "coordination", "%s"])\n' "$role" > "$work/src-$role/hirsel.hdata"
 cd "$work/src-$role"
 "${HIRSEL:-hirsel}" lock . --offline
-"${HIRSEL:-hirsel}" build "$role" --no-debug-bundle --frozen --backend direct --set build.root_limit=1342177280 -o "$work/$role/app"
+"${HIRSEL:-hirsel}" build "$role" --no-debug-bundle --frozen --set build.root_limit=1342177280 -o "$work/$role/app"
