@@ -266,6 +266,11 @@ fn deliver(
             return Ok(take saved)
         }
         runner.trigger_boundary(context) ?=> |_| Stale
+        // The receiver retains a refusal under its key and would replay it, so
+        // a resend takes a new key. Its inbox rejects a second execution.
+        let again: (Bytes, (runner.triggers.Id, u64)) = (b"execute", identity)
+        let key = digest(delivery.encode_key(again) ?=> Store)
+        return Ok(exchange(routes, req, req.route.execute, key, decode_bytes))
     }
     let key = digest(delivery.encode_key(req) ?=> Store)
     Ok(exchange(routes, req, req.route.execute, key, decode_bytes))

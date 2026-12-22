@@ -83,8 +83,11 @@ retry horizon and budget that application history separately.
 
 A send commits with the business writes. Only the head runs after durability.
 The worker commits a dispatch marker before network I/O. After interruption
-it asks for the original outcome before resending the identical request with
-the same execution key. A missing reply proves nothing about execution.
+it asks for the original outcome before resending the identical request. Each
+resend uses a new transport key: Runner retains a refusal under its key and
+would replay it after the receiver recovers. The receiver's inbox, not the
+key, prevents a second execution. A missing reply proves nothing about
+execution.
 
 The receiver commits a successful handler's writes and the latest receipt
 together. `Error(Refuse(reason))` discards handler writes and commits the

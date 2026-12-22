@@ -423,13 +423,14 @@ fn read_status(grant: Grant, key: Bytes, take job: Job) -> Result[Proof, ()] wai
 }
 
 fn send(grant: Grant, key: Bytes, take job: Job) -> Result[Proof, ()] waits {
-    if let Some(original) = job.original {
+    if let Some(_) = job.original {
         let found = read_status(grant, key, (clone(job) : Job))?
         if found != NoProof {
             return Ok(take found)
         }
-        return Ok(exchange(grant, original, job.target, job))
     }
+    // The receiver retains a refusal under its key and would replay it, so each
+    // run sends under its own key. Its receipts reject a second effect.
     Ok(exchange(grant, key, job.target, job))
 }
 

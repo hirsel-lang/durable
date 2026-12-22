@@ -62,6 +62,7 @@ pkg_v1.Package(
             ("worker-laws.hirsel", "laws"),
             ("command-laws.hirsel", "laws"),
             ("command-model.hirsel", "laws"),
+            ("command-generated.hirsel", "laws"),
         ],
         root_limit: Some(268435456),
         grants: [
@@ -74,6 +75,10 @@ pkg_v1.Package(
             Net(Connect(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535)),
         ],
         runs: [
+            (
+                "hirsel.ai/coordination@1/laws/generated_commands",
+                TestRun(root_limit: Some(1342177280)),
+            ),
             (
                 "hirsel.ai/coordination@1/laws/ordered_commands",
                 TestRun(root_limit: Some(1342177280)),

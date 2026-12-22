@@ -325,7 +325,7 @@ def before_delivery(server):
     assert "uncertain" in inspect(producer)
     interrupt(server, 3)
     assert [row[0] for row in trace] == ["/receive", "/lookup", "/receive"]
-    assert trace[0][1:3] == trace[2][1:3]
+    assert trace[0][1] == trace[2][1] and trace[0][2] != trace[2][2]
     assert inspect(receiver)[:3] == ["3", "0", "0"]
     with process(receiver, "gone") as sink:
         server.port = int(sink.stdout.readline())

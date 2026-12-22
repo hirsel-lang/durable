@@ -1,0 +1,918 @@
+// The receiver here is a model of docs/spec/http.md K-4 and K-5: every response
+// it completes, refusals included, is kept under its request key.
+type PeerFault: send = Deliver | LoseReply | LoseRequest | Busy | Retired | Late | Cut(bool)
+
+type Submit: send {
+    value: u64,
+    broken: bool,
+    abort: bool
+}
+
+type Ending: send = Stop | Kill | PowerCut
+
+type Batch: send {
+    submits: List[Submit],
+    ending: Ending
+}
+
+type CommandCase: send {
+    batches: List[Batch],
+    faults: List[PeerFault]
+}
+
+fn pick_fault(mut s: std.prop.Source) -> PeerFault {
+    match std.prop.below(mut s, 10) {
+        0 => Deliver,
+        1 => LoseReply,
+        2 => LoseRequest,
+        3 => Busy,
+        4 => Retired,
+        5 => Late,
+        6 => Cut(true),
+        7 => Cut(false),
+        _ => Deliver,
+    }
+}
+
+fn pick_submit(mut s: std.prop.Source) -> Submit {
+    Submit(
+        value: std.prop.below(mut s, 20),
+        broken: std.prop.weighted(mut s, 1, 6),
+        abort: std.prop.weighted(mut s, 1, 8),
+    )
+}
+
+fn pick_batch(mut s: std.prop.Source) -> Batch {
+    let ending: Ending = match std.prop.below(mut s, 3) {
+        0 => Stop,
+        1 => Kill,
+        _ => PowerCut,
+    }
+    let mut submits: List[Submit] = list.new()
+    for _i in 0u64 .. 1 + std.prop.below(mut s, 3) {
+        list.push(mut submits, std.prop.span(mut s, 2, pick_submit))
+    }
+    Batch(submits: take submits, ending: take ending)
+}
+
+fn show_commands(value: CommandCase, mut out: String) {
+    for batch in value.batches {
+        string.push(mut out, "[")
+        for item in batch.submits {
+            string.push(mut out, " \(item.value)")
+            if item.broken {
+                string.push(mut out, " broken")
+            }
+            if item.abort {
+                string.push(mut out, " abort")
+            }
+        }
+        string.push(
+            mut out,
+            match batch.ending {
+                Stop => " ] stop ",
+                Kill => " ] kill ",
+                PowerCut => " ] power-cut ",
+            },
+        )
+    }
+    string.push(mut out, "faults:")
+    for fault in value.faults {
+        string.push(
+            mut out,
+            match fault {
+                Deliver => " deliver",
+                LoseReply => " lose-reply",
+                LoseRequest => " lose-request",
+                Busy => " busy",
+                Retired => " retired",
+                Late => " late",
+                Cut(true) => " cut-after",
+                Cut(false) => " cut-before",
+            },
+        )
+    }
+}
+
+fn command_cases() -> std.prop.Gen[CommandCase] {
+    std.prop.make(
+        fn(mut s: std.prop.Source) -> CommandCase {
+            let mut batches: List[Batch] = list.new()
+            for _i in 0u64 .. 1 + std.prop.below(mut s, 4) {
+                list.push(mut batches, std.prop.span(mut s, 1, pick_batch))
+            }
+            let mut faults: List[PeerFault] = list.new()
+            for _i in 0u64 .. std.prop.below(mut s, 12) {
+                list.push(mut faults, std.prop.span(mut s, 3, pick_fault))
+            }
+            CommandCase(batches: take batches, faults: take faults)
+        },
+        show_commands,
+    )
+}
+
+type Note: send = Asked | Ran(bool) | Applied(u64, u64) | Killed | Broken(String)
+
+type ModelPeer: send {
+    port: Served[NetOp],
+    notes: Sender[Note],
+    resume: Receiver[()],
+    faults: List[PeerFault],
+    model: ReceiverModel
+}
+
+type Kept: send {
+    body: Bytes,
+    status: u64,
+    reply: Bytes
+}
+
+type ReceiverModel: send {
+    turn: u64,
+    late: Option[(Bytes, Bytes)],
+    last: u64,
+    request: Bytes,
+    answer: Bytes,
+    total: u64,
+    kept: Map[Bytes, Kept]
+}
+
+fn outcome_of(total: u64, value: u64) -> Result[u64, u64] {
+    if value % 5 == 0 {
+        Error(value)
+    } else {
+        Ok(int.wrapping_add(int.wrapping_mul(total, 31), value))
+    }
+}
+
+fn step_total(total: u64, value: u64) -> u64 {
+    match outcome_of(total, value) {
+        Ok(next) => next,
+        Error(_) => total,
+    }
+}
+
+fn encoded[T: codec](value: T) -> Bytes {
+    result.unwrap(delivery.encode_key(value))
+}
+
+fn answered(req: command.Request, take answer: command.Answer) -> Bytes {
+    let reply = command.Reply(request: clone(req), answer: take answer)
+    let packed: command.Wire = result.unwrap(command.packet(reply))
+    let mut text = string.new()
+    let mut scratch: Bytes = list.new()
+    result
+        .unwrap(std.json.push_typed(
+        mut text,
+        (result.unwrap(std.json.typed()) : std.json.Format[command.Wire]),
+        packed,
+        mut scratch,
+    ))
+    string.into_bytes(take text)
+}
+
+fn decide(
+    mut model: ReceiverModel,
+    req: command.Request,
+    lookup: bool,
+    fault: PeerFault,
+    notes: Sender[Note],
+) -> (u64, Bytes) waits {
+    if let Busy = fault {
+        return (409, b"null")
+    }
+    let raw = encoded(req)
+    if req.number == model.last && raw == model.request {
+        return (200, answered(req, Done(clone(model.answer))))
+    }
+    if req.number < model.last {
+        return (200, answered(req, Rejected(Expired)))
+    }
+    if req.number != model.last + 1 {
+        result.unwrap(channel.send(notes, Broken("command overtook or replaced its predecessor")))
+        return (409, b"null")
+    }
+    if lookup {
+        return (200, answered(req, Absent))
+    }
+    if let Retired = fault {
+        return (200, answered(req, Rejected(Unsupported)))
+    }
+    let value: u64 = result.unwrap(std.codec.decode(std.codec.of(), req.payload))
+    model.answer = encoded(outcome_of(model.total, value))
+    model.total = step_total(model.total, value)
+    model.last = req.number
+    model.request = take raw
+    result.unwrap(channel.send(notes, Applied(req.number, value)))
+    (200, answered(req, Done(clone(model.answer))))
+}
+
+fn handle(
+    mut model: ReceiverModel,
+    head: Bytes,
+    body: Bytes,
+    fault: PeerFault,
+    notes: Sender[Note],
+) -> (u64, Bytes) waits {
+    let text = result.unwrap(string.from_utf8(clone(head)))
+    let mut lower = string.new()
+    std.string.push_lower(mut lower, text)
+    let mark = "idempotency-key: \""
+    let from = option.unwrap(std.string.find(lower, 0, mark)) + string.byte_len(mark)
+    let to = option.unwrap(std.string.find(lower, from, "\""))
+    let lookup = std.string.starts_with(text, "POST /lookup ")
+    let mut key: Bytes = if lookup {
+        b"lookup "
+    } else {
+        b"change "
+    }
+    list.append(mut key, list.slice(string.as_bytes(lower), from, to))
+    if let Some(kept) = map.get(model.kept, key) {
+        if kept.body != body {
+            return (422, b"null")
+        }
+        return (kept.status, clone(kept.reply))
+    }
+    let format: std.json.Format[command.Wire] = result.unwrap(std.json.typed())
+    let wire = result.unwrap(std.json.decode_typed(format, clone(body), 262144))
+    let req = result.unwrap(command.request(wire))
+    let (status, reply) = decide(mut model, req, lookup, fault, notes)
+    map.insert(mut model.kept, take key, Kept(body: clone(body), status, reply: clone(reply)))
+    (status, take reply)
+}
+
+fn http_answer(status: u64, body: Bytes) -> Bytes {
+    let mut head = string.from("HTTP/1.1 ")
+    string.push(mut head, "\(status)")
+    string.push(
+        mut head,
+        " Answer\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ",
+    )
+    string.push(mut head, "\(list.len(body))")
+    string.push(mut head, "\r\n\r\n")
+    let mut out = string.into_bytes(take head)
+    list.append(mut out, body)
+    take out
+}
+
+// Serves one round. The port ends when the run settles, which joining the
+// round's disk makes it do, so the receiver's state goes on to the next round.
+fn model_peer(take job: ModelPeer) -> ReceiverModel waits {
+    let ModelPeer(
+        port: take incoming,
+        notes: take notes,
+        resume: take resume,
+        faults: take faults,
+        model: take before,
+    ) = take job
+    let mut port = take incoming
+    let mut model = take before
+    let mut head: Bytes = list.with_capacity(8192)
+    let mut body: Bytes = list.with_capacity(65536)
+    let mut response: Option[Bytes] = None
+    let mut offset = 0u64
+    while let Some(take call) = provide.next(mut port) {
+        let mut request = take call
+        let answer: NetReply = match provide.net_op(request) {
+            Resolve(..) => {
+                let mut ip: Bytes = list.with_capacity(17)
+                list.fill(mut ip, 13, 0u8)
+                list.append(mut ip, b"\x7f\x00\x00\x01")
+                let _ = provide.fill(mut port, mut request, ip)
+                Count(1)
+            },
+            Connect(addr, ..) => {
+                list.clear(mut head)
+                list.clear(mut body)
+                response = None
+                offset = 0
+                Socket(8, addr)
+            },
+            Handshake(system, ..) => {
+                let negotiated = if system {
+                    b"\x00\x01\x04\x03\x1d\x00\x02\x13\x01\x00"
+                } else {
+                    b"\x00\x01\x04\x03\x1d\x00\x02\x13\x02\x00"
+                }
+                assert(provide.fill(mut port, mut request, negotiated) == list.len(negotiated))
+                Secured(Handshake(protocol: Some(0), peer: (0, 0, 0, 0)))
+            },
+            SendSecret(secrets: 1, ..) => {
+                provide.payload(request, 1, mut head)
+                Done
+            },
+            Send(prefix, tail, ..) => {
+                provide.payload(request, 1, mut body)
+                provide.payload(request, 2, mut body)
+                Count(prefix + tail)
+            },
+            Recv(room: room, max: limit, ..) => {
+                if let None = response {
+                    let fault: PeerFault = if model.turn < list.len(faults) {
+                        clone(faults[model.turn])
+                    } else {
+                        Deliver
+                    }
+                    model.turn += 1
+                    result.unwrap(channel.send(notes, Asked))
+                    let held = replace(mut model.late, None)
+                    let runs = match fault {
+                        LoseRequest => false,
+                        Late => false,
+                        Cut(executed) => executed,
+                        _ => true,
+                    }
+                    let mut data: Bytes = list.new()
+                    if runs {
+                        let (status, reply) = handle(mut model, head, body, fault, notes)
+                        data = http_answer(status, reply)
+                    }
+                    if let Some((old_head, old_body)) = view held {
+                        let _ = handle(mut model, old_head, old_body, Deliver, notes)
+                    }
+                    match fault {
+                        LoseReply => list.clear(mut data),
+                        Late => {
+                            model.late = Some(((clone(head) : Bytes), (clone(body) : Bytes)))
+                        },
+                        Cut(_) => {
+                            list.clear(mut data)
+                            result.unwrap(channel.send(notes, Killed))
+                            let Ok(()) = channel.receive(resume) else {
+                                return take model
+                            }
+                        },
+                        _ => (),
+                    }
+                    response = Some(take data)
+                }
+                let Some(data) = view response else {
+                    fail("missing peer response")
+                }
+                let end = offset + order.min(list.len(data) - offset, order.min(room, limit))
+                let n = provide.fill(mut port, mut request, list.slice(data, offset, end))
+                offset = offset + n
+                Count(n)
+            },
+            Released(..) => Done,
+            _ => fail("unexpected peer operation"),
+        }
+        let _ = provide.reply(mut port, take request, provide.net_reply(answer))
+    }
+    take model
+}
+
+type Books: shareable + send {
+    commands: command.Tables,
+    triggers: runner.triggers.Tables,
+    broken: store.Table[u64, u64],
+    results: store.Table[u64, (u64, Result[u64, u64])]
+}
+
+fn books_schema(mut d: store.Declare) -> Result[Books, store.Error] {
+    let triggers = runner.triggers.declare_tables(mut d)?
+    let broken: store.TableDecl[u64, u64] = store.declare_table(mut d, "broken")?
+    let results: store.TableDecl[
+        u64,
+        (u64, Result[u64, u64]),
+    ] = store.declare_table(mut d, "results")?
+    Ok(Books(
+        commands: command.declare_tables(mut d, triggers)?,
+        triggers: take triggers,
+        broken: store.finish(mut d, take broken)?,
+        results: store.finish(mut d, take results)?,
+    ))
+}
+
+fn book_result(
+    mut tx: store.Tx,
+    h: Books,
+    ticket: command.Ticket,
+    answer: Result[u64, u64],
+) -> Result[(), store.Error] {
+    let times = match store.fetch(tx, h.results, ticket.number)? {
+        Some(prior) => prior.0,
+        None => 0u64,
+    }
+    store.put(mut tx, h.results, ticket.number, (times + 1, clone(answer)))?
+    if let Some(_) = store.fetch(tx, h.broken, ticket.number)? {
+        return Error(MigrationFault)
+    }
+    Ok(())
+}
+
+fn book_fold(
+    mut tx: store.Tx,
+    h: Books,
+    done: command.Completion,
+) -> Result[command.Applied, store.Error] {
+    command.apply_result(
+        mut tx,
+        h,
+        done,
+        digit_contract(),
+        Some(code.describe(book_result)),
+        b"book",
+    )
+}
+
+type BookLink: send {
+    net: Net,
+    clock: Clock,
+    tasks: Tasks,
+    notes: Sender[Note]
+}
+
+type BookGrant: send {
+    link: BookLink,
+    context: runner.TriggerContext
+}
+
+fn book_mint(s: BookLink, _h: Books, ctx: runner.TriggerContext) -> Result[BookGrant, Capacity] {
+    Ok(BookGrant(
+        link: BookLink(net: s.net, clock: s.clock, tasks: s.tasks, notes: channel.sender(s.notes)),
+        context: runner.share_trigger_context(ctx),
+    ))
+}
+
+fn book_worker(
+    g: BookGrant,
+    ctx: runner.TriggerContext,
+    _caller: runner.Caller,
+    take job: command.Job,
+) -> Result[(), Capacity] waits {
+    let mut limits = std.http_client.limits(4096)
+    limits.redirects = Return
+    limits.conns_max = 1
+    limits.waiters_max = 1
+    let pool = result
+        .unwrap(std.http_client.pool(
+        g.link.net,
+        g.link.clock,
+        g.link.tasks,
+        System,
+        PublicWeb1,
+        limits,
+    ))
+    let client = std.http_client.handle(pool)
+    let mut routes = effect.place.resolver(g.link.clock, 4000)
+    let credential = result.unwrap(secret.seal(b"fixture", "tls_send(peer.test)"))
+    for pair in [("change", "/receive"), ("lookup", "/lookup")] {
+        effect.place.grant(
+            mut routes,
+            effect.place.PlaceRef(place: "ledger", operation: clone(pair.0)),
+            result.unwrap(std.http_client.endpoint(client, "https://peer.test")),
+            clone(pair.1),
+            secret.share(credential),
+        )
+    }
+    let ok = match command.drive(ctx, routes, job, code.describe(book_fold), 262144) {
+        Ok(()) => true,
+        Error(_) => false,
+    }
+    let _ = channel.send(g.link.notes, Ran(ok))
+    Ok(())
+}
+
+fn book_target() -> command.Target {
+    result.unwrap(command.target(code.describe(book_worker)))
+}
+
+fn book_register(mut reg: runner.Registry[BookGrant, Books]) -> Result[(), runner.RegisterError] {
+    runner.use_trigger_tables(
+        mut reg,
+        fn(h: Books) -> runner.triggers.Tables {
+            clone(h.triggers)
+        },
+    )
+    command.register(
+        mut reg,
+        fn(h: Books) -> command.Tables {
+            clone(h.commands)
+        },
+        code.describe(book_worker),
+        book_target,
+        code.describe(book_fold),
+        524288,
+        runner.DEFAULT_STEPS,
+    )
+}
+
+type CommandWorld: send + plain {
+    clock: Clock,
+    random: Random,
+    net: Net,
+    telemetry: Telemetry
+}
+
+fn start_books(
+    w: CommandWorld,
+    dir: Dir,
+    tasks: Tasks,
+    outside: Net,
+    notes: Sender[Note],
+) -> Server waits {
+    let auth = runner.Mint(
+        seed: BookLink(net: outside, clock: w.clock, tasks, notes: channel.sender(notes)),
+        mint: book_mint,
+        mint_bytes: 65536,
+        mint_steps: runner.DEFAULT_STEPS,
+    )
+    let mut entries = runner.triggers.empty_entries()
+    result.unwrap(command.allow(mut entries, book_target()))
+    let drive = runner.TriggerConfig(
+        entries: take entries,
+        author: store.Caller(issuer: 0, subject: b"worker"),
+    )
+    let grants: runner.Grants[
+        BookGrant,
+        Books,
+        BookLink,
+    ] = runner.Grants(attempt: Some(take auth), call: None, claim: None, bind: None)
+    let cfg: runner.PlaceConfig[
+        BookGrant,
+        Books,
+        BookLink,
+        (),
+    ] = runner.PlaceConfig(
+        backing: runner.disk_backing(dir),
+        sizes: settings().settings,
+        selection: Reopen,
+        place: code.describe(book_register),
+        n_place: 4194304,
+        schema: code.describe(books_schema),
+        session: runner.wire_defaults(65536u64, std.http_origin.native_origin()),
+        max_sessions: 1u64,
+        proxies: list.new(),
+        publisher_bytes: Some(8388608),
+        listen: Network(std.net.localhost(0u16)),
+        net: w.net,
+        tasks,
+        clock: w.clock,
+        random: w.random,
+        telemetry: w.telemetry,
+        stop: runner.Stop(lag_ms: 1u64, grace_ms: 2000u64),
+        wire: None,
+        grants: Some(take grants),
+        triggers: Some(take drive),
+        idle: None,
+        http: None,
+        members: None,
+    )
+    start_place(take cfg)
+}
+
+type Expected {
+    sent: List[Submit],
+    applied: u64,
+    asked: u64,
+    ran: u64
+}
+
+fn book_policy() -> command.Policy {
+    command.Policy(
+        outstanding: 16,
+        pending_bytes: 65536,
+        history: 2,
+        history_bytes: 1024,
+        attempts: 3,
+        backoff_ms: 1,
+    )
+}
+
+fn book_pin() -> command.Pin {
+    let types: command.Contract[u64, u64, u64] = digit_contract()
+    let bound = result.unwrap(command.bind(types, code.describe(digit_handler), b"append"))
+    command.pin(bound)
+}
+
+fn submit_all(mut tx: store.Tx, env: (Books, List[Submit])) -> Result[List[u64], command.Error] {
+    let h = view env.0
+    let id = store.info(mut tx).id.store
+    command.open_sender(mut tx, h.commands, local_route(id), book_target(), book_policy(), 1)?
+    let sender = command.sender(
+        h.commands,
+        book_target(),
+        limited_stream(),
+        digit_contract(),
+        book_pin(),
+        Some(code.describe(book_result)),
+        b"book",
+    )?
+    let mut numbers: List[u64] = list.new()
+    for item in env.1 {
+        let sent = store.rollback_writes_on_error(
+            mut tx,
+            scoped fn(mut draft: store.Tx) -> Result[u64, command.Error] {
+                let ticket = command.send(mut draft, sender, item.value)?
+                if item.broken {
+                    store.put(mut draft, h.broken, ticket.number, 1u64) ?=> Store
+                }
+                if item.abort {
+                    return Error(Conflict)
+                }
+                Ok(ticket.number)
+            },
+        )
+        if item.abort {
+            if let Error(Conflict) = sent {
+                continue
+            }
+        }
+        list.push(mut numbers, (take sent)?)
+    }
+    Ok(take numbers)
+}
+
+fn fault_name(reason: command.Fault) -> String {
+    string.from(
+        match reason {
+            Unsupported => "Unsupported",
+            Size => "Size",
+            Gap => "Gap",
+            Changed => "Changed",
+            Expired => "Expired",
+            Offline => "Offline",
+            Callback => "Callback",
+            Interrupted => "Interrupted",
+            Launch => "Launch",
+            Cancelled => "Cancelled",
+            Parked => "Parked",
+            Unavailable => "Unavailable",
+        },
+    )
+}
+
+// Checks the whole visible state against the accepted commands, then repairs
+// a blocked head. Returns the settled count.
+fn audit(
+    mut tx: store.Tx,
+    env: (Books, List[Submit], u64),
+) -> Result[(u64, String), command.Error] {
+    let h = view env.0
+    let sent = view env.1
+    let applied = env.2
+    let mut why = string.from("no block")
+    let mut settled = 0u64
+    let mut total = 0u64
+    for i in 0u64 .. list.len(sent) {
+        let number = i + 1
+        let want = outcome_of(total, sent[i].value)
+        total = step_total(total, sent[i].value)
+        let saved = store.fetch(tx, h.results, number) ?=> Store
+        let seen = command.status(tx, h.commands, local_ticket(number), digit_contract())?
+        if let Some((times, got)) = view saved {
+            require(settled == i, "a callback ran before its predecessor")
+            require(times == 1, "a callback committed twice")
+            require(got == want, "a callback received the wrong outcome")
+            settled = number
+            match seen {
+                Retired => (),
+                Confirmed(value) => require(want == Ok(value), "wrong confirmed value"),
+                Refused(value) => require(want == Error(value), "wrong refused value"),
+                _ => fail("a settled command reports unfinished work"),
+            }
+            continue
+        }
+        let head = number == settled + 1
+        match seen {
+            Pending => (),
+            Uncertain => require(head, "a queued command started"),
+            AwaitingCallback(result, generation) => {
+                require(head && result == want, "wrong saved outcome")
+                let _ = store.delete(mut tx, h.broken, number) ?=> Store
+                command.retry(mut tx, h.commands, book_target(), local_ticket(number), generation)?
+            },
+            Blocked(reason, generation) => {
+                require(head, "a queued command blocked")
+                if let Launch = reason {
+                    let run = option.unwrap(command.usage(tx, h.commands, limited_stream())?.run)
+                    let end = runner.triggers.fetch_outcome(tx, h.triggers, run) ?=> Store
+                    match end {
+                        Some(OutOfBytes(need, room)) => fail("worker needs \(need) of \(room)"),
+                        Some(OutOfTime(_)) => fail("worker out of steps"),
+                        Some(Raised(kind)) => fail("worker raised \((int.widen(kind) : u64))"),
+                        _ => fail("worker refused at launch"),
+                    }
+                }
+                why = fault_name(reason)
+                command.retry(mut tx, h.commands, book_target(), local_ticket(number), generation)?
+            },
+            _ => fail("an accepted command disappeared"),
+        }
+    }
+    require(settled <= applied, "a callback ran without an execution")
+    require(applied <= settled + 1, "the receiver ran ahead of the settled head")
+    let used = command.usage(tx, h.commands, limited_stream())?
+    require(used.pending == list.len(sent) - settled, "wrong queue length")
+    if used.pending == 0 {
+        require(used.charged == 0, "a drained queue kept its charge")
+    }
+    Ok((settled, take why))
+}
+
+fn absorb(mut want: Expected, note: Note) -> Result[(), String] {
+    match note {
+        Applied(number, value) => {
+            if number != want.applied + 1 || number > list.len(want.sent) {
+                return Error("the receiver executed command \(number) out of order")
+            }
+            if want.sent[number - 1].value != value {
+                return Error("command \(number) executed with another payload")
+            }
+            want.applied = number
+        },
+        Broken(reason) => return Error(string.from(reason)),
+        Asked => {
+            want.asked += 1
+        },
+        Ran(_) => {
+            want.ran += 1
+        },
+        Killed => (),
+    }
+    Ok(())
+}
+
+fn serve_books(
+    w: CommandWorld,
+    dir: Dir,
+    tasks: Tasks,
+    outside: Net,
+    notes: Sender[Note],
+    seen: Receiver[Note],
+    resume: Sender[()],
+    ending: Ending,
+    mut want: Expected,
+) -> Result[(), String] waits {
+    let Server(stop: take stop, head: take run, ..) = start_books(w, dir, tasks, outside, notes)
+    let mut head = take run
+    let mut cut = false
+    loop {
+        let bound = std.clock.deadline_after_ms(host.mono_ns(w.clock), 25)
+        let Ok(take note) = channel.receive_until(seen, At(w.clock, bound)) else {
+            break
+        }
+        if let Killed = note {
+            cut = true
+            break
+        }
+        absorb(mut want, note)?
+    }
+    let orderly = match ending {
+        Stop => !cut,
+        _ => false,
+    }
+    if orderly {
+        result.unwrap(channel.send(stop, ()))
+        let Ok(Ok(Stopped(_))) = task.join(take head) else {
+            return Error("the producer did not stop in order")
+        }
+    } else {
+        task.cancel(mut head)
+        if cut {
+            result.unwrap(channel.send(resume, ()))
+        }
+        let _ = task.join(take head)
+    }
+    while let Ok(take note) = channel.try_receive(seen) {
+        if let Killed = note {
+            result.unwrap(channel.send(resume, ()))
+        }
+        absorb(mut want, note)?
+    }
+    Ok(())
+}
+
+fn open_books(w: CommandWorld, dir: Dir, tasks: Tasks, first: bool) -> (store.Db, Books) waits {
+    let mut db = result.unwrap(store.open(tasks, dir, w.clock, w.random, settings()))
+    let mode: store.Mode = if first {
+        Migrate
+    } else {
+        Open
+    }
+    let h = result.unwrap(store.bind_declaration(mut db, mode, books_schema))
+    (take db, take h)
+}
+
+fn command_case(take input: std.prop.Case[CommandCase, CommandWorld]) -> Result[(), String] waits {
+    let w = input.context
+    let tasks = input.tasks
+    let (notes, seen): (Sender[Note], Receiver[Note]) = channel.new(4096)
+    let mut model = ReceiverModel(
+        turn: 0,
+        late: None,
+        last: 0,
+        request: list.new(),
+        answer: list.new(),
+        total: 0,
+        kept: map.new(),
+    )
+    let mut want = Expected(sent: list.new(), applied: 0, asked: 0, ran: 0)
+    let mut image = std.sim.fs.new()
+    let mut round = 0u64
+    let batches = list.len(input.value.batches)
+    loop {
+        let (dir, mount) = std.sim.fs.mount(tasks, w.clock, take image, 262144, bytes 33554432)
+        let (take opened, h) = open_books(w, dir, tasks, round == 0)
+        let mut db = take opened
+        let mut settled = 0u64
+        let mut why = string.new()
+        if round != 0 {
+            let checked = store.run(
+                mut db,
+                None,
+                ((clone(h) : Books), (clone(want.sent) : List[Submit]), want.applied),
+                audit,
+            )
+            let (at, reason) = committed(mut db, take checked)
+            settled = at
+            why = take reason
+        }
+        if round < batches {
+            let batch = view input.value.batches[round]
+            let change = store.run(
+                mut db,
+                None,
+                ((clone(h) : Books), (clone(batch.submits) : List[Submit])),
+                submit_all,
+            )
+            let numbers = committed(mut db, take change)
+            for item in batch.submits {
+                if !item.abort {
+                    list.push(mut want.sent, clone(item))
+                }
+            }
+            require(
+                list.is_empty(numbers) || numbers[list.len(numbers) - 1] == list.len(want.sent),
+                "an aborted send consumed a ticket",
+            )
+        }
+        result.unwrap(store.close(take db))
+        if round >= batches && settled == list.len(want.sent) {
+            drop(take dir)
+            let _ = result.unwrap(task.join(take mount))
+            break
+        }
+        if round > batches + 40 {
+            return Error(
+                "stopped at \(settled) of \(list.len(want.sent)) commands after \(want.asked) requests in \(want.ran) runs: \(why)",
+            )
+        }
+        let ending: Ending = if round < batches {
+            clone(input.value.batches[round].ending)
+        } else {
+            Stop
+        }
+        let (outside, port) = provide.net(bytes 65536)
+        let (resume, resumed): (Sender[()], Receiver[()]) = channel.new(1)
+        let peer = task.spawn(
+            tasks,
+            bytes 4194304,
+            ModelPeer(
+                port: take port,
+                notes: channel.sender(notes),
+                resume: take resumed,
+                faults: clone(input.value.faults),
+                model: take model,
+            ),
+            model_peer,
+        )
+        serve_books(w, dir, tasks, outside, notes, seen, resume, ending, mut want)?
+        drop(take dir)
+        image = match ending {
+            PowerCut => result
+                .unwrap(std.sim.fs.power_cut(
+                take mount,
+                std.sim.world.plan(input.world_seed + round),
+            )),
+            _ => result.unwrap(task.join(take mount)),
+        }
+        model = result.unwrap(task.join(take peer))
+        round += 1
+    }
+    Ok(())
+}
+
+@test
+fn generated_commands(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let mut cfg = std.prop.config()
+    cfg.seed = 7301
+    cfg.cases = 24
+    cfg.max_shrinks = 60
+    cfg.case_bytes = 1073741824
+    cfg.case_steps = 20000000000
+    std.prop.check_tasks(
+        tasks,
+        CommandWorld(clock: c, random: r, net: n, telemetry: trace_sink),
+        cfg,
+        command_cases(),
+        command_case,
+    )
+}
