@@ -10,6 +10,8 @@ type Tables: shareable + send {
     messages: coordination.fanout.Tables,
     outbox: coordination.outbox.Tables,
     pools: coordination.coordination.quota.Tables,
+    orders: coordination.coordination.reservation.Orders,
+    sessions: auth.Tables,
     children: tenants.directory.Directory,
     index: effect.index.Index[u64, Bytes],
     rows: store.Table[u64, Bytes],
@@ -37,6 +39,8 @@ fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
         messages: coordination.fanout.declare_tables(mut d)?,
         outbox: coordination.outbox.declare_tables(mut d)?,
         pools: coordination.coordination.quota.declare_tables(mut d)?,
+        orders: coordination.coordination.reservation.declare_orders(mut d)?,
+        sessions: auth.declare(mut d)?,
         children: result.unwrap(tenants.directory.declare(mut d, "bench")),
         index: effect.index.declare(mut d, "index", std.codec.key_of(), std.codec.of())?,
         rows: table(mut d, "rows")?,
@@ -79,6 +83,15 @@ fn applied(
 }
 
 fn job_step(_g: (), _caller: runner.Caller, take _arg: Bytes) -> Result[(), Capacity] waits {
+    Ok(())
+}
+
+fn order_deadline(
+    mut _tx: store.Tx,
+    _h: Tables,
+    _caller: runner.Caller,
+    take _id: coordination.coordination.reservation.OrderId,
+) -> Result[(), ()] {
     Ok(())
 }
 
@@ -135,6 +148,10 @@ type Row: shareable =
     | Send
     | Quota
     | Tenant
+    | Delivery
+    | Reservation
+    | AuthCreate
+    | AuthVerify
 
 fn pick(label: String) -> Row {
     match label {
@@ -150,11 +167,22 @@ fn pick(label: String) -> Row {
         "command-send" => Send,
         "quota-capacity" => Quota,
         "tenant-add" => Tenant,
+        "delivery-stage" => Delivery,
+        "reservation-submit" => Reservation,
+        "auth-create" => AuthCreate,
+        "auth-verify" => AuthVerify,
         _ => fail("unknown row"),
     }
 }
 
-fn prepare(mut tx: store.Tx, h: Tables, row: Row, count: u64, size: u64) {
+fn prepare(
+    mut tx: store.Tx,
+    h: Tables,
+    row: Row,
+    count: u64,
+    size: u64,
+    cookie_reg: Option[auth.Registration],
+) {
     match row {
         Send => {
             let here = store.info(mut tx).id.store
@@ -188,6 +216,17 @@ fn prepare(mut tx: store.Tx, h: Tables, row: Row, count: u64, size: u64) {
         Get => {
             let _ = result.unwrap(effect.index.apply(mut tx, h.index, push(0, 7)))
         },
+        AuthVerify => {
+            let _ = result
+                .unwrap(auth.create(
+                mut tx,
+                h.sessions,
+                option.unwrap(clone(cookie_reg)),
+                b"user-1",
+                3600000,
+                7200000,
+            ))
+        },
         _ => {},
     }
 }
@@ -205,7 +244,15 @@ fn push(i: u64, key: u64) -> effect.index.Push[u64, Bytes] {
     )
 }
 
-fn operate(mut tx: store.Tx, h: Tables, row: Row, size: u64, i: u64) {
+fn operate(
+    mut tx: store.Tx,
+    h: Tables,
+    row: Row,
+    size: u64,
+    i: u64,
+    regs: List[auth.Registration],
+    cookie: String,
+) {
     match row {
         Put(n) => {
             result.unwrap(store.put(mut tx, h.rows, i, payload()))
@@ -363,6 +410,106 @@ fn operate(mut tx: store.Tx, h: Tables, row: Row, size: u64, i: u64) {
                 None,
             ))
         },
+        Delivery => {
+            let notice = coordination.delivery.Notice(
+                producer: b"checkout",
+                message: name(i),
+                target: b"ledger",
+                payload: payload(),
+            )
+            let _ = result
+                .unwrap(coordination.delivery.stage(
+                mut tx,
+                h.workers,
+                targets(),
+                name(i),
+                address("receive"),
+                address("lookup"),
+                Notify(take notice),
+                1000,
+            ))
+        },
+        Reservation => {
+            let legs_count: u32 = int.narrow(size)
+            let mut legs: List[reservation.Terms] = list.new()
+            let expires = store.info(mut tx).at + 60000
+            for leg in 0u32 .. legs_count {
+                list.push(
+                    mut legs,
+                    reservation.Terms(
+                        id: reservation.ReservationId(
+                            coordinator: b"checkout",
+                            order_id: i + 1,
+                            leg,
+                        ),
+                        participant: b"merchant",
+                        resource_key: b"cash",
+                        unit: b"USD",
+                        side: if leg == 0 {
+                            Debit
+                        } else {
+                            Credit
+                        },
+                        amount: if leg == 0 {
+                            size - 1
+                        } else {
+                            1u64
+                        },
+                        expires_at: expires,
+                    ),
+                )
+            }
+            let plan = reservation.order.Plan(
+                coordinator: b"checkout",
+                order_id: i + 1,
+                request_id: name(i),
+                expires_at: expires,
+                legs: take legs,
+            )
+            let mut routes: List[reservation.order.Route] = list.new()
+            list.push(
+                mut routes,
+                reservation.order.Route(
+                    participant: b"merchant",
+                    resource_key: b"cash",
+                    unit: b"USD",
+                ),
+            )
+            let timer = result.unwrap(runner.triggers.transact(code.describe(order_deadline)))
+            let mut entries = runner.triggers.empty_entries()
+            result.unwrap(runner.triggers.allow(mut entries, timer))
+            let _ = result
+                .unwrap(coordination.coordination.reservation.submit(
+                mut tx,
+                h.orders,
+                h.workers,
+                targets(),
+                h.triggers,
+                entries,
+                timer,
+                b"checkout",
+                store.Caller(issuer: 9, subject: b"buyer"),
+                plan,
+                routes,
+                legs_count,
+                1000,
+                fn(_place: Bytes) -> Option[coordination.coordination.reservation.Address] {
+                    Some(coordination.coordination.reservation.Address(
+                        send_to: address("receive"),
+                        lookup: address("lookup"),
+                    ))
+                },
+            ))
+        },
+        AuthCreate => {
+            let _ = result
+                .unwrap(auth.create(mut tx, h.sessions, clone(regs[i]), b"user-1", 60000, 3600000))
+        },
+        AuthVerify => {
+            for _ in 0u64 .. size {
+                let _ = result.unwrap(auth.verify(mut tx, h.sessions, cookie))
+            }
+        },
     }
 }
 
@@ -382,6 +529,130 @@ fn raw_sync(dir: Dir, clock: Clock, count: u64, size: u64) -> u64 waits {
         result.unwrap(host.sync(mut f))
     }
     host.mono_ns(clock) - from
+}
+
+fn run_rollup(
+    dir: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    count: u64,
+    size: u64,
+) -> u64 waits {
+    let mut up_name = string.with_capacity(64)
+    string.push(mut up_name, "up-")
+    let up_dir = result.unwrap(host.mkdtemp(dir, mut up_name))
+    let mut down_name = string.with_capacity(64)
+    string.push(mut down_name, "down-")
+    let down_dir = result.unwrap(host.mkdtemp(dir, mut down_name))
+    let opening = store.writer_opening(Directory, 268435456, store.default_settings())
+    let mut up = result.unwrap(store.open(tasks, up_dir, clock, random, clone(opening)))
+    let up_table = result
+        .unwrap(store.bind_declaration(
+        mut up,
+        Migrate,
+        fn(mut d: store.Declare) -> Result[store.Table[Bytes, u64], store.Error] {
+            table(mut d, "statement")
+        },
+    ))
+    let wrote = result
+        .unwrap(store.run_scoped(
+        mut up,
+        None,
+        scoped fn(mut tx) -> Result[(), store.Error] {
+            for i in 0u64 .. size {
+                store.put(mut tx, up_table, name(i), i + 1)?
+            }
+            Ok(())
+        },
+    ))
+    let Committed(store.Done(ticket: take wt, ..)) = take wrote else {
+        fail("upstream write did not commit")
+    }
+    result.unwrap(store.durable(mut up, wt))
+    let up_id = store.identity(up)
+    let plan = result.unwrap(store.follower_plan(Directory, clone(opening)))
+    let mut plans: List[store.FollowerPlan] = list.new()
+    list.push(mut plans, clone(plan))
+    let svc = result
+        .unwrap(store.follower_service(tasks, option.unwrap(store.service_bytes(plans))))
+    let followers = result.unwrap(store.follower_owner(svc))
+    let mut down = result.unwrap(store.open(tasks, down_dir, clock, random, opening))
+    let mut d = result.unwrap(store.declare(down, Migrate))
+    let rtables: coordination.rollup.Tables[
+        u64,
+    ] = result.unwrap(coordination.rollup.declare_tables(mut d, "image"))
+    let mut ids = store.followers()
+    let f = result
+        .unwrap(store.follower(
+        mut ids,
+        result.unwrap(store.follower_slot(followers, plan)),
+        store.log_authority(up_dir),
+        clock,
+        Some(up_id),
+    ))
+    let mut fschema = store.declare_follower(f)
+    let ftable: store.Table[Bytes, u64] = result.unwrap(table(mut fschema, "statement"))
+    result.unwrap(store.seal_follower(f, take fschema))
+    let source = result
+        .unwrap(coordination.rollup.register(
+        mut d,
+        rtables,
+        "upstream",
+        up_id,
+        ftable,
+        take f,
+        store.cadence(),
+        16777216,
+    ))
+    let _ = result.unwrap(store.seal(mut down, take d))
+    let mut sources: List[coordination.rollup.Source[u64]] = list.new()
+    list.push(mut sources, take source)
+    loop {
+        let _ = result
+            .unwrap(store.tend(
+            mut down,
+            store.Limits(rows: 64, byte_limit: 65536, postings: 65536),
+        ))
+        let ready = result
+            .unwrap(store.run_scoped(
+            mut down,
+            None,
+            scoped fn(mut tx) -> Result[bool, store.Error] {
+                match coordination.rollup.read(tx, sources)? {
+                    Ready(images) => Ok(list.len(images) == 1 && map.len(images[0].rows) == size),
+                    CatchingUp => Ok(false),
+                }
+            },
+        ))
+        let Committed(store.Done(value: true, ..)) = take ready else {
+            continue
+        }
+        break
+    }
+    let from = host.mono_ns(clock)
+    for _ in 0u64 .. count {
+        let seen = result
+            .unwrap(store.run_scoped(
+            mut down,
+            None,
+            scoped fn(mut tx) -> Result[u64, store.Error] {
+                let Ready(images) = coordination.rollup.read(tx, sources)? else {
+                    fail("rollup caught up then regressed")
+                }
+                Ok(map.len(images[0].rows))
+            },
+        ))
+        let Committed(store.Done(value: got, ..)) = take seen else {
+            fail("rollup read did not commit")
+        }
+        assert(got == size)
+    }
+    let took = host.mono_ns(clock) - from
+    result.unwrap(store.close(take down))
+    result.unwrap(store.close(take up))
+    result.unwrap(store.close_follower_service(take svc))
+    took
 }
 
 pub fn main(
@@ -422,7 +693,28 @@ pub fn main(
         let took = receive.run_commands(dir, net, clock, random, telemetry, tasks, count)
         return stdout.write(out, "\(label) \(count) \(size) commit \(took / count) ns\n")
     }
+    if label == "rollup-read" {
+        let took = run_rollup(dir, clock, random, tasks, count, size)
+        return stdout.write(out, "\(label) \(count) \(size) group \(took / count) ns\n")
+    }
     let row = pick(label)
+    let mut regs: List[auth.Registration] = list.new()
+    let mut cookie = string.new()
+    let mut cookie_reg: Option[auth.Registration] = None
+    match row {
+        AuthCreate => {
+            for _ in 0u64 .. count {
+                let (_, reg) = auth.fresh(random)
+                list.push(mut regs, take reg)
+            }
+        },
+        AuthVerify => {
+            let (raw, reg) = auth.fresh(random)
+            cookie = take raw
+            cookie_reg = Some(take reg)
+        },
+        _ => {},
+    }
     let opening = store.writer_opening(Directory, 268435456, store.default_settings())
     let mut db = result.unwrap(store.open(tasks, dir, clock, random, opening))
     let mut d = result.unwrap(store.declare(db, Migrate))
@@ -432,7 +724,7 @@ pub fn main(
         mut db,
         None,
         scoped fn(mut tx) -> Result[(), ()] {
-            prepare(mut tx, h, row, count, size)
+            prepare(mut tx, h, row, count, size, cookie_reg)
             Ok(())
         },
     ))
@@ -447,7 +739,7 @@ pub fn main(
             mut db,
             None,
             scoped fn(mut tx) -> Result[(), ()] {
-                operate(mut tx, h, row, size, i)
+                operate(mut tx, h, row, size, i, regs, cookie)
                 Ok(())
             },
         ))

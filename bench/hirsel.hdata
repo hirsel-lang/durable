@@ -43,6 +43,27 @@ pkg_v1.Package(
             ),
         ),
         (
+            "auth",
+            Path(
+                package: "hirsel.ai/auth",
+                major: 3,
+                path: "../auth",
+                authority: [
+                    Dir,
+                    Net,
+                    Clock,
+                    Random,
+                    Telemetry,
+                    Stderr,
+                    Process,
+                    Tasks,
+                    Args,
+                    Secret,
+                    Cred,
+                ],
+            ),
+        ),
+        (
             "coordination",
             Path(
                 package: "hirsel.ai/coordination",

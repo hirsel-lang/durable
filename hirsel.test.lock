@@ -121,7 +121,7 @@ pkg_v1.Lock(
                 version: "1.0.0",
                 dir: "bench",
             ),
-            edges: ["hirsel.ai/coordination@1", "hirsel.ai/effect@1", "hirsel.ai/inbox@1", "hirsel.ai/tenants@1", "reservation@1", "runner@1", "std@1", "store@1"],
+            edges: ["hirsel.ai/auth@3", "hirsel.ai/coordination@1", "hirsel.ai/effect@1", "hirsel.ai/inbox@1", "hirsel.ai/tenants@1", "reservation@1", "runner@1", "std@1", "store@1"],
         )),
         ("local/faults@1", LockRow(
             kind: Member(
