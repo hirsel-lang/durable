@@ -174,8 +174,8 @@ fn perform(
     let sent: Result[
         Bytes,
         runner.steps.StepError[()],
-    ] = effect.deliver(ctx, take sending, work, code.describe(send), Some(HORIZON_MS))
-    let reply = take sent ?=> |_| (string.from("the outside call has no recorded reply") : String)
+    ] = effect.deliver(ctx, sending, work, code.describe(send), Some(HORIZON_MS))
+    let reply = sent ?=> |_| (string.from("the outside call has no recorded reply") : String)
     let _ = returned(runner.trigger_call_finish(
         ctx,
         key_of(code.describe(record), record),
