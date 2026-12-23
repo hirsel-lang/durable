@@ -161,6 +161,10 @@ jobs:
         hirsel.ai/coordination@1/laws/fanout_publication
         hirsel.ai/coordination@1/laws/generated_commands
         hirsel.ai/coordination@1/laws/generated_deliveries
+        hirsel.ai/coordination@1/laws/concurrent_runs
+        hirsel.ai/coordination@1/laws/intake_power_cut
+        hirsel.ai/effect@1/laws/ordered_reply_power_cuts
+        hirsel.ai/effect@1/laws/read_retry_after_lost_reply
         hirsel.ai/effect@1/laws/generated_effects
         hirsel.ai/inbox@1/laws/generated_messages
         hirsel.ai/inbox@1/laws/lost_ack_reopen
