@@ -19,6 +19,8 @@ jobs:
   laws:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@cb2721d8d03a49262cef300103c831ff777bc34f
     with:
+      seed: bootstrap-ccd1dfb6
+      seed-sha256: abe861cc137cd7ad2eec7a57b116a369d14a0bf628766b9a5f2a165c847eb50d
       paths: |-
         effect
         inbox
@@ -266,6 +268,9 @@ jobs:
           path: ci-testing
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@cb2721d8d03a49262cef300103c831ff777bc34f
+        with:
+          seed: bootstrap-ccd1dfb6
+          sha256: abe861cc137cd7ad2eec7a57b116a369d14a0bf628766b9a5f2a165c847eb50d
       - run: |
           hirsel run ci-testing/tools/consumer --frozen --dir . -- init source/auth/tests/escape
           hirsel pack source/auth --frozen -o consumer/auth.hpkg > consumer/AUTH.pack
@@ -289,6 +294,9 @@ jobs:
           path: ci-testing
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@cb2721d8d03a49262cef300103c831ff777bc34f
+        with:
+          seed: bootstrap-ccd1dfb6
+          sha256: abe861cc137cd7ad2eec7a57b116a369d14a0bf628766b9a5f2a165c847eb50d
       - run: |
           hirsel run ci-testing/tools/consumer --frozen --dir . -- init source/auth/tests/reopen
           hirsel run source/ci/prepare --frozen --dir . -- previous
