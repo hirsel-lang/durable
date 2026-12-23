@@ -1,0 +1,13 @@
+pkg_v1.Package(
+    name: "local/durable_drive",
+    version: "1.0.0",
+    min_hirsel: "0.5.2",
+    description: Some("Runs one workload whole: kills its Place, reopens the Store and checks it."),
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main")],
+    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+    program: Some(Program(
+        module: Some("main"),
+        grants: Some([Args, Clock, HostExec, Stdout, Tasks]),
+    )),
+)

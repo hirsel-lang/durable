@@ -76,19 +76,27 @@ at different times on shared disks: compare their ratios, not their times.
 Each request opens its own loopback connection, and its answer waits for the disk. The instructions
 include the client, and both estimates are given because they differ.
 
-## A long session, killed and recovered
+## Whole workloads, killed and recovered
 
-`bench/workloads` holds whole workloads on a served Place. `turns` is one session of N turns. Each
-turn stores a 200-byte prompt, asks a scripted model, reads a 1,200-byte document for it and asks
-again for a 300-byte answer, through `effect`. Every result is committed with the next call.
+`bench/workloads` holds whole workloads on a served Place, and `bench/drive` runs one of them whole.
 
 ```sh
 hirsel build bench/workloads --release -o build/workloads
+hirsel build bench/drive --release --grant Exec=host -o build/drive
 cd "$(mktemp -d)"
-workloads turns run N > first       # prints DURABLE, then waits: end it with SIGKILL
-workloads turns recover N > second
-workloads turns verify N first second
+/path/to/build/drive turns N      # or: runs N, or: queue shared|split|killed-worker
 ```
+
+`drive` takes `workloads` from its own directory, so name it by a path. It starts the Place, kills it
+with SIGKILL when its work is done, reopens the Store and prints what the check found. What the first
+process printed stays in `first`, and what the second printed in `second`. By hand, the steps are
+`workloads WORKLOAD run CASE`, `recover CASE` and `verify CASE first second`.
+
+### A long session
+
+`turns` is one session of N turns. Each turn stores a 200-byte prompt, asks a scripted model, reads a
+1,200-byte document for it and asks again for a 300-byte answer, through `effect`. Every result is
+committed with the next call.
 
 - **Compaction:** the model sees the last 8 turns and no summary of older ones.
 - **Checkpoints:** Store's default settings.
@@ -102,6 +110,18 @@ workloads turns verify N first second
 `REOPENED` is taken once the Place answers and `RECOVERED` once the open turn is finished. Neither is
 the cost of opening alone: a served Store starts an integrity scrub, which reads every stored pack,
 as soon as it is idle, and at small sizes that is before `REOPENED`.
+
+### Evaluation runs
+
+`runs` is 4 runs that each append N results to one log over a connection of their own, while a reader
+takes snapshots of the whole log, 20 ms apart. The first process is killed after the last result.
+
+- **Sent again:** one result in 10, right after it was acknowledged, as after a lost reply. It must
+  keep its position.
+- **After the restart:** the last result of a run is sent once more and must keep its position. A
+  changed result and a changed input must be refused.
+- **Check:** the reopened Place answers each result once, in the order of its run and at the position
+  that was acknowledged, with no gap. Every snapshot is a prefix of that log.
 
 ## The schedule of a leased queue
 
@@ -129,6 +149,35 @@ A comparison of two queues needs the same work on both. Both sides follow this s
   one result, with the right content.
 - **Report:** each side gives its own commits and bytes per job, over all 17,500 jobs, and how its
   workers wait for a job.
+
+### A run whose workers are killed
+
+`killed-worker` is `shared` with these changes:
+
+- **Processes:** each worker is a process of its own, with its own connection. None gives a job up,
+  so the handover rule above does not apply.
+- **Work:** after its claim, and after the renewal when n % 4 is 0, a worker holds the job for 5 ms
+  before it completes it.
+- **Kills:** 60. Kill k, from 0, takes the worker in place k % 8 with SIGKILL. It is due 500 ms × k
+  after job 2,500 was due, and then waits up to 400 ms until that worker holds a lease. If the worker
+  still holds none, it is killed all the same.
+- **Replacement:** a new worker starts at once under a new name, k + 8.
+- **Handover:** from the end of the last lease of a killed worker to the next claim of that job. The
+  95th percentile is given only from 59 handovers up. Kills that hit a held lease and handovers
+  measured are counted apart, because a later kill can take the second claimer too.
+
+### How `queue` runs it
+
+`drive queue ARM` starts the Place and its clients as separate processes. The producer and the 8
+workers share one client process, except in `killed-worker`, where each has its own.
+
+- **How a worker waits:** it watches a view of its queue and asks for a job when the view changes.
+- **Check:** `verify` compares the results that the reopened Place answers with what every client
+  printed. It also refuses a claim made before the previous lease had ended, a fence given out twice,
+  and a job left in the queue.
+- **Times:** a handover is taken from the Store's commit times, which are whole milliseconds. A wait
+  is taken from the client's clock, after the claim was answered.
+- **`WROTE`** is what the Place's process alone has read and written.
 
 ## Not measured
 

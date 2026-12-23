@@ -1,0 +1,856 @@
+// A leased queue at a fixed rate. The schedule is in ../README.md.
+//
+// `run` serves the Place until its standard input ends. ../drive starts it and the clients,
+// and kills it once they have ended. `recover` serves the same Store and prints every result it answers. `verify` compares
+// those with the schedule and with what each client printed:
+//
+//   ADD job late_ns              the producer's commit was acknowledged
+//   CLAIM worker job fence expiry_ms at_ns
+//   RENEW worker job fence expiry_ms at_ns
+//   DONE worker job fence at_ns
+//   LOST worker job fence        the lease had ended before the worker finished
+//   LATE worker job fence        the old fence of an abandoned job was refused
+
+const JOBS: u64 = 17500u64
+
+const WARM: u64 = 2500u64
+
+const WORKERS: u64 = 8u64
+
+const PERIOD_NS: u64 = 2000000u64
+
+const MILLI: u64 = 1000000u64
+
+const SECOND: u64 = 1000000000u64
+
+const LEASE_MS: u64 = 1000u64
+
+const KILLS: u64 = 60u64
+
+const HOLD_NS: u64 = 5000000u64
+
+const STALE: u32 = 4u32
+
+// A reply holds at most 8,192 bytes.
+const PAGE: u64 = 50u64
+
+type Arm: key + send = Shared | Split | KilledWorker
+
+type Handles: shareable + send {
+    results: store.Table[u64, Outcome],
+    again: store.Table[u64, u64],
+    triggers: runner.triggers.Tables,
+}
+
+type Outcome: codec + send {
+    times: u64,
+    fence: u64,
+    text: Bytes,
+}
+
+type Job: codec + send {
+    n: u64,
+    payload: Bytes,
+}
+
+type Offer: codec + send {
+    queue: Bytes,
+    job: Job,
+}
+
+type Lease: codec + send {
+    id: runner.triggers.Id,
+    n: u64,
+    fence: u64,
+}
+
+type Completion: codec + send {
+    lease: Lease,
+    text: Bytes,
+}
+
+type Unit: send {}
+
+fn arm_of(name: String) -> Arm {
+    match name {
+        "shared" => Shared,
+        "split" => Split,
+        "killed-worker" => KilledWorker,
+        _ => fail("queue run | recover | verify, with shared | split | killed-worker"),
+    }
+}
+
+fn queue_of(arm: Arm, n: u64) -> Bytes {
+    match arm {
+        Split => string.into_bytes("jobs-\(n % WORKERS)"),
+        _ => b"jobs",
+    }
+}
+
+fn due(start: u64, n: u64) -> u64 {
+    start + n * PERIOD_NS
+}
+
+fn payload(n: u64) -> Bytes {
+    let digest = std.sha256.hex(string.as_bytes("\(n)"))
+    string.into_bytes("\(digest)\(digest)\(digest)\(digest)")
+}
+
+fn schema(mut d: store.Declare) -> Result[Handles, store.Error] {
+    let results: store.TableDecl[u64, Outcome] = store.declare_table(mut d, "results")?
+    let results = store.finish(mut d, take results)?
+    let again: store.TableDecl[u64, u64] = store.declare_table(mut d, "again")?
+    let again = store.finish(mut d, take again)?
+    let triggers = runner.triggers.declare_tables(mut d)?
+    Ok(Handles(take results, take again, take triggers))
+}
+
+// Nothing here is handed out often enough to run out of attempts.
+fn exhausted(
+    mut _tx: store.Tx,
+    _h: Handles,
+    _author: runner.Caller,
+    take _item: runner.triggers.Released[Job],
+) -> Result[(), u32] {
+    Error(1)
+}
+
+fn on_expiry() -> runner.triggers.Entry[runner.triggers.Released[Job]] {
+    result.unwrap(runner.triggers.transact(code.describe(exhausted)))
+}
+
+fn family() -> runner.triggers.Family[Job] {
+    result.unwrap(runner.triggers.family(b"jobs", Concurrent, LEASE_MS, 1000, on_expiry()))
+}
+
+fn entries() -> runner.triggers.Entries {
+    let mut allowed = runner.triggers.empty_entries()
+    result.unwrap(runner.triggers.allow(mut allowed, on_expiry()))
+    take allowed
+}
+
+fn refusal(take why: runner.triggers.Error) -> u32 {
+    match why {
+        StaleAttempt => STALE,
+        _ => 5,
+    }
+}
+
+fn add(mut tx: store.Tx, h: Handles, _caller: runner.Caller, take offer: Offer) -> Result[(), u32] {
+    let Offer(queue, job: take job) = take offer
+    let _ = runner.triggers.enqueue(
+        mut tx,
+        h.triggers,
+        entries(),
+        family(),
+        queue,
+        take job,
+        AfterCommit,
+    )
+        ?=> refusal
+    Ok(())
+}
+
+fn hand_out(
+    mut tx: store.Tx,
+    h: Handles,
+    caller: runner.Caller,
+    take queue: Bytes,
+) -> Result[Option[runner.triggers.Claimed[Job]], u32] {
+    let got = runner.triggers.claim(mut tx, h.triggers, family(), queue, caller) ?=> refusal
+    if let Some(claimed) = view got {
+        if claimed.fence > 1 {
+            store.put(mut tx, h.again, claimed.arg.n, claimed.fence) ?=> |_| 6u32
+        }
+    }
+    Ok(take got)
+}
+
+fn renew(
+    mut tx: store.Tx,
+    h: Handles,
+    caller: runner.Caller,
+    take lease: Lease,
+) -> Result[runner.triggers.Renewed, u32] {
+    Ok(runner.triggers.renew(mut tx, h.triggers, lease.id, lease.fence, caller) ?=> refusal)
+}
+
+fn complete(
+    mut tx: store.Tx,
+    h: Handles,
+    caller: runner.Caller,
+    take done: Completion,
+) -> Result[(), u32] {
+    let Completion(lease, text: take text) = take done
+    runner.triggers.complete(mut tx, h.triggers, lease.id, lease.fence, caller) ?=> refusal
+    let before = match store.fetch(tx, h.results, lease.n) ?=> |_| 6u32 {
+        Some(outcome) => outcome.times,
+        None => 0u64,
+    }
+    let outcome = Outcome(times: before + 1, fence: lease.fence, text: take text)
+    store.put(mut tx, h.results, lease.n, outcome) ?=> |_| 6u32
+    Ok(())
+}
+
+fn claimed_again(
+    mut tx: store.Tx,
+    h: Handles,
+    _caller: runner.Caller,
+    take n: u64,
+) -> Result[bool, u32] {
+    Ok(option.is_some(store.fetch(tx, h.again, n) ?=> |_| 6u32))
+}
+
+fn finished(
+    mut tx: store.Tx,
+    h: Handles,
+    _caller: runner.Caller,
+    take _all: (),
+) -> Result[u64, u32] {
+    Ok(store.count(tx, h.results, Unbounded, Unbounded) ?=> |_| 6u32)
+}
+
+fn page(
+    mut tx: store.Tx,
+    h: Handles,
+    _caller: runner.Caller,
+    take after: u64,
+) -> Result[List[(u64, Outcome)], u32] {
+    let mut rows = store.range(tx, h.results, Excluded(after), Unbounded) ?=> |_| 6u32
+    let mut out: List[(u64, Outcome)] = list.new()
+    while list.len(out) < PAGE {
+        let Some(take row) = store.next_in(tx, mut rows) ?=> |_| 6u32 else {
+            break
+        }
+        list.push(mut out, take row)
+    }
+    Ok(take out)
+}
+
+fn ready_table(h: Handles) -> store.Table[runner.triggers.Slot, ()] {
+    runner.triggers.ready_table(h.triggers)
+}
+
+fn ready_slots() -> Result[runner.Slots[Handles], runner.RegisterError] {
+    runner.table_slot(runner.triggers.ready_slot(), code.describe(ready_table))
+}
+
+fn ready(
+    _tx: store.Tx,
+    h: Handles,
+    _caller: runner.Caller,
+    take queue: Bytes,
+) -> Result[runner.Answer[()], Capacity] {
+    runner.triggers.ready_answer(h.triggers, family(), queue)
+}
+
+fn register(mut r: runner.Registry[Unit, Handles]) -> Result[(), runner.RegisterError] {
+    runner.use_trigger_tables(
+        mut r,
+        fn(h: Handles) -> runner.triggers.Tables {
+            clone(h.triggers)
+        },
+    )
+    runner.transact_recovered(mut r, code.describe(exhausted), 65536, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(add), 65536, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(hand_out), 65536, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(renew), 65536, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(complete), 65536, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(claimed_again), 65536, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(finished), 1048576, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(page), 262144, runner.DEFAULT_STEPS)?
+    runner.query_as(mut r, code.describe(ready), ready_slots()?, 65536, runner.DEFAULT_STEPS)
+}
+
+fn front(_s: Unit, _h: Handles, _input: ()) -> Result[Unit, Capacity] {
+    Ok(Unit())
+}
+
+fn serve(w: base.World) -> (runner.fixture.Fixture, Addr) waits {
+    let grants: runner.Grants[
+        Unit,
+        Handles,
+        Unit,
+    ] = runner.Grants(
+        attempt: None,
+        call: None,
+        claim: None,
+        bind: Some(runner.Mint(
+            seed: Unit(),
+            mint: front,
+            mint_bytes: 8192,
+            mint_steps: runner.DEFAULT_STEPS,
+        )),
+    )
+    let wire: StaticFn[
+        fn(Unit, Bytes) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal] waits,
+    ] = code.describe(base.binding)
+    let cfg = base.config(
+        w,
+        code.describe(register),
+        code.describe(schema),
+        wire,
+        take grants,
+        entries(),
+        32,
+    )
+    let place = result.unwrap(runner.fixture.start(take cfg, base.START_MS))
+    let address = option.unwrap(runner.fixture.status(place).addr)
+    (take place, address)
+}
+
+fn connect(w: base.World, address: Addr, who: String) -> runner.client.Client waits {
+    base.connect(w, address, string.as_bytes(who), code.describe(register))
+}
+
+type Input: send {
+    w: base.World,
+    out: Stdout,
+    arm: Arm,
+    address: Addr,
+    start: u64,
+    worker: u64,
+}
+
+fn sleep_until(c: Clock, at: u64) waits {
+    if host.mono_ns(c) < at {
+        let _ = host.wait_until(c, at)
+    }
+}
+
+fn say(out: Stdout, line: String) waits {
+    result.unwrap(stdout.write(out, "\(line)\n"))
+}
+
+fn produce(take input: Input) waits {
+    let Input(w: take w, out, arm, address, start, ..) = take input
+    let mut c = connect(w, address, "producer")
+    let entry = runner.client.transact_entry(code.describe(add))
+    for n in 1u64 .. JOBS + 1 {
+        let offer = Offer(queue: queue_of(arm, n), job: Job(n, payload: payload(n)))
+        sleep_until(w.clock, due(start, n))
+        let late = host.mono_ns(w.clock) - due(start, n)
+        let (answer, _) = base.call(mut c, entry, take offer)
+        result.unwrap(answer)
+        say(out, "ADD \(n) \(late)")
+    }
+    runner.client.close(take c)
+}
+
+type Abandoned {
+    lease: Lease,
+    from: u64,
+}
+
+// False when the lease had already ended.
+fn finish(mut c: runner.client.Client, lease: Lease, take text: Bytes) -> bool waits {
+    let entry = runner.client.transact_entry(code.describe(complete))
+    let (answer, _) = base.call(mut c, entry, Completion(lease: clone(lease), text: take text))
+    match answer {
+        Ok(_) => true,
+        Error(why) => if why == STALE {
+            false
+        } else {
+            fail("job \(lease.n) was not completed: \(why)")
+        },
+    }
+}
+
+fn work(take input: Input) waits {
+    let Input(w: take w, out, arm, address, start, worker) = take input
+    let mut c = connect(w, address, "worker-\(worker)")
+    let view_of = runner.client.query_as_entry(code.describe(ready), result.unwrap(ready_slots()))
+    let take_one = runner.client.transact_entry(code.describe(hand_out))
+    let queue = queue_of(arm, worker)
+    let serving = result
+        .unwrap(runner.client.serve(mut c, view_of, take_one, queue, base.CALL_MS, 30000))
+    let mut left: List[Abandoned] = list.new()
+    let mut look = 0u64
+    loop {
+        if host.mono_ns(w.clock) >= look {
+            look = host.mono_ns(w.clock) + 100 * MILLI
+            try_late(w, out, mut c, worker, mut left)
+        }
+        let Ok(take got) = runner.client.claim(mut c, serving, 100) else {
+            fail("worker \(worker) lost its queue")
+        }
+        let Some(take job) = take got else {
+            if list.is_empty(left) && host.mono_ns(w.clock) >= due(start, JOBS) {
+                let all = runner.client.transact_entry(code.describe(finished))
+                let (answer, _) = base.call(mut c, all, ())
+                if result.unwrap(answer) == JOBS {
+                    break
+                }
+            }
+            continue
+        }
+        let at = host.mono_ns(w.clock)
+        let runner.triggers.Claimed(id, fence, arg: take arg, until) = take job
+        let n = arg.n
+        let lease = Lease(id, n, fence)
+        say(out, "CLAIM \(worker) \(n) \(fence) \(until) \(at)")
+        if arm != KilledWorker && n % 20 == 0 && fence == 1 {
+            list.push(mut left, Abandoned(lease: take lease, from: at + 1500 * MILLI))
+            continue
+        }
+        if n % 4 == 0 {
+            let again = runner.client.transact_entry(code.describe(renew))
+            let (answer, _) = base.call(mut c, again, clone(lease))
+            match answer {
+                Ok(Until(later)) => {
+                    say(out, "RENEW \(worker) \(n) \(fence) \(later) \(host.mono_ns(w.clock))")
+                },
+                Error(4u32) => {
+                    say(out, "LOST \(worker) \(n) \(fence)")
+                    continue
+                },
+                _ => fail("job \(n) was not renewed"),
+            }
+        }
+        if arm == KilledWorker {
+            sleep_until(w.clock, host.mono_ns(w.clock) + HOLD_NS)
+        }
+        if finish(mut c, lease, string.into_bytes(std.sha256.hex(arg.payload))) {
+            say(out, "DONE \(worker) \(n) \(fence) \(host.mono_ns(w.clock))")
+        } else {
+            say(out, "LOST \(worker) \(n) \(fence)")
+        }
+    }
+    runner.client.leave(mut c, take serving)
+    runner.client.close(take c)
+}
+
+fn try_late(
+    w: base.World,
+    out: Stdout,
+    mut c: runner.client.Client,
+    worker: u64,
+    mut left: List[Abandoned],
+) waits {
+    let now = host.mono_ns(w.clock)
+    let mut waiting: List[Abandoned] = list.new()
+    while let Some(take item) = list.pop(mut left) {
+        let n = item.lease.n
+        let asked = now >= item.from
+            && {
+                let entry = runner.client.transact_entry(code.describe(claimed_again))
+                let (answer, _) = base.call(mut c, entry, n)
+                result.unwrap(answer)
+            }
+        if !asked {
+            list.push(mut waiting, take item)
+            continue
+        }
+        if finish(mut c, item.lease, b"late") {
+            fail("job \(n) was completed with an old fence")
+        }
+        say(out, "LATE \(worker) \(n) \(item.lease.fence)")
+    }
+    left = take waiting
+}
+
+/// `queue client ARM PORT START ROLE...`, where a role is `producer` or a worker's number.
+pub fn client(w: base.World, out: Stdout, argv: Args) waits {
+    let arm = arm_of(option.unwrap(args.get(argv, 2)))
+    let port: u16 = int.narrow(base.number(option.unwrap(args.get(argv, 3))))
+    let start = base.number(option.unwrap(args.get(argv, 4)))
+    let mut jobs: List[Task[()]] = list.new()
+    let mut at = 5u64
+    while let Some(role) = args.get(argv, at) {
+        at += 1
+        let producer = role == "producer"
+        let input = Input(
+            w: base.share(w),
+            out,
+            arm,
+            address: std.net.localhost(port),
+            start,
+            worker: if producer {
+                0
+            } else {
+                base.number(role)
+            },
+        )
+        list.push(
+            mut jobs,
+            task.spawn(
+                w.tasks,
+                bytes 16777216,
+                take input,
+                if producer {
+                    produce
+                } else {
+                    work
+                },
+            ),
+        )
+    }
+    while let Some(take job) = list.pop(mut jobs) {
+        result.unwrap(task.join(take job))
+    }
+}
+
+/// Prints `SERVING port workers warm_ns kills` for the program that starts the clients.
+pub fn run(w: base.World, input: Stdin, out: Stdout, name: String) waits {
+    let arm = arm_of(name)
+    let (take place, address) = serve(w)
+    let mut c = connect(w, address, "watcher")
+    let all = runner.client.transact_entry(code.describe(finished))
+    let (_, first) = base.call(mut c, all, ())
+    result.unwrap(base.counters(w, out, "OPENED"))
+    let kills = if arm == KilledWorker {
+        KILLS
+    } else {
+        0
+    }
+    say(out, "SERVING \(address.port) \(WORKERS) \(due(0, WARM)) \(kills)")
+    let mut ignored: Bytes = list.with_capacity(64)
+    while result.unwrap(stdin.read(input, mut ignored, Never)) != 0 {
+        list.clear(mut ignored)
+    }
+    result.unwrap(base.counters(w, out, "WROTE"))
+    let (_, last) = base.call(mut c, all, ())
+    say(out, "COMMITS \(last - first)")
+    say(out, "DURABLE \(name)")
+    // Killed here. Every client has ended.
+    let _ = host.wait_until(w.clock, host.mono_ns(w.clock) + 3600 * SECOND)
+    let _ = take place
+}
+
+pub fn recover(w: base.World, out: Stdout, began: u64) waits {
+    say(out, "BEGAN \(began)")
+    let (take place, address) = serve(w)
+    let mut c = connect(w, address, "watcher")
+    let entry = runner.client.transact_entry(code.describe(page))
+    let mut after = 0u64
+    loop {
+        let (take answer, _) = base.call(mut c, entry, after)
+        let rows = result.unwrap(take answer)
+        if after == 0 {
+            say(out, "ANSWERED \(host.mono_ns(w.clock))")
+            result.unwrap(base.counters(w, out, "REOPENED"))
+        }
+        if list.is_empty(rows) {
+            break
+        }
+        for row in rows {
+            let text = result.unwrap(string.from_utf8(clone(row.1.text)))
+            say(out, "RESULT \(row.0) \(row.1.times) \(row.1.fence) \(text)")
+            after = row.0
+        }
+    }
+    runner.client.close(take c)
+    let Ok(Stopped(_)) = runner.fixture.end(take place, 30000) else {
+        fail("the Place did not stop in order")
+    }
+    say(out, "STOPPED")
+}
+
+type End: key + send = Open | Done(u64) | Lost
+
+type Seen {
+    worker: u64,
+    fence: u64,
+    claimed_ms: u64,
+    expiry_ms: u64,
+    renewed: bool,
+    at: u64,
+    end: End,
+}
+
+type History {
+    added: u64,
+    late: u64,
+    leases: List[Seen],
+}
+
+type Log {
+    start: u64,
+    commits: u64,
+    kills: u64,
+    jobs: List[History],
+}
+
+fn lease_at(h: History, worker: u64, fence: u64) -> u64 {
+    for i in 0u64 .. list.len(h.leases) {
+        if h.leases[i].worker == worker && h.leases[i].fence == fence {
+            return i
+        }
+    }
+    fail("worker \(worker) used fence \(fence), which it was never given")
+}
+
+fn read_clients(d: Dir, name: String) -> Log waits {
+    let mut log = Log(start: 0, commits: 0, kills: 0, jobs: list.new())
+    for _ in 0u64 .. JOBS + 1 {
+        list.push(mut log.jobs, History(added: 0, late: 0, leases: list.new()))
+    }
+    let mut text = string.new()
+    result.unwrap(std.file.read_string(d, mut text, name))
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        let words = base.words(line)
+        let mut of: List[u64] = [0]
+        for i in 1u64 .. list.len(words) {
+            list.push(mut of, option.unwrap_or(result.ok(int.parse_uint(words[i], 10)), 0u64))
+        }
+        match words[0] {
+            "START" => {
+                log.start = of[1]
+            },
+            "COMMITS" => {
+                log.commits = of[1]
+            },
+            "KILL" => {
+                log.kills += 1
+            },
+            "ADD" => {
+                log.jobs[of[1]].added += 1
+            },
+            "LATE" => {
+                log.jobs[of[2]].late += 1
+            },
+            "CLAIM" => {
+                let (n, fence, expiry) = (of[2], of[3], of[4])
+                for lease in log.jobs[n].leases {
+                    if lease.fence == fence {
+                        fail("job \(n) was handed out twice under fence \(fence)")
+                    }
+                }
+                list.push(
+                    mut log.jobs[n].leases,
+                    Seen(
+                        worker: of[1],
+                        fence,
+                        claimed_ms: expiry - LEASE_MS,
+                        expiry_ms: expiry,
+                        renewed: false,
+                        at: of[5],
+                        end: Open,
+                    ),
+                )
+            },
+            "RENEW" => {
+                let i = lease_at(log.jobs[of[2]], of[1], of[3])
+                log.jobs[of[2]].leases[i].expiry_ms = of[4]
+                log.jobs[of[2]].leases[i].renewed = true
+            },
+            "DONE" => {
+                let i = lease_at(log.jobs[of[2]], of[1], of[3])
+                log.jobs[of[2]].leases[i].end = Done(of[4])
+            },
+            "LOST" => {
+                let i = lease_at(log.jobs[of[2]], of[1], of[3])
+                log.jobs[of[2]].leases[i].end = Lost
+            },
+            _ => (),
+        }
+    }
+    take log
+}
+
+// Every job once, in order, with the fence that finished it.
+fn read_results(d: Dir, name: String) -> List[u64] waits {
+    let mut fences: List[u64] = [0]
+    let mut text = string.new()
+    result.unwrap(std.file.read_string(d, mut text, name))
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        let words = base.words(line)
+        if words[0] != "RESULT" {
+            continue
+        }
+        let n = list.len(fences)
+        if base.number(words[1]) != n {
+            fail("the Place has no result for job \(n)")
+        }
+        if base.number(words[2]) != 1 {
+            fail("job \(n) was completed \(words[2]) times")
+        }
+        if words[4] != std.sha256.hex(payload(n)) {
+            fail("job \(n) has the wrong result")
+        }
+        list.push(mut fences, base.number(words[3]))
+    }
+    if list.len(fences) != JOBS + 1 {
+        fail("the Place has \(list.len(fences) - 1) results")
+    }
+    take fences
+}
+
+fn rank(sorted: List[u64], percent: u64) -> u64 {
+    sorted[(list.len(sorted) * percent + 99) / 100 - 1]
+}
+
+type Totals {
+    waits: List[u64],
+    handovers: List[u64],
+    in_time: u64,
+    last_first: u64,
+    renewals: u64,
+    lost: u64,
+    /// Leases that a killed worker held.
+    hits: u64,
+    /// Completions that committed and were never printed.
+    unseen: u64,
+}
+
+// The leases of one job, in the order of their fences, up to the one that finished it.
+fn check_job(arm: Arm, log: Log, n: u64, last: u64, mut t: Totals) {
+    let h = view log.jobs[n]
+    let mut leases: Map[u64, u64] = map.new()
+    for i in 0u64 .. list.len(h.leases) {
+        map.insert(mut leases, h.leases[i].fence, i)
+    }
+    let abandoned = arm != KilledWorker && n % 20 == 0
+    if h.added != 1
+        || h.late
+            != (
+                if abandoned {
+                    1u64
+                } else {
+                    0u64
+                }
+            ) {
+        fail("job \(n) was acknowledged \(h.added) times and refused late \(h.late) times")
+    }
+    let mut before: Option[(u64, bool)] = None
+    for fence in 1u64 .. last + 1 {
+        let Some(i) = map.get(leases, fence) else {
+            // Its worker was killed between the commit and the print.
+            t.hits += 1
+            before = None
+            if fence == last {
+                t.hits -= 1
+                t.unseen += 1
+            }
+            continue
+        }
+        let lease = view h.leases[i]
+        let killed = arm == KilledWorker && lease.worker < KILLS
+        if let Some((expiry, known)) = before {
+            if known {
+                if lease.claimed_ms < expiry {
+                    fail("job \(n) was handed out before fence \(fence - 1) expired")
+                }
+                list.push(mut t.handovers, lease.claimed_ms - expiry)
+            }
+        }
+        // A renewal that a killed worker did not print leaves the expiry unknown.
+        let open = lease.end == Open
+        before = Some((lease.expiry_ms, !(open && killed && n % 4 == 0 && !lease.renewed)))
+        if lease.renewed {
+            t.renewals += 1
+        }
+        match lease.end {
+            Done(at) => {
+                if fence != last {
+                    fail("job \(n) was done under fence \(fence) and again under \(last)")
+                }
+                if at >= due(log.start, WARM + 1) && at < due(log.start, JOBS + 1) {
+                    t.in_time += 1
+                }
+            },
+            Lost => {
+                if fence == last {
+                    fail("job \(n) has a result under a fence that was refused")
+                }
+                t.lost += 1
+            },
+            Open => if fence == last {
+                if !killed {
+                    fail("job \(n) has a result that no worker reported")
+                }
+                t.unseen += 1
+            } else if killed {
+                t.hits += 1
+            } else if !(abandoned && fence == 1) {
+                fail("worker \(lease.worker) dropped job \(n)")
+            },
+        }
+        if fence == 1 {
+            t.last_first = order.max(t.last_first, lease.at)
+            if n > WARM {
+                list.push(mut t.waits, lease.at - due(log.start, n))
+            }
+        }
+    }
+    if map.len(leases) != 0 && h.leases[list.len(h.leases) - 1].fence > last {
+        fail("job \(n) was handed out after it was done")
+    }
+}
+
+pub fn verify(
+    w: base.World,
+    logs: Dir,
+    out: Stdout,
+    name: String,
+    first: String,
+    second: String,
+) waits {
+    let arm = arm_of(name)
+    let log = read_clients(logs, first)
+    let fences = read_results(logs, second)
+    let mut t = Totals(
+        waits: list.new(),
+        handovers: list.new(),
+        in_time: 0,
+        last_first: 0,
+        renewals: 0,
+        lost: 0,
+        hits: 0,
+        unseen: 0,
+    )
+    for n in 1u64 .. JOBS + 1 {
+        check_job(arm, log, n, fences[n], mut t)
+    }
+    if log.kills
+        != (
+            if arm == KilledWorker {
+                KILLS
+            } else {
+                0u64
+            }
+        )
+        || t.hits + t.unseen > log.kills {
+        fail("\(log.kills) kills do not explain \(t.hits + t.unseen) unfinished leases")
+    }
+    let opening = store.writer_opening(Directory, 268435456, store.default_settings())
+    let mut db = result.unwrap(store.open(w.tasks, w.dir, w.clock, w.random, opening))
+    let h = result.unwrap(store.bind_declaration(mut db, Migrate, schema))
+    let reader = result.unwrap(store.reader(db))
+    let mut rest = result
+        .unwrap(runner.triggers.scan_pending(reader, store.snapshot(db), h.triggers))
+    if option.is_some(result.unwrap(runner.triggers.next_scanned(reader, mut rest))) {
+        fail("the queue still has an item")
+    }
+    say(
+        out, "VERIFIED \(name) jobs=\(JOBS) commits=\(log.commits) renewals=\(t.renewals) lost=\(t.lost)",
+    )
+    say(out, "RATE jobs_per_s=\(t.in_time * SECOND / ((JOBS - WARM) * PERIOD_NS))")
+    if arm == KilledWorker {
+        say(out, "KILLED kills=\(log.kills) held=\(t.hits) unseen=\(t.unseen)")
+    } else if t.last_first > due(log.start, JOBS) + SECOND {
+        say(out, "OVERLOADED")
+    } else {
+        list.sort_ordered(mut t.waits)
+        let waits = view t.waits
+        say(
+            out, "WAIT p50_ns=\(rank(waits, 50)) p95_ns=\(rank(waits, 95)) p99_ns=\(rank(waits, 99)) max_ns=\(rank(waits, 100))",
+        )
+    }
+    list.sort_ordered(mut t.handovers)
+    let count = list.len(t.handovers)
+    if count > 0 {
+        let tail = if count >= 59 {
+            " p95_ms=\(rank(t.handovers, 95))"
+        } else {
+            ""
+        }
+        say(
+            out, "HANDOVER count=\(count) median_ms=\(rank(t.handovers, 50))\(tail) max_ms=\(rank(t.handovers, 100))",
+        )
+    }
+}

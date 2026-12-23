@@ -1,0 +1,363 @@
+// Evaluation runs whose results arrive together, read by snapshots while they are written.
+//
+// `run` prints, and is killed after the last line:
+//
+//   APPENDED run item position     the result was acknowledged at this position of the log
+//   SNAPSHOT count digest          one read of the whole log
+//
+// `recover` prints a `RESULT position run item output` for every row that the reopened Place answers,
+// and sends results again. `verify` compares the two with the schedule.
+
+const RUNS: u64 = 4u64
+
+// One result in 10 is sent twice, as after a lost reply.
+const REPEAT: u64 = 10u64
+
+const SNAPSHOT_NS: u64 = 20000000u64
+
+// A reply holds at most 8,192 bytes.
+const PAGE: u64 = 50u64
+
+type Sample: codec + send {
+    run: u64,
+    input: Bytes,
+    item: u64,
+    output: Bytes,
+}
+
+type Handles: shareable + send {
+    inputs: store.Table[u64, Bytes],
+    positions: store.Table[(u64, u64), u64],
+    results: store.Log[Sample],
+}
+
+type Unit: send {}
+
+type RunError: codec + key + send = ChangedInput | ChangedResult | Storage
+
+type Snapshot: codec + send {
+    count: u64,
+    digest: Bytes,
+}
+
+fn schema(mut d: store.Declare) -> Result[Handles, store.Error] {
+    let inputs: store.TableDecl[u64, Bytes] = store.declare_table(mut d, "inputs")?
+    let positions: store.TableDecl[(u64, u64), u64] = store.declare_table(mut d, "positions")?
+    Ok(Handles(
+        inputs: store.finish(mut d, take inputs)?,
+        positions: store.finish(mut d, take positions)?,
+        results: store.declare_log(mut d, "results", std.codec.of(), Forever)?,
+    ))
+}
+
+fn sample(run: u64, item: u64) -> Sample {
+    Sample(
+        run,
+        input: string.into_bytes("input \(run)"),
+        item,
+        output: string.into_bytes(std.sha256.hex(string.as_bytes("\(run) \(item)"))),
+    )
+}
+
+fn append(
+    mut tx: store.Tx,
+    h: Handles,
+    _caller: runner.Caller,
+    take s: Sample,
+) -> Result[u64, RunError] {
+    match store.fetch(tx, h.inputs, s.run) ?=> |_| Storage {
+        Some(prior) => if prior != s.input {
+            return Error(ChangedInput)
+        },
+        None => store.put(mut tx, h.inputs, s.run, s.input) ?=> |_| Storage,
+    }
+    let key = (s.run, s.item)
+    if let Some(at) = store.fetch(tx, h.positions, key) ?=> |_| Storage {
+        let Some(saved) = store.log_fetch(tx, h.results, at) ?=> |_| Storage else {
+            return Error(Storage)
+        }
+        return if saved.output == s.output {
+            Ok(at)
+        } else {
+            Error(ChangedResult)
+        }
+    }
+    let at = store.append(mut tx, h.results, s) ?=> |_| Storage
+    store.put(mut tx, h.positions, key, at) ?=> |_| Storage
+    Ok(at)
+}
+
+fn line_of(s: Sample) -> String {
+    "\(s.run) \(s.item) \(result.unwrap(string.from_utf8(clone(s.output))))\n"
+}
+
+fn snapshot(
+    mut tx: store.Tx,
+    h: Handles,
+    _caller: runner.Caller,
+    take _all: (),
+) -> Result[Snapshot, RunError] {
+    let span = store.bounds(tx, h.results) ?=> |_| Storage
+    let mut text = string.new()
+    for at in span.first .. span.next {
+        let Some(row) = store.log_fetch(tx, h.results, at) ?=> |_| Storage else {
+            return Error(Storage)
+        }
+        string.push(mut text, line_of(row))
+    }
+    Ok(Snapshot(
+        count: span.next - span.first,
+        digest: string.into_bytes(std.sha256.hex(string.as_bytes(text))),
+    ))
+}
+
+fn page(
+    mut tx: store.Tx,
+    h: Handles,
+    _caller: runner.Caller,
+    take skip: u64,
+) -> Result[List[(u64, Sample)], RunError] {
+    let span = store.bounds(tx, h.results) ?=> |_| Storage
+    let mut rows: List[(u64, Sample)] = list.new()
+    let from = order.min(span.first + skip, span.next)
+    for at in from .. order.min(from + PAGE, span.next) {
+        let Some(take row) = store.log_fetch(tx, h.results, at) ?=> |_| Storage else {
+            return Error(Storage)
+        }
+        list.push(mut rows, (at, take row))
+    }
+    Ok(take rows)
+}
+
+fn register(mut r: runner.Registry[Unit, Handles]) -> Result[(), runner.RegisterError] {
+    runner.transact_recovered(mut r, code.describe(append), 65536, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(snapshot), 4194304, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(page), 262144, runner.DEFAULT_STEPS)
+}
+
+fn front(_s: Unit, _h: Handles, _input: ()) -> Result[Unit, Capacity] {
+    Ok(Unit())
+}
+
+fn serve(w: base.World) -> (runner.fixture.Fixture, Addr) waits {
+    let grants: runner.Grants[
+        Unit,
+        Handles,
+        Unit,
+    ] = runner.Grants(
+        attempt: None,
+        call: None,
+        claim: None,
+        bind: Some(runner.Mint(
+            seed: Unit(),
+            mint: front,
+            mint_bytes: 8192,
+            mint_steps: runner.DEFAULT_STEPS,
+        )),
+    )
+    let wire: StaticFn[
+        fn(Unit, Bytes) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal] waits,
+    ] = code.describe(base.binding)
+    let cfg = base.config(
+        w,
+        code.describe(register),
+        code.describe(schema),
+        wire,
+        take grants,
+        runner.triggers.empty_entries(),
+        16,
+    )
+    let place = result.unwrap(runner.fixture.start(take cfg, base.START_MS))
+    let address = option.unwrap(runner.fixture.status(place).addr)
+    (take place, address)
+}
+
+fn connect(w: base.World, address: Addr, who: String) -> runner.client.Client waits {
+    base.connect(w, address, string.as_bytes(who), code.describe(register))
+}
+
+fn send(mut c: runner.client.Client, take s: Sample) -> Result[u64, RunError] waits {
+    let (answer, _) = base.call(mut c, runner.client.transact_entry(code.describe(append)), take s)
+    answer
+}
+
+type Input: send {
+    w: base.World,
+    out: Stdout,
+    address: Addr,
+    run: u64,
+    items: u64,
+}
+
+fn evaluate(take input: Input) waits {
+    let Input(w: take w, out, address, run, items) = take input
+    let mut c = connect(w, address, "run-\(run)")
+    for item in 1u64 .. items + 1 {
+        let at = result.unwrap(send(mut c, sample(run, item)))
+        result.unwrap(stdout.write(out, "APPENDED \(run) \(item) \(at)\n"))
+        if item % REPEAT == 0 && send(mut c, sample(run, item)) != Ok(at) {
+            fail("run \(run) item \(item) moved when it was sent again")
+        }
+    }
+    runner.client.close(take c)
+}
+
+fn read(mut c: runner.client.Client, out: Stdout) -> u64 waits {
+    let (answer, _) = base.call(mut c, runner.client.transact_entry(code.describe(snapshot)), ())
+    let now = result.unwrap(take answer)
+    let digest = result.unwrap(string.from_utf8(clone(now.digest)))
+    result.unwrap(stdout.write(out, "SNAPSHOT \(now.count) \(digest)\n"))
+    now.count
+}
+
+/// `items` is the number of results of each run.
+pub fn run(w: base.World, out: Stdout, items: u64, began: u64) -> Result[(), WriteError] waits {
+    stdout.write(out, "BEGAN \(began)\n")?
+    let (take place, address) = serve(w)
+    base.counters(w, out, "OPENED")?
+    let mut jobs: List[Task[()]] = list.new()
+    for run in 1u64 .. RUNS + 1 {
+        let input = Input(w: base.share(w), out, address, run, items)
+        list.push(mut jobs, task.spawn(w.tasks, bytes 16777216, take input, evaluate))
+    }
+    let mut c = connect(w, address, "reader")
+    while read(mut c, out) < RUNS * items {
+        let _ = host.wait_until(w.clock, host.mono_ns(w.clock) + SNAPSHOT_NS)
+    }
+    while let Some(take job) = list.pop(mut jobs) {
+        result.unwrap(task.join(take job))
+    }
+    base.counters(w, out, "WROTE")?
+    stdout.write(out, "DURABLE \(items)\n")?
+    // Killed here.
+    let _ = host.wait_until(w.clock, host.mono_ns(w.clock) + 3600000000000)
+    let _ = take place
+    Ok(())
+}
+
+pub fn recover(w: base.World, out: Stdout, items: u64, began: u64) -> Result[(), WriteError] waits {
+    stdout.write(out, "BEGAN \(began)\n")?
+    let (take place, address) = serve(w)
+    let mut c = connect(w, address, "run-1")
+    let _ = read(mut c, out)
+    stdout.write(out, "ANSWERED \(host.mono_ns(w.clock))\n")?
+    base.counters(w, out, "REOPENED")?
+    let last = result.unwrap(send(mut c, sample(1, items)))
+    stdout.write(out, "APPENDED 1 \(items) \(last)\n")?
+    let mut changed = sample(1, items)
+    changed.output = b"other"
+    if send(mut c, take changed) != Error(ChangedResult) {
+        fail("a changed result was accepted")
+    }
+    let mut other = sample(1, items + 1)
+    other.input = b"other"
+    if send(mut c, take other) != Error(ChangedInput) {
+        fail("a run with a changed input was accepted")
+    }
+    let entry = runner.client.transact_entry(code.describe(page))
+    let mut skip = 0u64
+    loop {
+        let (take answer, _) = base.call(mut c, entry, skip)
+        let rows = result.unwrap(take answer)
+        if list.is_empty(rows) {
+            break
+        }
+        for row in rows {
+            stdout.write(out, "RESULT \(row.0) \(line_of(row.1))")?
+        }
+        skip += list.len(rows)
+    }
+    runner.client.close(take c)
+    let Ok(Stopped(_)) = runner.fixture.end(take place, 30000) else {
+        fail("the Place did not stop in order")
+    }
+    stdout.write(out, "STOPPED\n")
+}
+
+pub fn verify(
+    logs: Dir,
+    out: Stdout,
+    items: u64,
+    first: String,
+    second: String,
+) -> Result[(), WriteError] waits {
+    let mut appended: Map[(u64, u64), u64] = map.new()
+    let mut snapshots: List[(u64, String)] = list.new()
+    let mut kept = string.new()
+    // The end of `kept` after each number of rows.
+    let mut ends: List[u64] = [0]
+    let mut next_item: List[u64] = list.new()
+    for _ in 0u64 .. RUNS + 1 {
+        list.push(mut next_item, 1)
+    }
+    let mut before = 0u64
+    let mut stopped = false
+    for name in [string.from(first), string.from(second)] {
+        let mut text = string.new()
+        result.unwrap(std.file.read_string(logs, mut text, name))
+        let mut at = 0u64
+        while let Some((line, next)) = string.next_line(text, at) {
+            at = next
+            let words = base.words(line)
+            match words[0] {
+                "APPENDED" => {
+                    let key = (base.number(words[1]), base.number(words[2]))
+                    let position = base.number(words[3])
+                    if let Some(known) = map.get(appended, key) {
+                        if known != position {
+                            fail("run \(key.0) item \(key.1) was acknowledged at two positions")
+                        }
+                    }
+                    map.insert(mut appended, key, position)
+                },
+                "SNAPSHOT" => list.push(
+                    mut snapshots,
+                    (base.number(words[1]), string.from(words[2])),
+                ),
+                "RESULT" => {
+                    let position = base.number(words[1])
+                    let (run, item) = (base.number(words[2]), base.number(words[3]))
+                    if list.len(ends) > 1 && position != before + 1 {
+                        fail("the log has a gap before position \(position)")
+                    }
+                    before = position
+                    if run == 0 || run > RUNS || item != next_item[run] {
+                        fail("run \(run) item \(item) is lost, repeated or out of order")
+                    }
+                    next_item[run] += 1
+                    if words[4] != std.sha256.hex(string.as_bytes("\(run) \(item)")) {
+                        fail("run \(run) item \(item) has the wrong output")
+                    }
+                    if !map.contains(appended, (run, item))
+                        || option.unwrap(map.get(appended, (run, item))) != position {
+                        fail("run \(run) item \(item) is not where it was acknowledged")
+                    }
+                    string.push(mut kept, "\(run) \(item) \(words[4])\n")
+                    list.push(mut ends, string.byte_len(kept))
+                },
+                "STOPPED" => {
+                    stopped = true
+                },
+                _ => (),
+            }
+        }
+    }
+    let total = RUNS * items
+    if !stopped || list.len(ends) != total + 1 || map.len(appended) != total {
+        fail("the log has \(list.len(ends) - 1) results of \(total)")
+    }
+    // A snapshot is the log up to one position, so it is a prefix of the final log.
+    let mut partial = 0u64
+    for (count, digest) in snapshots {
+        if count > total
+            || digest != std.sha256.hex(list.slice(string.as_bytes(kept), 0, ends[count])) {
+            fail("a snapshot of \(count) results is not a prefix of the log")
+        }
+        if count > 0 && count < total {
+            partial += 1
+        }
+    }
+    stdout.write(
+        out, "VERIFIED results=\(total) runs=\(RUNS) snapshots=\(list.len(snapshots)) partial=\(partial)\n",
+    )
+}

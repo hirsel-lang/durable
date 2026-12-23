@@ -1,0 +1,297 @@
+// drive WORKLOAD CASE                  the whole run, with `workloads` from the directory of this program
+// drive load WORKLOADS WORKLOAD CASE
+//
+// `load` runs `WORKLOADS WORKLOAD run CASE`, copies what it prints, and kills it with SIGKILL when it
+// prints DURABLE. When it prints SERVING, `load` first runs the clients of the leased queue, and ends
+// its standard input after them. The whole run keeps that in `first`, recovers the Store for
+// `second`, and prints what `verify` says of the two. A program that serves a Place can't start host
+// commands, so this is a program of its own.
+
+const MILLI: u64 = 1000000u64
+
+type Lines: send {
+    from: ReadHalf,
+    chunk: Bytes,
+    at: u64,
+}
+
+fn lines(take from: ReadHalf) -> Lines {
+    Lines(from: take from, chunk: list.with_capacity(65536), at: 0)
+}
+
+fn next_line(mut l: Lines) -> Option[String] waits {
+    let mut line: Bytes = list.new()
+    loop {
+        while l.at < list.len(l.chunk) {
+            let x = l.chunk[l.at]
+            l.at += 1
+            if x == b'\n' {
+                return Some(result.unwrap(string.from_utf8(take line)))
+            }
+            list.push(mut line, x)
+        }
+        list.clear(mut l.chunk)
+        l.at = 0
+        if result.unwrap(host.recv_bounded(mut l.from, mut l.chunk, 65536, Never)) == 0 {
+            return None
+        }
+    }
+}
+
+fn say(out: Stdout, line: String) waits {
+    result.unwrap(stdout.write(out, "\(line)\n"))
+}
+
+type Relay: send {
+    from: ReadHalf,
+    out: Stdout,
+    held: Latest[bool],
+}
+
+// Copies a worker's lines and keeps whether it holds a lease.
+fn relay(take r: Relay) waits {
+    let Relay(from: take from, out, held: take held) = take r
+    let mut from = lines(take from)
+    while let Some(take line) = next_line(mut from) {
+        if string.starts_with(line, "CLAIM ") {
+            latest.publish(held, arc.new(true))
+        } else if string.starts_with(line, "DONE ") || string.starts_with(line, "LOST ") {
+            latest.publish(held, arc.new(false))
+        }
+        say(out, line)
+    }
+}
+
+type Launcher {
+    host: HostExec,
+    program: String,
+    arm: String,
+    port: String,
+    start: u64,
+}
+
+fn launch(
+    run_: HostExec,
+    program: String,
+    words: List[String],
+    take input: HostStdio,
+    take output: HostStdio,
+) -> Spawned waits {
+    let mut args: List[Bytes] = list.new()
+    for word in words {
+        list.push(mut args, clone(string.as_bytes(word)))
+    }
+    result
+        .unwrap(exec.host_path(
+        run_,
+        program,
+        HostCommand(
+            args: take args,
+            inherit_env: false,
+            set: list.new(),
+            remove: list.new(),
+            cwd: string.new(),
+            stdin: take input,
+            stdout: take output,
+            stderr: Inherited,
+            foreground: false,
+        ),
+    ))
+}
+
+fn client(l: Launcher, roles: List[String], take output: HostStdio) -> Spawned waits {
+    let mut words: List[
+        String,
+    ] = ["queue", "client", string.from(l.arm), string.from(l.port), "\(l.start)"]
+    for role in roles {
+        list.push(mut words, string.from(role))
+    }
+    launch(l.host, l.program, words, Null, take output)
+}
+
+type Worker {
+    process: Proc,
+    output: Task[()],
+    held: Latest[bool],
+}
+
+fn start_worker(l: Launcher, tasks: Tasks, out: Stdout, worker: u64) -> Worker waits {
+    let Spawned(take process, _, Some(take from), _) = client(l, ["\(worker)"], Pipe) else {
+        fail("worker \(worker) has no output")
+    }
+    let held = latest.new(arc.new(false))
+    let job = Relay(from: take from, out, held: latest.handle(held))
+    let output = task.spawn(tasks, bytes 1048576, take job, relay)
+    Worker(process: take process, output: take output, held: take held)
+}
+
+fn ended_well(take process: Proc) waits {
+    let mut p = take process
+    match result.unwrap(exec.wait(mut p, Never)) {
+        Exited(0) => (),
+        _ => fail("a process it started failed"),
+    }
+}
+
+fn kill(take process: Proc) waits {
+    let mut p = take process
+    result.unwrap(exec.signal(mut p, SigKill))
+    match result.unwrap(exec.wait(mut p, Never)) {
+        Signalled(9) => (),
+        _ => fail("a process ended before it was killed"),
+    }
+}
+
+fn holds(worker: Worker) -> bool {
+    let now: bool = latest.read(worker.held)
+    now
+}
+
+// Kill k is due 500 ms × k after the warm-up, and then waits up to 400 ms for its worker to hold a
+// lease. The replacement has a name of its own, so it can't use the dead worker's lease.
+fn kill_workers(
+    l: Launcher,
+    clock: Clock,
+    tasks: Tasks,
+    out: Stdout,
+    count: u64,
+    warm: u64,
+    kills: u64,
+) waits {
+    let Spawned(take producer, ..) = client(l, ["producer"], Inherited)
+    let mut workers: List[Worker] = list.new()
+    for i in 0u64 .. count {
+        list.push(mut workers, start_worker(l, tasks, out, i))
+    }
+    for k in 0u64 .. kills {
+        let at = l.start + warm + k * 500 * MILLI
+        if host.mono_ns(clock) < at {
+            let _ = host.wait_until(clock, at)
+        }
+        let slot = k % count
+        let give_up = host.mono_ns(clock) + 400 * MILLI
+        while !holds(workers[slot]) && host.mono_ns(clock) < give_up {
+            std.clock.sleep_ns(clock, 100000)
+        }
+        let Worker(
+            process: take victim,
+            output: take output,
+            ..,
+        ) = list.swap_remove(mut workers, slot)
+        kill(take victim)
+        list.push(mut workers, start_worker(l, tasks, out, k + count))
+        list.swap(mut workers, slot, count - 1)
+        result.unwrap(task.join(take output))
+        say(out, "KILL \(k)")
+    }
+    ended_well(take producer)
+    while let Some(take worker) = list.pop(mut workers) {
+        let Worker(process: take process, output: take output, ..) = take worker
+        ended_well(take process)
+        result.unwrap(task.join(take output))
+    }
+}
+
+fn number(text: String) -> u64 {
+    result.unwrap(int.parse_uint(text, 10))
+}
+
+// `SERVING port workers warm_ns kills`
+fn queue_clients(
+    clock: Clock,
+    run_: HostExec,
+    tasks: Tasks,
+    out: Stdout,
+    program: String,
+    arm: String,
+    serving: String,
+) waits {
+    let mut words: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((word, after)) = string.next_split(serving, at, " ") {
+        list.push(mut words, string.from(word))
+        at = after
+    }
+    let start = host.mono_ns(clock) + 1000 * MILLI
+    say(out, "START \(start)")
+    let count = number(words[1])
+    let kills = number(words[3])
+    let l = Launcher(
+        host: run_,
+        program: string.from(program),
+        arm: string.from(arm),
+        port: string.from(words[0]),
+        start,
+    )
+    if kills == 0 {
+        let mut roles: List[String] = ["producer"]
+        for i in 0u64 .. count {
+            list.push(mut roles, "\(i)")
+        }
+        let Spawned(take clients, ..) = client(l, roles, Inherited)
+        ended_well(take clients)
+    } else {
+        kill_workers(l, clock, tasks, out, count, number(words[2]), kills)
+    }
+}
+
+fn load(
+    clock: Clock,
+    run_: HostExec,
+    tasks: Tasks,
+    out: Stdout,
+    program: String,
+    workload: String,
+    case: String,
+) waits {
+    let words: List[String] = [string.from(workload), "run", string.from(case)]
+    let Spawned(
+        take place,
+        take input,
+        Some(take output),
+        _,
+    ) = launch(run_, program, words, Pipe, Pipe) else {
+        fail("the Place has no output")
+    }
+    let mut from = lines(take output)
+    let mut open = take input
+    while let Some(take line) = next_line(mut from) {
+        say(out, line)
+        if let Some(serving) = string.strip_prefix(line, "SERVING ") {
+            queue_clients(clock, run_, tasks, out, program, case, serving)
+            open = None
+        }
+        if string.starts_with(line, "DURABLE ") {
+            kill(take place)
+            return
+        }
+    }
+    fail("the Place ended before its Store was durable")
+}
+
+const WHOLE_RUN: String =
+    #|self=$(tr '\0' '\n' < "/proc/$PPID/cmdline" | head -n 1)
+    #|workloads=${self%/*}/workloads
+    #|"$self" load "$workloads" "$0" "$1" > first &&
+    #|"$workloads" "$0" recover "$1" > second &&
+    #|exec "$workloads" "$0" verify "$1" first second
+
+pub fn main(
+    argv: Args,
+    clock: Clock,
+    run_: HostExec,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), WriteError] waits {
+    let word = fn(at: u64) -> String {
+        string.from(option.unwrap(args.get(argv, at)))
+    }
+    if word(0) == "load" {
+        load(clock, run_, tasks, out, word(1), word(2), word(3))
+    } else {
+        let whole: List[String] = ["-c", string.from(WHOLE_RUN), word(0), word(1)]
+        let Spawned(take child, ..) = launch(run_, "/bin/sh", whole, Null, Inherited)
+        ended_well(take child)
+    }
+    Ok(())
+}

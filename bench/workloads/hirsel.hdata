@@ -3,10 +3,16 @@ pkg_v1.Package(
     version: "1.0.0",
     min_hirsel: "0.5.2",
     description: Some(
-        "Whole workloads on a served Place: one long session of turns, and a leased job queue.",
+        "Whole workloads on a served Place: a long session of turns, evaluation runs, and a leased job queue.",
     ),
     charge: ChargeV1,
-    sources: [("main.hirsel", "main"), ("base.hirsel", "base"), ("turns.hirsel", "turns")],
+    sources: [
+        ("main.hirsel", "main"),
+        ("base.hirsel", "base"),
+        ("turns.hirsel", "turns"),
+        ("queue.hirsel", "queue"),
+        ("runs.hirsel", "runs"),
+    ],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("store", Toolchain(package: "store", major: 1, authority: [])),
@@ -31,6 +37,7 @@ pkg_v1.Package(
             Random,
             Tasks,
             Args,
+            Stdin,
             Stdout,
             Telemetry,
             Net(Listen(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535)),

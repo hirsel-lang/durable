@@ -1,6 +1,7 @@
-// turns run N | turns recover N | turns verify N FIRST-LOG SECOND-LOG
+// WORKLOAD run CASE | WORKLOAD recover CASE | WORKLOAD verify CASE FIRST-LOG SECOND-LOG
 //
-// Each works on the Store in `store` below the working directory.
+// `turns` takes a number of turns, `runs` a number of results for each run, and `queue` takes shared,
+// split or killed-worker. Each phase works on the Store in `store` below the working directory.
 
 pub fn main(
     argv: Args,
@@ -11,11 +12,12 @@ pub fn main(
     tasks: Tasks,
     net: Net,
     telemetry: Telemetry,
+    input: Stdin,
     out: Stdout,
 ) -> Result[(), WriteError] waits {
     let began = host.mono_ns(clock)
     let phase = option.unwrap(args.get(argv, 1))
-    let count = result.unwrap(int.parse_uint(option.unwrap(args.get(argv, 2)), 10))
+    let case = option.unwrap(args.get(argv, 2))
     if phase == "run" {
         result.unwrap(host.mkdir(root, "store"))
     }
@@ -28,20 +30,50 @@ pub fn main(
         net,
         telemetry,
     )
-    match phase {
-        "run" => turns.run(w, out, count, began),
-        "recover" => {
-            stdout.write(out, "STORED \(base.stored_bytes(w.dir))\n")?
-            turns.recover(w, out, count, began)
-        },
-        "verify" => turns.verify(
+    if phase == "recover" {
+        stdout.write(out, "STORED \(base.stored_bytes(w.dir))\n")?
+    }
+    match (option.unwrap(args.get(argv, 0)), phase) {
+        ("turns", "run") => turns.run(w, out, base.number(case), began)?,
+        ("turns", "recover") => turns.recover(w, out, base.number(case), began)?,
+        (
+            "turns",
+            "verify"
+        ) => turns.verify(
             w,
             root,
             out,
-            count,
+            base.number(case),
+            option.unwrap(args.get(argv, 3)),
+            option.unwrap(args.get(argv, 4)),
+        )?,
+        ("runs", "run") => runs.run(w, out, base.number(case), began)?,
+        ("runs", "recover") => runs.recover(w, out, base.number(case), began)?,
+        (
+            "runs",
+            "verify"
+        ) => runs.verify(
+            root,
+            out,
+            base.number(case),
+            option.unwrap(args.get(argv, 3)),
+            option.unwrap(args.get(argv, 4)),
+        )?,
+        ("queue", "run") => queue.run(w, input, out, case),
+        ("queue", "client") => queue.client(w, out, argv),
+        ("queue", "recover") => queue.recover(w, out, began),
+        (
+            "queue",
+            "verify"
+        ) => queue.verify(
+            w,
+            root,
+            out,
+            case,
             option.unwrap(args.get(argv, 3)),
             option.unwrap(args.get(argv, 4)),
         ),
-        _ => fail("turns run | recover | verify"),
+        _ => fail("turns | runs | queue, then run | recover | verify"),
     }
+    Ok(())
 }

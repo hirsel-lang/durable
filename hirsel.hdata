@@ -7,6 +7,7 @@ pkg_v1.Workspace(
         "tenants",
         "faults",
         "bench",
+        "bench/drive",
         "bench/workloads",
         "ci/prepare",
     ],

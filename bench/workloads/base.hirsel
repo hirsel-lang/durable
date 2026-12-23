@@ -10,6 +10,18 @@ pub type World: send {
     telemetry: Telemetry,
 }
 
+pub fn share(w: World) -> World {
+    World(
+        dir: w.dir,
+        proc: w.proc,
+        clock: w.clock,
+        random: w.random,
+        tasks: w.tasks,
+        net: w.net,
+        telemetry: w.telemetry,
+    )
+}
+
 pub const CALL_MS: u32 = 30000u32
 
 pub const START_MS: u64 = 600000u64
@@ -62,10 +74,14 @@ pub fn config[G: send, H: shareable + inert + send, S: send](
         stop: runner.Stop(lag_ms: 0, grace_ms: 2000),
         wire: Some(runner.wire(wire, 4096, 65536)),
         grants: Some(take grants),
-        triggers: Some(runner.TriggerConfig(
-            entries: take entries,
-            author: store.Caller(issuer: 0, subject: list.new()),
-        )),
+        triggers: if runner.triggers.is_empty(entries) {
+            None
+        } else {
+            Some(runner.TriggerConfig(
+                entries: take entries,
+                author: store.Caller(issuer: 0, subject: list.new()),
+            ))
+        },
         idle: None,
         http: None,
         members: None,
@@ -103,7 +119,16 @@ pub fn call[A: codec, R: codec](
 ) -> (R, u64) waits {
     match runner.client.call(mut c, e, take a, CALL_MS) {
         Ok(runner.client.Replied(answer: Returned(take answer), version)) => (take answer, version),
-        _ => fail("a call to the Place had no answer"),
+        Ok(runner.client.Replied(answer: Failed(take why), ..)) => match why {
+            Raised(n) => fail("a call failed: \(n)"),
+            OutOfBytes(_) => fail("a call ran out of memory"),
+            OutOfTime(_) => fail("a call ran out of steps"),
+            ReplyMax(over) => fail("a reply of \(over.size) bytes is over \(over.reply_max)"),
+            _ => fail("a call failed"),
+        },
+        Ok(_) => fail("a call was refused or given up"),
+        Error(Deadline(_)) => fail("a call to the Place had no answer in time"),
+        Error(_) => fail("a call did not reach the Place"),
     }
 }
 
@@ -137,4 +162,28 @@ pub fn stored_bytes(d: Dir) -> u64 waits {
         }
     }
     total
+}
+
+pub fn counters(w: World, out: Stdout, label: String) -> Result[(), WriteError] waits {
+    let wrote = field(w, "io", "write_bytes: ")
+    let read = field(w, "io", "read_bytes: ")
+    let asked = field(w, "io", "rchar: ")
+    let resident = field(w, "status", "VmHWM:")
+    stdout.write(
+        out, "\(label) write_bytes=\(wrote) read_bytes=\(read) rchar=\(asked) resident_kib=\(resident)\n",
+    )
+}
+
+pub fn number(text: String) -> u64 {
+    result.unwrap(int.parse_uint(text, 10))
+}
+
+pub fn words(line: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut from = 0u64
+    while let Some((word, after)) = string.next_split(line, from, " ") {
+        list.push(mut out, string.from(word))
+        from = after
+    }
+    take out
 }

@@ -123,6 +123,13 @@ pkg_v1.Lock(
             ),
             edges: ["hirsel.ai/auth@3", "hirsel.ai/coordination@1", "hirsel.ai/effect@1", "hirsel.ai/inbox@1", "hirsel.ai/tenants@1", "reservation@1", "runner@1", "std@1", "store@1"],
         )),
+        ("local/durable_drive@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "bench/drive",
+            ),
+            edges: ["std@1"],
+        )),
         ("local/durable_workloads@1", LockRow(
             kind: Member(
                 version: "1.0.0",

@@ -430,21 +430,11 @@ fn prompt(mut s: Serving, turn: u64) waits {
     }
 }
 
-fn counters(w: base.World, out: Stdout, label: String) -> Result[(), WriteError] waits {
-    let wrote = base.field(w, "io", "write_bytes: ")
-    let read = base.field(w, "io", "read_bytes: ")
-    let asked = base.field(w, "io", "rchar: ")
-    let resident = base.field(w, "status", "VmHWM:")
-    stdout.write(
-        out, "\(label) write_bytes=\(wrote) read_bytes=\(read) rchar=\(asked) resident_kib=\(resident)\n",
-    )
-}
-
 pub fn run(w: base.World, out: Stdout, turns: u64, began: u64) -> Result[(), WriteError] waits {
     stdout.write(out, "BEGAN \(began)\n")?
     let mut s = serve(w, out, Some(turns))
     stdout.write(out, "SERVED \(host.mono_ns(w.clock))\n")?
-    counters(w, out, "OPENED")?
+    base.counters(w, out, "OPENED")?
     let mut version = finished(mut s, 0)
     stdout.write(out, "FIRST \(version)\n")?
     for turn in 0u64 .. turns {
@@ -452,7 +442,7 @@ pub fn run(w: base.World, out: Stdout, turns: u64, began: u64) -> Result[(), Wri
         version = finished(mut s, turn + 1)
         stdout.write(out, "ACK \(turn) \(version) \(host.mono_ns(w.clock))\n")?
     }
-    counters(w, out, "WROTE")?
+    base.counters(w, out, "WROTE")?
     prompt(mut s, turns)
     result.unwrap(channel.receive(s.held))
     stdout.write(out, "DURABLE \(turns) \(version)\n")?
@@ -465,10 +455,10 @@ pub fn recover(w: base.World, out: Stdout, turns: u64, began: u64) -> Result[(),
     stdout.write(out, "BEGAN \(began)\n")?
     let mut s = serve(w, out, None)
     stdout.write(out, "SERVED \(host.mono_ns(w.clock))\n")?
-    counters(w, out, "REOPENED")?
+    base.counters(w, out, "REOPENED")?
     let version = finished(mut s, turns + 1)
     stdout.write(out, "ACK \(turns) \(version) \(host.mono_ns(w.clock))\n")?
-    counters(w, out, "RECOVERED")?
+    base.counters(w, out, "RECOVERED")?
     let Serving(place: take place, client: take client, ..) = take s
     runner.client.close(take client)
     let Ok(Stopped(_)) = runner.fixture.end(take place, 30000) else {
@@ -481,10 +471,6 @@ type Seen {
     calls: Map[(u64, u8), (Bytes, u64)],
     replies: Map[(u64, u8), u64],
     acks: Map[u64, u64],
-}
-
-fn number(text: String) -> u64 {
-    result.unwrap(int.parse_uint(text, 10))
 }
 
 fn count_of(held: Option[View[u64]]) -> u64 {
@@ -500,14 +486,9 @@ fn read_log(d: Dir, name: String, mut seen: Seen) waits {
     let mut at = 0u64
     while let Some((line, next)) = string.next_line(text, at) {
         at = next
-        let mut words: List[String] = list.new()
-        let mut from = 0u64
-        while let Some((word, after)) = string.next_split(line, from, " ") {
-            list.push(mut words, string.from(word))
-            from = after
-        }
+        let words = base.words(line)
         if words[0] == "CALL" {
-            let call = (number(words[1]), (int.narrow(number(words[2])) : u8))
+            let call = (base.number(words[1]), (int.narrow(base.number(words[2])) : u8))
             let key: Bytes = clone(string.as_bytes(words[3]))
             let times = match map.get(seen.calls, call) {
                 Some(before) => {
@@ -520,11 +501,11 @@ fn read_log(d: Dir, name: String, mut seen: Seen) waits {
             }
             map.insert(mut seen.calls, call, (take key, times))
         } else if words[0] == "REPLY" {
-            let call = (number(words[1]), (int.narrow(number(words[2])) : u8))
+            let call = (base.number(words[1]), (int.narrow(base.number(words[2])) : u8))
             let times = count_of(map.get(seen.replies, call)) + 1
             map.insert(mut seen.replies, call, times)
         } else if words[0] == "ACK" {
-            let turn = number(words[1])
+            let turn = base.number(words[1])
             let times = count_of(map.get(seen.acks, turn)) + 1
             map.insert(mut seen.acks, turn, times)
         }
