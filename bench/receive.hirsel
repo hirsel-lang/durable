@@ -153,7 +153,7 @@ fn bare_register(mut reg: runner.Registry[(), Letterbox]) -> Result[(), runner.R
     runner.bind_keyed(
         mut reg,
         letter_binding(take key),
-        take runner.KeyedRule(
+        runner.KeyedRule(
             claim: take check,
             retention_ms: 3600000,
             keys_max: 65536,

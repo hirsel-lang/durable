@@ -206,7 +206,7 @@ pub fn register[G: send, H: shareable + inert + send](
         return Error(Bounds)
     }
     let adapter = Adapter(select, worker: fold, target)
-    runner.register_attempt(mut reg, fold, take adapter, transition, bytes_max, steps)?
+    runner.register_attempt(mut reg, fold, adapter, transition, bytes_max, steps)?
     runner.granted_attempt(mut reg, worker, bytes_max, steps)
 }
 
