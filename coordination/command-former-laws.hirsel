@@ -251,6 +251,7 @@ fn upgraded(w: faults.World, tasks: Tasks, mut course: Course) -> bool waits {
         Ok(_) => true,
         Error(Missing(_)) => false,
         Error(Changed(_)) => false,
+        Error(Schema(_)) => false,
         Error(_) => fail("a cut upgrade left a damaged Store"),
     }
     result.unwrap(store.close(take db))
