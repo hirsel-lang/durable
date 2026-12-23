@@ -138,7 +138,7 @@ jobs:
         hirsel.ai/auth@3/laws/session_lifecycle
         hirsel.ai/auth@3/laws/transact_authority
         hirsel.ai/auth@3/oauth_server/law_oauth_duplicate_enrollment_preserves_store
-      floors: '{"effect --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":4,"inbox --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":3,"coordination --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":5,"auth --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":66,"tenants --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry --grant Stdout":11}'
+      floors: '{"effect --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":6,"inbox --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":3,"coordination --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":18,"auth --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":66,"tenants --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry --grant Stdout":11}'
       corpus: |-
         effect --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry
         inbox --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry
@@ -250,7 +250,7 @@ jobs:
         hirsel.ai/auth@3/laws/session_lifecycle
         hirsel.ai/auth@3/laws/transact_authority
         hirsel.ai/auth@3/oauth_server/law_oauth_duplicate_enrollment_preserves_store
-      corpus-floors: '{"effect --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":4,"inbox --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":3,"coordination --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":5,"auth --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":66,"tenants --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry --grant Stdout":11}'
+      corpus-floors: '{"effect --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":6,"inbox --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":3,"coordination --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":18,"auth --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":66,"tenants --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry --grant Stdout":11}'
       checks: |
         hirsel fmt --check hirsel.hdata ./*/hirsel.hdata
         hirsel fmt --check --data auth/tests/escape/hirsel.hdata.in
