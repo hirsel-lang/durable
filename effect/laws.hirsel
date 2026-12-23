@@ -104,12 +104,18 @@ fn sequenced_push(c: Clock, r: Random) -> Result[(), ()] waits {
 
 type Tables: shareable + send {
     steps: runner.steps.Tables,
-    triggers: runner.triggers.Tables
+    triggers: runner.triggers.Tables,
+    turns: store.Table[u64, Reply]
 }
 
 fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
     let pending = runner.triggers.declare_tables(mut d)?
-    Ok(Tables(steps: runner.steps.declare_tables(mut d, clone(pending))?, triggers: take pending))
+    let turns: store.TableDecl[u64, Reply] = store.declare_table(mut d, "turns")?
+    Ok(Tables(
+        steps: runner.steps.declare_tables(mut d, clone(pending))?,
+        triggers: take pending,
+        turns: store.finish(mut d, take turns)?,
+    ))
 }
 
 fn sink(_grant: (), _author: runner.Caller, take _arg: u64) -> Result[u64, Capacity] {

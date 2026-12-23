@@ -1,0 +1,139 @@
+type Proposed: codec + send {
+    id: Bytes,
+    number: u64,
+    value: u64,
+    effect_id: Option[runner.triggers.Id]
+}
+
+type Recorded: codec + key + send {
+    id: Bytes,
+    status: u16,
+    body: Bytes
+}
+
+type Reply: codec + send {
+    raw: Bytes,
+    calls: List[Proposed],
+    prepared: Option[List[Recorded]]
+}
+
+fn save_reply(mut tx: store.Tx, h: Tables) -> Result[(), store.Error] {
+    let calls: List[
+        Proposed,
+    ] = [
+        Proposed(id: b"c1", number: 8, value: 7, effect_id: None),
+        Proposed(id: b"c2", number: 2, value: 4, effect_id: None),
+        Proposed(id: b"c3", number: 5, value: 0, effect_id: None),
+    ]
+    store.put(mut tx, h.turns, 1, Reply(raw: b"\x00reply\xff", calls: take calls, prepared: None))
+}
+
+fn issue_next(
+    mut tx: store.Tx,
+    env: (Tables, List[Recorded]),
+) -> Result[bool, runner.triggers.Error] {
+    let mut reply = option.unwrap(store.fetch(tx, env.0.turns, 1) ?=> Store)
+    for i in 0u64 .. list.len(reply.calls) {
+        let call = view reply.calls[i]
+        if let Some(_) = call.effect_id {
+            if i >= list.len(env.1) || env.1[i].id != call.id {
+                return Error(StaleAttempt)
+            }
+            continue
+        }
+        let request = read_request(call.number, call.value, far_place())
+        let id = effect.emit(mut tx, env.0.steps, errand_entries(), errand_op(Never), request)?
+        reply.calls[i].effect_id = Some(id)
+        store.put(mut tx, env.0.turns, 1, reply) ?=> Store
+        return Ok(true)
+    }
+    if option.is_none(reply.prepared) {
+        reply.prepared = Some(clone(env.1))
+        store.put(mut tx, env.0.turns, 1, reply) ?=> Store
+    }
+    Ok(false)
+}
+
+fn replay_reply(
+    db: store.Db,
+    h: Tables,
+) -> (List[Recorded], List[Bytes], Option[List[Recorded]]) waits {
+    let reader = result.unwrap(store.reader(db))
+    let snap = store.snapshot(db)
+    let reply = option.unwrap(result.unwrap(store.get(reader, snap, h.turns, 1)))
+    assert(reply.raw == b"\x00reply\xff")
+    let mut saved: List[Recorded] = list.new()
+    let mut pending: List[Bytes] = list.new()
+    for call in reply.calls {
+        let Some(id) = call.effect_id else {
+            list.push(mut pending, clone(call.id))
+            continue
+        }
+        let Finished(
+            Returned(raw),
+        ) = result.unwrap(effect.status(reader, snap, h.triggers, id)) else {
+            fail("a committed outcome disappeared")
+        }
+        let ack: place.Ack = result.unwrap(std.codec.decode(std.codec.of(), raw))
+        list.push(
+            mut saved,
+            Recorded(id: clone(call.id), status: ack.status, body: clone(ack.body)),
+        )
+    }
+    (take saved, take pending, clone(reply.prepared))
+}
+
+@test
+fn ordered_reply_power_cuts(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let w = faults.World(clock: c, random: r, net: n, telemetry: trace_sink)
+    let (dir, disk) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 262144, bytes 33554432)
+    let mut db = result.unwrap(store.open(tasks, dir, c, r, faults.settings()))
+    let h = result.unwrap(store.bind_declaration(mut db, Migrate, schema))
+    let saved = store.run(mut db, None, h, save_reply)
+    faults.committed(mut db, take saved)
+    drop(take db)
+    drop(take dir)
+    let mut image = faults.end_disk(take disk, PowerCut, 771)
+    let mut history = fresh_peer()
+    let expected: List[
+        Recorded,
+    ] = [
+        Recorded(id: b"c1", status: 200, body: b"807"),
+        Recorded(id: b"c2", status: 200, body: b"204"),
+        Recorded(id: b"c3", status: 422, body: b"null"),
+    ]
+    let outstanding: List[List[Bytes]] = [[b"c1", b"c2", b"c3"], [b"c2", b"c3"], [b"c3"], [], []]
+    let received: List[u64] = [8, 2, 5]
+    for cut in 0u64 .. 5 {
+        let (root, mount) = std.sim.fs.mount(tasks, c, take image, 262144, bytes 33554432)
+        let mut next = result.unwrap(store.open(tasks, root, c, r, faults.settings()))
+        let bound = result.unwrap(store.bind_declaration(mut next, Open, schema))
+        let (take prior, pending, prepared) = replay_reply(next, bound)
+        assert(pending == outstanding[cut])
+        assert(prior == list.slice(expected, 0, order.min(cut, 3)))
+        if cut == 4 {
+            assert(prepared == Some(clone(expected)))
+        } else {
+            assert(option.is_none(prepared))
+        }
+        let change = store.run(mut next, None, (bound, take prior), issue_next)
+        let owed = faults.committed(mut next, take change)
+        assert(owed == (cut < 3))
+        result.unwrap(store.close(take next))
+        history = result.unwrap(serve_errands(w, root, tasks, take history, list.new(), Stop, owed))
+        assert(history.far.order == list.slice(received, 0, order.min(cut + 1, 3)))
+        drop(take root)
+        if cut == 4 {
+            let _ = result.unwrap(task.join(take mount))
+            break
+        }
+        image = faults.end_disk(take mount, PowerCut, 772 + cut)
+    }
+    Ok(())
+}
