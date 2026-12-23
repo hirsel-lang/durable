@@ -171,6 +171,13 @@ fn request_at(c: Clock, from: Receiver[Bytes], path: String) -> bool waits {
     true
 }
 
+fn step_problem(take why: runner.steps.RecordedError) -> store.Error {
+    match take why {
+        Store(take problem) => take problem,
+        ContractMismatch => fail("a recorded step has another contract"),
+    }
+}
+
 fn worker_recovery(
     root: Dir,
     c: Clock,
@@ -301,14 +308,18 @@ fn worker_recovery(
             inspected,
             schema.steps,
             runner.steps.StepId(run: original.run, index: 0),
-        )?
+            delivery.sent_contract(original.job)?,
+        )
+            ?=> step_problem
         let folded: Option[
             Result[(), ()],
         ] = runner.steps.recorded(
             inspected,
             schema.steps,
             runner.steps.StepId(run: original.run, index: 1),
-        )?
+            runner.steps.transaction_contract(evidence(original, verified), code.describe(fold))?,
+        )
+            ?=> step_problem
         faults.require(
             observed.run == original.run && observed.wire_key == original.wire_key,
             "durable worker identity changed",

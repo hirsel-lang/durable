@@ -434,6 +434,10 @@ fn send(grant: Grant, key: Bytes, take job: Job) -> Result[Proof, ()] waits {
     Ok(exchange(grant, key, job.target, job))
 }
 
+pkg fn sent_contract(job: Job) -> Result[runner.steps.Contract[Proof, ()], store.Error] {
+    runner.steps.keyed_contract(job, code.describe(send))
+}
+
 pub fn drive[H: inert + send](
     mut ctx: runner.steps.Ctx[Grant],
     take job: Job,
