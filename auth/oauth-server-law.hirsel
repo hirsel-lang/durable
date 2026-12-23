@@ -693,7 +693,7 @@ fn oa_register_with(
         addr,
         "POST",
         "/oauth/register",
-        take headers,
+        headers,
         "{\"redirect_uris\":[\"https://app.example/cb\"],\"token_endpoint_auth_method\":\"none\"}",
     )
 }

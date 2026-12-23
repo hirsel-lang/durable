@@ -281,7 +281,7 @@ pub fn handle_logout(
     let hint = revoke_tx(current)?
     let provider_url = match view client {
         Some(c) => match take target {
-            Some(take return_to) => oidc_client.logout_url(c, hint, take return_to),
+            Some(take return_to) => oidc_client.logout_url(c, hint, return_to),
             None => None,
         },
         None => None,

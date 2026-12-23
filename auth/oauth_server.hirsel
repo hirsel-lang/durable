@@ -1142,7 +1142,7 @@ fn authorize(
         page,
         app,
         decided,
-    ): (Option[std.http.Response], Bytes, Option[bool]) = match consent(req, take ask) {
+    ): (Option[std.http.Response], Bytes, Option[bool]) = match consent(req, ask) {
         Ok(Render(take page, app)) => (Some(take page), app, None),
         Ok(Approve(app)) => (None, app, Some(true)),
         Ok(Deny) => (None, b"", Some(false)),
