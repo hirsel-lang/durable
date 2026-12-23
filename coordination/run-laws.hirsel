@@ -1,0 +1,305 @@
+type Sample: codec + key + send {
+    run: u64,
+    input: Bytes,
+    item: u64,
+    output: Bytes
+}
+
+type Runs: shareable + send {
+    inputs: store.Table[u64, Bytes],
+    positions: store.Table[(u64, u64), u64],
+    results: store.Log[Sample]
+}
+
+fn run_schema(mut d: store.Declare) -> Result[Runs, store.Error] {
+    let inputs: store.TableDecl[u64, Bytes] = store.declare_table(mut d, "inputs")?
+    let positions: store.TableDecl[(u64, u64), u64] = store.declare_table(mut d, "positions")?
+    Ok(Runs(
+        inputs: store.finish(mut d, take inputs)?,
+        positions: store.finish(mut d, take positions)?,
+        results: store.declare_log(mut d, "results", std.codec.of(), Forever)?,
+    ))
+}
+
+type RunError: codec + key = ChangedInput | ChangedResult | Storage
+
+fn append_sample(
+    mut tx: store.Tx,
+    h: Runs,
+    _caller: runner.Caller,
+    take s: Sample,
+) -> Result[u64, RunError] {
+    match store.fetch(tx, h.inputs, s.run) ?=> |_| Storage {
+        Some(prior) => if prior != s.input {
+            return Error(ChangedInput)
+        },
+        None => store.put(mut tx, h.inputs, s.run, s.input) ?=> |_| Storage,
+    }
+    let key = (s.run, s.item)
+    if let Some(at) = store.fetch(tx, h.positions, key) ?=> |_| Storage {
+        let saved = store.log_fetch(tx, h.results, at) ?=> |_| Storage
+        if saved != Some(take s) {
+            return Error(ChangedResult)
+        }
+        return Ok(at)
+    }
+    let at = store.append(mut tx, h.results, s) ?=> |_| Storage
+    store.put(mut tx, h.positions, key, at) ?=> |_| Storage
+    Ok(at)
+}
+
+fn read_samples(
+    mut tx: store.Tx,
+    h: Runs,
+    _caller: runner.Caller,
+    take _a: (),
+) -> Result[List[Sample], RunError] {
+    let span = store.bounds(tx, h.results) ?=> |_| Storage
+    let mut rows: List[Sample] = list.new()
+    for seq in span.first .. span.next {
+        let Some(take row) = store.log_fetch(tx, h.results, seq) ?=> |_| Storage else {
+            return Error(Storage)
+        }
+        if (store.fetch(tx, h.positions, (row.run, row.item)) ?=> |_| Storage) != Some(seq)
+            || (store.fetch(tx, h.inputs, row.run) ?=> |_| Storage) != Some(clone(row.input)) {
+            return Error(Storage)
+        }
+        list.push(mut rows, take row)
+    }
+    Ok(take rows)
+}
+
+fn run_entries(mut reg: runner.Registry[(), Runs]) -> Result[(), runner.RegisterError] {
+    runner.transact_recovered(mut reg, code.describe(append_sample), 65536, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut reg, code.describe(read_samples), 65536, runner.DEFAULT_STEPS)
+}
+
+fn run_identity(
+    offered: Bytes,
+) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal] {
+    let id = runner.fixture.presented(offered)
+    if list.is_empty(id) {
+        return Error(Rejected)
+    }
+    Ok(Named(runner.BoundCaller(
+        origin: None,
+        caller: store.Caller(issuer: 2, subject: take id),
+        expires_at_ms: None,
+    )))
+}
+
+fn run_server(
+    w: faults.World,
+    tasks: Tasks,
+    dir: Dir,
+    take mode: runner.Selection,
+) -> faults.Server waits {
+    let mut session = runner.wire_defaults(65536, std.http_origin.native_origin())
+    session.n_pool = 4194304
+    let cfg: runner.PlaceConfig[
+        (),
+        Runs,
+        (),
+        (),
+    ] = runner.PlaceConfig(
+        backing: runner.disk_backing(dir),
+        sizes: faults.settings().settings,
+        selection: take mode,
+        place: code.describe(run_entries),
+        n_place: 4194304,
+        schema: code.describe(run_schema),
+        session,
+        max_sessions: 4,
+        proxies: list.new(),
+        publisher_bytes: Some(4194304),
+        listen: Network(std.net.localhost(0u16)),
+        net: w.net,
+        tasks,
+        clock: w.clock,
+        random: w.random,
+        telemetry: w.telemetry,
+        stop: runner.Stop(lag_ms: 0, grace_ms: 2000),
+        wire: Some(runner.wire_plain(code.describe(run_identity), 4096, 65536)),
+        grants: None,
+        triggers: None,
+        idle: None,
+        http: None,
+        members: None,
+    )
+    faults.start_place(take cfg)
+}
+
+fn run_client(w: faults.World, tasks: Tasks, addr: Addr, id: Bytes) -> runner.fixture.Client waits {
+    result
+        .unwrap(runner.fixture.client_at(
+        tasks,
+        runner.client.worker_cost(SocketWorkers),
+        w.net,
+        w.clock,
+        w.random,
+        result.unwrap(runner.fixture.entry_keys(code.describe(run_entries))),
+        std.wsock.defaults(std.http_origin.native_origin()),
+        addr,
+        Some(runner.fixture.token(id)),
+        None,
+        5000,
+    ))
+}
+
+fn run_write(
+    mut client: runner.fixture.Client,
+    take sample: Sample,
+) -> Result[u64, RunError] waits {
+    let entry = runner.fixture.transact_entry(code.describe(append_sample))
+    let Returned(
+        take answer,
+    ) = result.unwrap(runner.fixture.call(mut client, entry, take sample, 5000)).answer else {
+        fail("append refused")
+    }
+    take answer
+}
+
+fn run_read(mut client: runner.fixture.Client) -> List[Sample] waits {
+    let entry = runner.fixture.transact_entry(code.describe(read_samples))
+    let Returned(
+        Ok(take rows),
+    ) = result.unwrap(runner.fixture.call(mut client, entry, (), 5000)).answer else {
+        fail("inconsistent results")
+    }
+    take rows
+}
+
+type RunWorker: send {
+    w: faults.World,
+    tasks: Tasks,
+    addr: Addr,
+    first: Sample,
+    second: Sample,
+    ready: Sender[u64],
+    resume: Receiver[()]
+}
+
+fn run_pair(take worker: RunWorker) -> u64 waits {
+    let RunWorker(
+        w,
+        tasks,
+        addr,
+        first: take first,
+        second: take second,
+        ready: take ready,
+        resume: take resume,
+    ) = take worker
+    let mut client = run_client(w, tasks, addr, first.input)
+    let at = result.unwrap(run_write(mut client, take first))
+    result.unwrap(channel.send(ready, at))
+    result.unwrap(channel.receive(resume))
+    let last = result.unwrap(run_write(mut client, take second))
+    runner.fixture.close(take client)
+    last
+}
+
+fn run_prefix(rows: List[Sample], earlier: List[Sample]) {
+    assert(list.len(rows) >= list.len(earlier))
+    for i in 0u64 .. list.len(earlier) {
+        assert(rows[i] == earlier[i])
+    }
+}
+
+@test
+fn concurrent_runs(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let w = faults.World(clock: c, random: r, net: n, telemetry: trace_sink)
+    let (dir, mount) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 262144, bytes 33554432)
+    let server = run_server(w, tasks, dir, Current(0))
+    let a = Sample(run: 7, input: b"alpha", item: 1, output: b"A1")
+    let b = Sample(run: 9, input: b"beta", item: 1, output: b"B1")
+    let aa = Sample(run: 7, input: b"alpha", item: 2, output: b"A2")
+    let bb = Sample(run: 9, input: b"beta", item: 2, output: b"B2")
+    let mut reader = run_client(w, tasks, server.addr, b"reader")
+    let (ready, positions): (Sender[u64], Receiver[u64]) = channel.new(2)
+    let (left, one): (Sender[()], Receiver[()]) = channel.new(1)
+    let (right, two): (Sender[()], Receiver[()]) = channel.new(1)
+    let first = task.spawn(
+        tasks,
+        bytes 33554432,
+        RunWorker(
+            w,
+            tasks,
+            addr: server.addr,
+            first: clone(a),
+            second: clone(aa),
+            ready: channel.sender(ready),
+            resume: take one,
+        ),
+        run_pair,
+    )
+    let second = task.spawn(
+        tasks,
+        bytes 33554432,
+        RunWorker(
+            w,
+            tasks,
+            addr: server.addr,
+            first: clone(b),
+            second: clone(bb),
+            ready: take ready,
+            resume: take two,
+        ),
+        run_pair,
+    )
+    let x = result.unwrap(channel.receive(positions))
+    let y = result.unwrap(channel.receive(positions))
+    let base = order.min(x, y)
+    let early = run_read(mut reader)
+    assert(early == [clone(a), clone(b)] || early == [clone(b), clone(a)])
+    result.unwrap(channel.send(left, ()))
+    result.unwrap(channel.send(right, ()))
+    let during = run_read(mut reader)
+    let pos_a = faults.joined(task.join(take first))
+    let pos_b = faults.joined(task.join(take second))
+    let all = run_read(mut reader)
+    run_prefix(during, early)
+    run_prefix(all, during)
+    let mut expected = clone(early)
+    if pos_a < pos_b {
+        list.push(mut expected, clone(aa))
+        list.push(mut expected, clone(bb))
+    } else {
+        list.push(mut expected, clone(bb))
+        list.push(mut expected, clone(aa))
+    }
+    assert(all == expected && all[pos_a - base] == aa && all[pos_b - base] == bb)
+    runner.fixture.close(take reader)
+    let faults.Server(head: take running, stop: take stop, ..) = take server
+    let mut head = take running
+    task.cancel(mut head)
+    drop(take stop)
+    let _ = task.join(take head)
+    drop(take dir)
+    let image = faults.end_disk(take mount, PowerCut, 757)
+    let (root, disk) = std.sim.fs.mount(tasks, c, take image, 262144, bytes 33554432)
+    let restarted = run_server(w, tasks, root, Reopen)
+    let mut back = run_client(w, tasks, restarted.addr, b"alpha")
+    assert(run_read(mut back) == expected)
+    assert(run_write(mut back, clone(aa)) == Ok(pos_a))
+    let mut changed = clone(aa)
+    changed.output = b"other"
+    assert(run_write(mut back, take changed) == Error(ChangedResult))
+    let last = Sample(run: 7, input: b"alpha", item: 3, output: b"A3")
+    let mut different = clone(last)
+    different.input = b"beta"
+    assert(run_write(mut back, take different) == Error(ChangedInput))
+    assert(run_write(mut back, clone(last)) == Ok(base + 4))
+    list.push(mut expected, take last)
+    assert(run_read(mut back) == expected)
+    runner.fixture.close(take back)
+    faults.stop_place(take restarted)
+    drop(take root)
+    let _ = result.unwrap(task.join(take disk))
+    Ok(())
+}

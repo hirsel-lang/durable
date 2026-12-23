@@ -58,6 +58,7 @@ pkg_v1.Package(
         sources: [
             ("laws.hirsel", "laws"),
             ("intake-laws.hirsel", "laws"),
+            ("run-laws.hirsel", "laws"),
             ("receiver-laws.hirsel", "laws"),
             ("producer-laws.hirsel", "laws"),
             ("checkout-laws.hirsel", "laws"),
@@ -93,6 +94,7 @@ pkg_v1.Package(
             Net(Connect(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535)),
         ],
         runs: [
+            ("hirsel.ai/coordination@1/laws/concurrent_runs", TestRun(root_limit: Some(1342177280))),
             (
                 "hirsel.ai/coordination@1/laws/generated_deliveries",
                 TestRun(root_limit: Some(1342177280)),
