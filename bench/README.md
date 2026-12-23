@@ -76,6 +76,60 @@ at different times on shared disks: compare their ratios, not their times.
 Each request opens its own loopback connection, and its answer waits for the disk. The instructions
 include the client, and both estimates are given because they differ.
 
+## A long session, killed and recovered
+
+`bench/workloads` holds whole workloads on a served Place. `turns` is one session of N turns. Each
+turn stores a 200-byte prompt, asks a scripted model, reads a 1,200-byte document for it and asks
+again for a 300-byte answer, through `effect`. Every result is committed with the next call.
+
+```sh
+hirsel build bench/workloads --release -o build/workloads
+cd "$(mktemp -d)"
+workloads turns run N > first       # prints DURABLE, then waits: end it with SIGKILL
+workloads turns recover N > second
+workloads turns verify N first second
+```
+
+- **Compaction:** the model sees the last 8 turns and no summary of older ones.
+- **Checkpoints:** Store's default settings.
+- **Durability:** every commit is synced before it is acknowledged.
+- **Ending:** `run` is killed after its last acknowledged turn, while the model holds the first
+  request of one more. `recover` must send that request again under the same key and finish the turn.
+- **Check:** `verify` compares the Store with what the two processes printed. Each acknowledged turn
+  is there once with the generated text, each outside call was answered once, and only the open
+  request was sent twice.
+
+`REOPENED` is taken once the Place answers and `RECOVERED` once the open turn is finished. Neither is
+the cost of opening alone: a served Store starts an integrity scrub, which reads every stored pack,
+as soon as it is idle, and at small sizes that is before `REOPENED`.
+
+## The schedule of a leased queue
+
+A comparison of two queues needs the same work on both. Both sides follow this schedule.
+
+- **Load:** jobs 1 to 17,500. Job n is due 2 ms × n after the start. One producer commits each job
+  alone when it is due and skips none. The first 2,500 jobs are warm-up and give no wait.
+- **Content:** the payload is the lowercase hex SHA-256 of the decimal job number, four times over
+  (256 bytes). The result is the lowercase hex SHA-256 of the payload (64 bytes). There is no other
+  work.
+- **Clients:** 8 workers and the producer, each with one loopback TCP connection that stays open and
+  carries one request at a time.
+- **Arms:** `shared` is one queue with 8 workers. `split` is 8 queues with one worker each, and job n
+  goes to queue n % 8. Neither keeps order, so a leased job never holds back the others.
+- **Lease:** 1,000 ms from the claim. A renewal sets it to 1,000 ms from the renewal. When n % 4 is
+  0, the claimer that completes the job renews once before the work.
+- **Handover:** when n % 20 is 0, the first claimer does no work on the job and goes on with others.
+  From 1,500 ms after its claim it checks every 100 ms whether the job was claimed again, and then
+  tries to complete with the old fence. That must be refused and leave no result.
+- **Wait:** from the time a job was due, not from its commit, to its first claim. If the last first
+  claim is more than 1,000 ms after the last job was due, the run was overloaded and has no wait
+  percentiles.
+- **Durability:** every commit is synced before it is acknowledged, on both sides.
+- **Check:** after the run the server is killed and started again. Every job must then have exactly
+  one result, with the right content.
+- **Report:** each side gives its own commits and bytes per job, over all 17,500 jobs, and how its
+  workers wait for a job.
+
 ## Not measured
 
 - An operation called through a running Place with `hirsel call`. Its client can't start on Hirsel

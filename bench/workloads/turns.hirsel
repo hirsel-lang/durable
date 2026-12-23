@@ -1,0 +1,589 @@
+// One long session. Each turn stores a prompt, asks a scripted model, reads a document for it and
+// asks again for the answer. Every outside call goes through `effect`, and every result and the
+// next call are committed together.
+//
+// Three processes share a directory. `run` writes the session and is killed with a model request
+// open. `recover` serves the same Store and finishes that turn. `verify` compares the Store with
+// what the two printed: a CALL and a REPLY for each outside call, an ACK for each finished turn.
+
+const PROMPT: u8 = 0u8
+
+const ASK: u8 = 1u8
+
+const READ: u8 = 2u8
+
+const ANSWER: u8 = 3u8
+
+/// The model sees this many earlier turns, and no summary of older ones.
+const WINDOW: u64 = 8u64
+
+/// How long the model remembers a key, so a request without an outcome may be sent again.
+const HORIZON_MS: u64 = 86400000u64
+
+/// Room for the largest history the model is sent.
+const CONTEXT_MAX: u64 = 32768u64
+
+type Handles: shareable + send {
+    done: store.Table[u64, u64],
+    events: store.Table[(u64, u64, u8), Bytes],
+    triggers: runner.triggers.Tables,
+    steps: runner.steps.Tables,
+}
+
+type Work: codec + send {
+    session: u64,
+    turn: u64,
+    kind: u8,
+}
+
+type Prompt: codec + send {
+    session: u64,
+    turn: u64,
+    text: Bytes,
+}
+
+type Outcome: codec + send {
+    work: Work,
+    reply: Bytes,
+}
+
+type Request: send {
+    work: Work,
+    key: Bytes,
+    context: Bytes,
+    reply: Sender[Bytes],
+}
+
+type Asked: send = Call(Request) | Broken(String)
+
+type Link: send {
+    outside: Sender[Asked],
+}
+
+type Grant: send = Front | Attempt(runner.TriggerContext, Sender[Asked])
+
+type Sending: send {
+    outside: Sender[Asked],
+    context: Bytes,
+}
+
+fn length(kind: u8) -> u64 {
+    match kind {
+        0u8 => 200,
+        1u8 => 64,
+        2u8 => 1200,
+        _ => 300,
+    }
+}
+
+// Printable text that names its place in the session and differs in every byte position.
+fn content(turn: u64, kind: u8) -> Bytes {
+    let size = length(kind)
+    let mut out: Bytes = list.with_capacity(size)
+    list.append(mut out, string.as_bytes("\(turn).\(kind):"))
+    let mut x = (turn * 4 + int.widen(kind) + 1) * 2654435 % 2147483648
+    while list.len(out) < size {
+        x = (x * 1103515245 + 12345) % 2147483648
+        list.push(mut out, int.narrow(97 + (x / 65536) % 26))
+    }
+    take out
+}
+
+fn expected_context(turn: u64, kind: u8) -> Bytes {
+    let mut out: Bytes = list.new()
+    for n in int.saturating_sub(turn, WINDOW) .. turn {
+        for k in [PROMPT, ASK, READ, ANSWER] {
+            list.append(mut out, content(n, k))
+        }
+    }
+    for k in PROMPT .. kind {
+        list.append(mut out, content(turn, k))
+    }
+    take out
+}
+
+fn schema(mut d: store.Declare) -> Result[Handles, store.Error] {
+    let done: store.TableDecl[u64, u64] = store.declare_table(mut d, "done")?
+    let done = store.finish(mut d, take done)?
+    let events: store.TableDecl[(u64, u64, u8), Bytes] = store.declare_table(mut d, "events")?
+    let events = store.finish(mut d, take events)?
+    let triggers = runner.triggers.declare_tables(mut d)?
+    let steps = runner.steps.declare_tables(mut d, clone(triggers))?
+    Ok(Handles(take done, take events, take triggers, take steps))
+}
+
+fn send(g: Sending, key: Bytes, take work: Work) -> Option[Result[Bytes, ()]] waits {
+    let (reply, answered): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+    let request = Request(work, key: clone(key), context: clone(g.context), reply: take reply)
+    if let Error(_) = channel.send(g.outside, Call(take request)) {
+        return None
+    }
+    match channel.receive(answered) {
+        Ok(take text) => Some(Ok(take text)),
+        Error(_) => None,
+    }
+}
+
+fn encoded[A: codec](value: A) -> Bytes {
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[A]), mut raw, value))
+    take raw
+}
+
+fn key_of[F, A: codec, R: codec](
+    f: StaticFn[F],
+    _run: fn(mut store.Tx, Handles, runner.triggers.Attempt, take A, ()) -> Result[R, store.Error],
+) -> Bytes {
+    result
+        .unwrap(runner.attempt_key(
+        f,
+        (std.codec.of() : std.codec.Codec[A]),
+        (std.codec.of() : std.codec.Codec[R]),
+    ))
+}
+
+fn returned(take got: Result[runner.Outcome, runner.TriggerCallError]) -> Result[Bytes, String] {
+    match take got {
+        Ok(Returned(take raw)) => Ok(take raw),
+        Ok(Failed(Raised(why))) => Error("the step's transaction raised \(why)"),
+        Ok(Failed(OutOfBytes(_))) => Error("the step's transaction ran out of memory"),
+        Ok(Failed(ReplyMax(over))) => Error("the step's transaction answered \(over.size) bytes"),
+        Ok(_) => Error("the step's transaction was refused"),
+        Error(Store(_)) => Error("the Store refused the step"),
+        Error(Capacity(_)) => Error("the step had no memory"),
+        Error(_) => Error("the step was fenced out"),
+    }
+}
+
+fn perform(
+    ctx: runner.TriggerContext,
+    outside: Sender[Asked],
+    work: Work,
+) -> Result[(), String] waits {
+    let context: Bytes = if work.kind == READ {
+        list.new()
+    } else {
+        let raw = returned(runner.trigger_call(
+            ctx,
+            key_of(code.describe(context_of), context_of),
+            encoded(work),
+        ))?
+        result.unwrap(std.codec.decode((std.codec.of() : std.codec.Codec[Bytes]), raw))
+    }
+    let sending = Sending(outside: channel.sender(outside), context: take context)
+    let sent: Result[
+        Bytes,
+        runner.steps.StepError[()],
+    ] = effect.deliver(ctx, take sending, work, code.describe(send), Some(HORIZON_MS))
+    let reply = take sent ?=> |_| (string.from("the outside call has no recorded reply") : String)
+    let _ = returned(runner.trigger_call_finish(
+        ctx,
+        key_of(code.describe(record), record),
+        encoded(Outcome(work, reply: take reply)),
+        Returned(b""),
+    ))?
+    Ok(())
+}
+
+// Nothing here is cancelled or fenced out, so a step that stops early is a fault of the run.
+fn execute(g: Grant, _caller: runner.Caller, take work: Work) -> Result[(), Capacity] waits {
+    let Attempt(ctx, outside) = view g else {
+        fail("a step ran without an attempt")
+    }
+    if let Error(why) = perform(ctx, outside, work) {
+        let _ = channel.send(outside, Broken("turn \(work.turn) kind \(work.kind): \(why)"))
+    }
+    Ok(())
+}
+
+fn operation() -> effect.Op[Work] {
+    result.unwrap(effect.operation(code.describe(execute)))
+}
+
+fn entries() -> runner.triggers.Entries {
+    let mut allowed = runner.triggers.empty_entries()
+    result.unwrap(effect.allow(mut allowed, operation()))
+    take allowed
+}
+
+fn context_of(
+    mut tx: store.Tx,
+    h: Handles,
+    _attempt: runner.triggers.Attempt,
+    take work: Work,
+    _env: (),
+) -> Result[Bytes, store.Error] {
+    let first = int.saturating_sub(work.turn, WINDOW)
+    let mut rows = store.range(
+        tx,
+        h.events,
+        Included((work.session, first, PROMPT)),
+        Excluded((work.session, work.turn, work.kind)),
+    )?
+    let mut out: Bytes = list.new()
+    while let Some((_, text)) = store.next_in(tx, mut rows)? {
+        list.append(mut out, text)
+    }
+    Ok(take out)
+}
+
+fn record(
+    mut tx: store.Tx,
+    h: Handles,
+    _attempt: runner.triggers.Attempt,
+    take outcome: Outcome,
+    _env: (),
+) -> Result[(), store.Error] {
+    let Outcome(work, reply: take reply) = take outcome
+    store.put(mut tx, h.events, (work.session, work.turn, work.kind), reply)?
+    if work.kind == ANSWER {
+        return store.put(mut tx, h.done, work.session, work.turn + 1)
+    }
+    let next = Work(session: work.session, turn: work.turn, kind: work.kind + 1)
+    let _ = effect.emit(mut tx, h.steps, entries(), operation(), next) ?=> |_| MigrationFault
+    Ok(())
+}
+
+fn submit(
+    mut tx: store.Tx,
+    h: Handles,
+    _caller: runner.Caller,
+    take prompt: Prompt,
+) -> Result[(), u32] {
+    let done = option.unwrap_or(store.fetch(tx, h.done, prompt.session) ?=> |_| 1u32, 0u64)
+    if done != prompt.turn {
+        return Error(2)
+    }
+    store.put(mut tx, h.events, (prompt.session, prompt.turn, PROMPT), prompt.text) ?=> |_| 3u32
+    let first = Work(session: prompt.session, turn: prompt.turn, kind: ASK)
+    let _ = effect.emit(mut tx, h.steps, entries(), operation(), first) ?=> |_| 4u32
+    Ok(())
+}
+
+fn progress(tx: store.Tx, h: Handles, take session: u64) -> Result[runner.Answer[u64], Capacity] {
+    let done = option.unwrap_or(result.unwrap(store.fetch(tx, h.done, session)), 0u64)
+    Ok(runner.Answer(value: done, covers: runner.covers()))
+}
+
+fn register(mut r: runner.Registry[Grant, Handles]) -> Result[(), runner.RegisterError] {
+    runner.use_trigger_tables(
+        mut r,
+        fn(h: Handles) -> runner.triggers.Tables {
+            clone(h.triggers)
+        },
+    )
+    runner.steps.register(
+        mut r,
+        fn(h: Handles) -> runner.steps.Tables {
+            clone(h.steps)
+        },
+        131072,
+        runner.DEFAULT_STEPS,
+    )?
+    runner.with_reply_max(
+        mut r,
+        CONTEXT_MAX,
+        scoped fn(mut wide: runner.Registry[Grant, Handles]) -> Result[(), runner.RegisterError] {
+            runner.register_attempt(
+                mut wide,
+                code.describe(context_of),
+                (),
+                context_of,
+                262144,
+                runner.DEFAULT_STEPS,
+            )
+        },
+    )?
+    runner.register_attempt(mut r, code.describe(record), (), record, 131072, runner.DEFAULT_STEPS)?
+    runner.granted(mut r, code.describe(execute), 262144, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(submit), 65536, runner.DEFAULT_STEPS)?
+    runner.query(mut r, code.describe(progress), runner.slots(), 65536, runner.DEFAULT_STEPS)
+}
+
+fn front(_s: Link, _h: Handles, _input: ()) -> Result[Grant, Capacity] {
+    Ok(Front)
+}
+
+fn attempt(s: Link, _h: Handles, ctx: runner.TriggerContext) -> Result[Grant, Capacity] {
+    Ok(Attempt(runner.share_trigger_context(ctx), channel.sender(s.outside)))
+}
+
+type Script: send {
+    requests: Receiver[Asked],
+    clock: Clock,
+    out: Stdout,
+    /// The model takes this turn's first request and never answers it.
+    silent: Option[u64],
+    held: Sender[()],
+}
+
+fn printed(key: Bytes) -> String {
+    std.sha256.hex(key)
+}
+
+// The model and the document reader. Both print what they were asked before they answer.
+fn outside(take s: Script) waits {
+    let mut open: List[Request] = list.new()
+    while let Ok(take asked) = channel.receive(s.requests) {
+        let r = match take asked {
+            Call(take request) => take request,
+            Broken(why) => {
+                result.unwrap(stdout.write(s.out, "FAULT \(why)\n"))
+                continue
+            },
+        }
+        let at = host.mono_ns(s.clock)
+        let work = r.work
+        let key = printed(r.key)
+        result.unwrap(stdout.write(s.out, "CALL \(work.turn) \(work.kind) \(key) \(at)\n"))
+        if work.kind != READ && r.context != expected_context(work.turn, work.kind) {
+            fail("the model was sent the wrong history for turn \(work.turn)")
+        }
+        if s.silent == Some(work.turn) {
+            result.unwrap(channel.send(s.held, ()))
+            list.push(mut open, take r)
+            continue
+        }
+        result.unwrap(stdout.write(s.out, "REPLY \(work.turn) \(work.kind) \(key)\n"))
+        let _ = channel.send(r.reply, content(work.turn, work.kind))
+    }
+}
+
+type Serving {
+    place: runner.fixture.Fixture,
+    client: runner.client.Client,
+    progress: runner.client.Subscription[u64],
+    script: Task[()],
+    held: Receiver[()],
+}
+
+fn serve(w: base.World, out: Stdout, silent: Option[u64]) -> Serving waits {
+    let (requests, asked): (Sender[Asked], Receiver[Asked]) = channel.new(4)
+    let (held, holding): (Sender[()], Receiver[()]) = channel.new(1)
+    let script = task.spawn(
+        w.tasks,
+        bytes 4194304,
+        Script(requests: take asked, clock: w.clock, out, silent, held: take held),
+        outside,
+    )
+    let grants: runner.Grants[
+        Grant,
+        Handles,
+        Link,
+    ] = runner.Grants(
+        attempt: Some(runner.Mint(
+            seed: Link(outside: channel.sender(requests)),
+            mint: attempt,
+            mint_bytes: 65536,
+            mint_steps: runner.DEFAULT_STEPS,
+        )),
+        call: None,
+        claim: None,
+        bind: Some(runner.Mint(
+            seed: Link(outside: take requests),
+            mint: front,
+            mint_bytes: 8192,
+            mint_steps: runner.DEFAULT_STEPS,
+        )),
+    )
+    let wire: StaticFn[
+        fn(Grant, Bytes) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal] waits,
+    ] = code.describe(base.binding)
+    let cfg = base.config(
+        w,
+        code.describe(register),
+        code.describe(schema),
+        wire,
+        take grants,
+        entries(),
+        2,
+    )
+    let place = result.unwrap(runner.fixture.start(take cfg, base.START_MS))
+    let address = option.unwrap(runner.fixture.status(place).addr)
+    let mut client = base.connect(w, address, b"session", code.describe(register))
+    let view_of = runner.client.query_entry(code.describe(progress), runner.slots())
+    let progress = result.unwrap(runner.client.subscribe(mut client, view_of, 0u64, 30000))
+    Serving(take place, take client, take progress, take script, held: take holding)
+}
+
+// Waits until the session shows `turns` finished, and returns the Store version that showed it.
+fn finished(mut s: Serving, turns: u64) -> u64 waits {
+    let mut seen = option.unwrap(result.unwrap(runner.client.current(s.client, s.progress, 0)))
+    while seen.value < turns {
+        seen = result.unwrap(runner.client.changed(mut s.client, s.progress, seen.version, 30000))
+    }
+    assert(seen.value == turns)
+    seen.version
+}
+
+fn prompt(mut s: Serving, turn: u64) waits {
+    let (
+        answer,
+        _,
+    ) = base.call(
+        mut s.client,
+        runner.client.transact_entry(code.describe(submit)),
+        Prompt(session: 0, turn, text: content(turn, PROMPT)),
+    )
+    if let Error(why) = answer {
+        fail("turn \(turn) was refused: \(why)")
+    }
+}
+
+fn counters(w: base.World, out: Stdout, label: String) -> Result[(), WriteError] waits {
+    let wrote = base.field(w, "io", "write_bytes: ")
+    let read = base.field(w, "io", "read_bytes: ")
+    let asked = base.field(w, "io", "rchar: ")
+    let resident = base.field(w, "status", "VmHWM:")
+    stdout.write(
+        out, "\(label) write_bytes=\(wrote) read_bytes=\(read) rchar=\(asked) resident_kib=\(resident)\n",
+    )
+}
+
+pub fn run(w: base.World, out: Stdout, turns: u64, began: u64) -> Result[(), WriteError] waits {
+    stdout.write(out, "BEGAN \(began)\n")?
+    let mut s = serve(w, out, Some(turns))
+    stdout.write(out, "SERVED \(host.mono_ns(w.clock))\n")?
+    counters(w, out, "OPENED")?
+    let mut version = finished(mut s, 0)
+    stdout.write(out, "FIRST \(version)\n")?
+    for turn in 0u64 .. turns {
+        prompt(mut s, turn)
+        version = finished(mut s, turn + 1)
+        stdout.write(out, "ACK \(turn) \(version) \(host.mono_ns(w.clock))\n")?
+    }
+    counters(w, out, "WROTE")?
+    prompt(mut s, turns)
+    result.unwrap(channel.receive(s.held))
+    stdout.write(out, "DURABLE \(turns) \(version)\n")?
+    // Killed here, with the model holding turn `turns`.
+    let _ = channel.receive(s.held)
+    Ok(())
+}
+
+pub fn recover(w: base.World, out: Stdout, turns: u64, began: u64) -> Result[(), WriteError] waits {
+    stdout.write(out, "BEGAN \(began)\n")?
+    let mut s = serve(w, out, None)
+    stdout.write(out, "SERVED \(host.mono_ns(w.clock))\n")?
+    counters(w, out, "REOPENED")?
+    let version = finished(mut s, turns + 1)
+    stdout.write(out, "ACK \(turns) \(version) \(host.mono_ns(w.clock))\n")?
+    counters(w, out, "RECOVERED")?
+    let Serving(place: take place, client: take client, ..) = take s
+    runner.client.close(take client)
+    let Ok(Stopped(_)) = runner.fixture.end(take place, 30000) else {
+        fail("the Place did not stop in order")
+    }
+    stdout.write(out, "STOPPED\n")
+}
+
+type Seen {
+    calls: Map[(u64, u8), (Bytes, u64)],
+    replies: Map[(u64, u8), u64],
+    acks: Map[u64, u64],
+}
+
+fn number(text: String) -> u64 {
+    result.unwrap(int.parse_uint(text, 10))
+}
+
+fn count_of(held: Option[View[u64]]) -> u64 {
+    match held {
+        Some(n) => n,
+        None => 0,
+    }
+}
+
+fn read_log(d: Dir, name: String, mut seen: Seen) waits {
+    let mut text = string.new()
+    result.unwrap(std.file.read_string(d, mut text, name))
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        let mut words: List[String] = list.new()
+        let mut from = 0u64
+        while let Some((word, after)) = string.next_split(line, from, " ") {
+            list.push(mut words, string.from(word))
+            from = after
+        }
+        if words[0] == "CALL" {
+            let call = (number(words[1]), (int.narrow(number(words[2])) : u8))
+            let key: Bytes = clone(string.as_bytes(words[3]))
+            let times = match map.get(seen.calls, call) {
+                Some(before) => {
+                    if before.0 != key {
+                        fail("turn \(call.0) was sent again under another key")
+                    }
+                    before.1 + 1
+                },
+                None => 1u64,
+            }
+            map.insert(mut seen.calls, call, (take key, times))
+        } else if words[0] == "REPLY" {
+            let call = (number(words[1]), (int.narrow(number(words[2])) : u8))
+            let times = count_of(map.get(seen.replies, call)) + 1
+            map.insert(mut seen.replies, call, times)
+        } else if words[0] == "ACK" {
+            let turn = number(words[1])
+            let times = count_of(map.get(seen.acks, turn)) + 1
+            map.insert(mut seen.acks, turn, times)
+        }
+    }
+}
+
+pub fn verify(
+    w: base.World,
+    logs: Dir,
+    out: Stdout,
+    turns: u64,
+    first: String,
+    second: String,
+) -> Result[(), WriteError] waits {
+    let mut seen = Seen(calls: map.new(), replies: map.new(), acks: map.new())
+    read_log(logs, first, mut seen)
+    if map.len(seen.acks) != turns || map.len(seen.replies) != turns * 3 {
+        fail("the first process did not finish \(turns) turns")
+    }
+    read_log(logs, second, mut seen)
+    let total = turns + 1
+    if map.len(seen.acks) != total
+        || map.len(seen.calls) != total * 3
+        || map.len(seen.replies) != total * 3 {
+        fail("the two processes did not finish \(total) turns")
+    }
+    for turn in 0u64 .. total {
+        assert(option.unwrap(map.get(seen.acks, turn)) == 1)
+        for kind in [ASK, READ, ANSWER] {
+            // Only the request that was open at the kill may be sent twice.
+            let most = if turn == turns && kind == ASK {
+                2u64
+            } else {
+                1u64
+            }
+            if option.unwrap(map.get(seen.replies, (turn, kind))) != 1
+                || option.unwrap(map.get(seen.calls, (turn, kind))).1 != most {
+                fail("turn \(turn) kind \(kind) was not asked and answered once")
+            }
+        }
+    }
+    let opening = store.writer_opening(Directory, 268435456, store.default_settings())
+    let mut db = result.unwrap(store.open(w.tasks, w.dir, w.clock, w.random, opening))
+    let h = result.unwrap(store.bind_declaration(mut db, Migrate, schema))
+    let reader = result.unwrap(store.reader(db))
+    let snap = store.snapshot(db)
+    let mut rows = result.unwrap(store.scan(reader, snap, h.events, Unbounded, Unbounded))
+    for turn in 0u64 .. total {
+        for kind in [PROMPT, ASK, READ, ANSWER] {
+            let Some((at, text)) = result.unwrap(store.next(reader, mut rows)) else {
+                fail("the session ends at turn \(turn) kind \(kind)")
+            }
+            if at != (0u64, turn, kind) || text != content(turn, kind) {
+                fail("turn \(turn) kind \(kind) is missing or has other content")
+            }
+        }
+    }
+    if option.is_some(result.unwrap(store.next(reader, mut rows))) {
+        fail("the session has more than \(total) turns")
+    }
+    stdout.write(out, "VERIFIED turns=\(total) events=\(total * 4) calls=\(total * 3 + 1)\n")
+}

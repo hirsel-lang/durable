@@ -1,0 +1,47 @@
+// turns run N | turns recover N | turns verify N FIRST-LOG SECOND-LOG
+//
+// Each works on the Store in `store` below the working directory.
+
+pub fn main(
+    argv: Args,
+    root: Dir,
+    proc: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    telemetry: Telemetry,
+    out: Stdout,
+) -> Result[(), WriteError] waits {
+    let began = host.mono_ns(clock)
+    let phase = option.unwrap(args.get(argv, 1))
+    let count = result.unwrap(int.parse_uint(option.unwrap(args.get(argv, 2)), 10))
+    if phase == "run" {
+        result.unwrap(host.mkdir(root, "store"))
+    }
+    let w = base.World(
+        dir: result.unwrap(std.dir.narrow(root, "store")),
+        proc,
+        clock,
+        random,
+        tasks,
+        net,
+        telemetry,
+    )
+    match phase {
+        "run" => turns.run(w, out, count, began),
+        "recover" => {
+            stdout.write(out, "STORED \(base.stored_bytes(w.dir))\n")?
+            turns.recover(w, out, count, began)
+        },
+        "verify" => turns.verify(
+            w,
+            root,
+            out,
+            count,
+            option.unwrap(args.get(argv, 3)),
+            option.unwrap(args.get(argv, 4)),
+        ),
+        _ => fail("turns run | recover | verify"),
+    }
+}

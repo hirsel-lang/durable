@@ -1,0 +1,140 @@
+// A Place on disk, served over loopback, and what one process has read and written.
+
+pub type World: send {
+    dir: Dir,
+    proc: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    telemetry: Telemetry,
+}
+
+pub const CALL_MS: u32 = 30000u32
+
+pub const START_MS: u64 = 600000u64
+
+fn caller_of(credential: Bytes) -> store.Caller {
+    store.Caller(issuer: 9, subject: clone(credential))
+}
+
+pub fn binding[G](
+    _g: G,
+    offered: Bytes,
+) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal] {
+    let credential = runner.fixture.presented(offered)
+    if list.is_empty(credential) {
+        return Error(Rejected)
+    }
+    Ok(Named(runner.BoundCaller(origin: None, caller: caller_of(credential), expires_at_ms: None)))
+}
+
+pub fn config[G: send, H: shareable + inert + send, S: send](
+    w: World,
+    place: StaticFn[fn(mut runner.Registry[G, H]) -> Result[(), runner.RegisterError]],
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
+    wire: StaticFn[
+        fn(G, Bytes) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal] waits,
+    ],
+    take grants: runner.Grants[G, H, S],
+    take entries: runner.triggers.Entries,
+    sessions: u64,
+) -> runner.PlaceConfig[G, H, S, ()] {
+    let mut session = runner.wire_defaults(65536, std.http_origin.native_origin())
+    session.n_pool = 4194304
+    runner.PlaceConfig(
+        backing: runner.disk_backing(w.dir),
+        sizes: store.default_settings(),
+        selection: Reopen,
+        place,
+        n_place: 16777216,
+        schema,
+        session: take session,
+        max_sessions: sessions,
+        proxies: list.new(),
+        publisher_bytes: Some(8388608),
+        listen: Network(std.net.localhost(0u16)),
+        net: w.net,
+        tasks: w.tasks,
+        clock: w.clock,
+        random: w.random,
+        telemetry: w.telemetry,
+        stop: runner.Stop(lag_ms: 0, grace_ms: 2000),
+        wire: Some(runner.wire(wire, 4096, 65536)),
+        grants: Some(take grants),
+        triggers: Some(runner.TriggerConfig(
+            entries: take entries,
+            author: store.Caller(issuer: 0, subject: list.new()),
+        )),
+        idle: None,
+        http: None,
+        members: None,
+    )
+}
+
+pub fn connect[G: send, H: shareable + inert + send](
+    w: World,
+    address: Addr,
+    who: Bytes,
+    place: StaticFn[fn(mut runner.Registry[G, H]) -> Result[(), runner.RegisterError]],
+) -> runner.client.Client waits {
+    result
+        .unwrap(runner.client.client_at(
+        w.tasks,
+        runner.client.worker_cost(SocketWithProvider),
+        w.net,
+        w.clock,
+        w.random,
+        result.unwrap(runner.client.entry_keys(place)),
+        std.wsock.defaults(std.http_origin.native_origin()),
+        address,
+        b"127.0.0.1",
+        runner.credential.fixed(runner.fixture.token(who)),
+        None,
+        5000,
+    ))
+}
+
+/// The answer and the Store version it was committed at.
+pub fn call[A: codec, R: codec](
+    mut c: runner.client.Client,
+    e: runner.client.Callee[A, R],
+    take a: A,
+) -> (R, u64) waits {
+    match runner.client.call(mut c, e, take a, CALL_MS) {
+        Ok(runner.client.Replied(answer: Returned(take answer), version)) => (take answer, version),
+        _ => fail("a call to the Place had no answer"),
+    }
+}
+
+/// The number after `name: ` in a `/proc` file.
+pub fn field(w: World, file: String, name: String) -> u64 waits {
+    let mut text = string.new()
+    result.unwrap(std.file.read_string(w.proc, mut text, file))
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        if let Some(rest) = string.strip_prefix(line, name) {
+            let mut n = 0u64
+            for x in string.as_bytes(rest) {
+                if x >= 48 && x <= 57 {
+                    n = n * 10 + int.widen(x - 48)
+                }
+            }
+            return n
+        }
+    }
+    fail("\(file) has no \(name)")
+}
+
+/// Bytes of the files below `d`.
+pub fn stored_bytes(d: Dir) -> u64 waits {
+    let mut walk = std.dir.walk(d, None)
+    let mut total = 0u64
+    while let Some(entry) = result.unwrap(std.dir.next(mut walk)) {
+        if let File = entry.kind {
+            total += result.unwrap(std.dir.stat(d, entry.name)).size
+        }
+    }
+    total
+}

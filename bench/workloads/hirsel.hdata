@@ -1,0 +1,40 @@
+pkg_v1.Package(
+    name: "local/durable_workloads",
+    version: "1.0.0",
+    min_hirsel: "0.5.2",
+    description: Some(
+        "Whole workloads on a served Place: one long session of turns, and a leased job queue.",
+    ),
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main"), ("base.hirsel", "base"), ("turns.hirsel", "turns")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("store", Toolchain(package: "store", major: 1, authority: [])),
+        ("runner", Toolchain(package: "runner", major: 1, authority: [])),
+        (
+            "effect",
+            Path(
+                package: "hirsel.ai/effect",
+                major: 1,
+                path: "../../effect",
+                authority: [Dir, Net, Clock, Random, Stderr, Process, Tasks, Args, Secret, Cred],
+            ),
+        ),
+    ],
+    build: Some(Build(root_limit: Some(1073741824))),
+    program: Some(Program(
+        module: Some("main"),
+        grants: Some([
+            Dir("."),
+            ReadOnlyDir("/proc/self"),
+            Clock,
+            Random,
+            Tasks,
+            Args,
+            Stdout,
+            Telemetry,
+            Net(Listen(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535)),
+            Net(Connect(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535)),
+        ]),
+    )),
+)
