@@ -66,7 +66,7 @@ fn law_id_token_policy_store_and_waiting_verifier_agree(
     let installed = store.run(
         mut db,
         None,
-        take install_args,
+        install_args,
         fn(mut tx, args) -> Result[(), auth.Error] {
             let p = auth.Provider(
                 issuer: ISS,
@@ -116,7 +116,7 @@ fn law_id_token_policy_store_and_waiting_verifier_agree(
         let opened = store.run(
             mut db,
             None,
-            take open_args,
+            open_args,
             fn(mut tx, args) -> Result[auth.OidcRequest, auth.Error] {
                 auth.begin_oidc(mut tx, args.0, ISS, args.1, 60000)
             },
@@ -136,7 +136,7 @@ fn law_id_token_policy_store_and_waiting_verifier_agree(
         let checked = store.run(
             mut db,
             None,
-            take finish_args,
+            finish_args,
             fn(mut tx, args) -> Result[auth.Identity, auth.Error] {
                 auth.finish_oidc(mut tx, args.0, args.1, args.2, args.3, args.4)
             },
