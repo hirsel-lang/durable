@@ -588,10 +588,17 @@ fn delivery_case(
         )
         let ProducerHostRun(
             stop: take stop,
-            finished: take finished,
             run: take run,
-        ) = start_producer(dir, w.clock, w.random, tasks, w.net, outside, w.telemetry)
-        drop(take finished)
+        ) = start_producer(
+            dir,
+            w.clock,
+            w.random,
+            tasks,
+            w.net,
+            outside,
+            w.telemetry,
+            channel.sender(notes),
+        )
         faults.serve_round(
             w.clock,
             take stop,
@@ -600,6 +607,7 @@ fn delivery_case(
             take resume,
             ending,
             open != None,
+            round >= batches,
             mut asked,
             count_asked,
         )?

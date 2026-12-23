@@ -488,6 +488,7 @@ fn serve_errands(
         take resume,
         ending,
         owed,
+        false,
         mut asked,
         count_asked,
     )?

@@ -691,6 +691,7 @@ fn run_course(
             take resume,
             ending,
             settled < list.len(want.sent),
+            round >= batches,
             mut want,
             absorb,
         )?

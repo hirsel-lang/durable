@@ -4,7 +4,7 @@ type AttemptLink: send {
     net: Net,
     clock: Clock,
     tasks: Tasks,
-    finished: Sender[bool]
+    finished: Sender[faults.Note]
 }
 
 fn worker_mint(
@@ -25,7 +25,6 @@ fn worker_mint(
 
 type ProducerHostRun {
     stop: Sender[()],
-    finished: Receiver[bool],
     run: Task[Result[runner.Ended, runner.StartError]]
 }
 
@@ -37,8 +36,8 @@ fn start_producer(
     n: Net,
     outside: Net,
     trace_sink: Telemetry,
+    take finished: Sender[faults.Note],
 ) -> ProducerHostRun waits {
-    let (finished, seen): (Sender[bool], Receiver[bool]) = channel.new(2)
     let auth = runner.Mint(
         seed: AttemptLink(net: outside, clock: c, tasks, finished: take finished),
         mint: worker_mint,
@@ -88,7 +87,7 @@ fn start_producer(
         members: None,
     )
     let faults.Server(stop: take stop, head: take run, ..) = faults.start_place(take cfg)
-    ProducerHostRun(stop: take stop, finished: take seen, run: take run)
+    ProducerHostRun(stop: take stop, run: take run)
 }
 
 type HeldReply: send {
@@ -215,12 +214,9 @@ fn worker_recovery(
             HeldReply(port: take port, seen: take notify, reply: take receive_reply),
             serve_reply,
         )
-        let producer_host = start_producer(dir, c, r, tasks, n, net, trace_sink)
-        let ProducerHostRun(
-            stop: take stop,
-            finished: take completed,
-            run: take run,
-        ) = take producer_host
+        let (finished, completed): (Sender[faults.Note], Receiver[faults.Note]) = channel.new(2)
+        let producer_host = start_producer(dir, c, r, tasks, n, net, trace_sink, take finished)
+        let ProducerHostRun(stop: take stop, run: take run) = take producer_host
         if !request_at(
             c,
             arrived,
@@ -292,7 +288,9 @@ fn worker_recovery(
             let mut bytes_out = string.into_bytes(take response)
             list.append(mut bytes_out, body)
             result.unwrap(channel.send(reply, take bytes_out))
-            faults.require(result.unwrap(channel.receive(completed)), "recorded worker fold failed")
+            let Ok(Ran(true)) = channel.receive(completed) else {
+                fail("recorded worker fold failed")
+            }
             result.unwrap(channel.send(stop, ()))
             let Ok(Ok(Stopped(_))) = task.join(take run) else {
                 fail("the producer did not stop in order")

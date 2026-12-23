@@ -259,6 +259,9 @@ pub fn hang_up(outside: Net) waits {
 // Runs one producer until it goes quiet or a request asks for a cut, then ends
 // it as the case says. `owed` allows the first request time to arrive. Dropping
 // `resume` lets a cut that comes after the end answer instead of waiting.
+// `settles` ends the round only after an answered worker reports its end, so its
+// answer is committed; otherwise the end may fall between the two. A worker that
+// ends without a request leaves the first request its time.
 pub fn serve_round[W](
     clock: Clock,
     take stop: Sender[()],
@@ -267,11 +270,13 @@ pub fn serve_round[W](
     take resume: Sender[()],
     ending: Ending,
     owed: bool,
+    settles: bool,
     mut want: W,
     absorb: fn(mut W, Note) -> Result[(), String],
 ) -> Result[(), String] waits {
     let mut head = take run
     let mut cut = false
+    let mut asked = false
     let mut quiet_ms = if owed {
         1000u64
     } else {
@@ -282,9 +287,14 @@ pub fn serve_round[W](
         let Ok(take note) = channel.receive_until(seen, At(clock, bound)) else {
             break
         }
-        quiet_ms = 25
+        quiet_ms = match note {
+            Asked => 10000,
+            Replied if settles => 10000,
+            Ran(_) if !asked => quiet_ms,
+            _ => 25,
+        }
         if let Asked = note {
-            quiet_ms = 10000
+            asked = true
         }
         if let Killed = note {
             cut = true

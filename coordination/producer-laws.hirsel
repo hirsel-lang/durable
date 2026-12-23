@@ -74,7 +74,7 @@ fn worker(g: Seed, _caller: runner.Caller, take job: delivery.Job) -> Result[(),
         Ok(()) => true,
         Error(_) => false
     }
-    let _ = channel.send(g.link.finished, ok)
+    let _ = channel.send(g.link.finished, Ran(ok))
     Ok(())
 }
 
