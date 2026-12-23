@@ -88,7 +88,8 @@ cd "$(mktemp -d)"
 ```
 
 `drive` takes `workloads` from its own directory, so name it by a path. It starts the Place, kills it
-with SIGKILL when its work is done, reopens the Store and prints what the check found. What the first
+with SIGKILL when its work is done, reopens the Store and prints the answer that passed the check,
+which is the same on every run. Every figure of the run is one line of JSON on stderr. What the first
 process printed stays in `first`, and what the second printed in `second`. By hand, the steps are
 `workloads WORKLOAD run CASE`, `recover CASE` and `verify CASE first second`.
 

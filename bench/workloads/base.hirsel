@@ -174,6 +174,54 @@ pub fn counters(w: World, out: Stdout, label: String) -> Result[(), WriteError] 
     )
 }
 
+/// Prints the checked answer, and as one line of JSON on `err` every figure of the run: the lines
+/// `NAME key=value …` of both logs, and `own`.
+pub fn finish(
+    logs: Dir,
+    out: Stdout,
+    err: Stderr,
+    answer: String,
+    first: String,
+    second: String,
+    own: List[String],
+) -> Result[(), WriteError] waits {
+    let mut json = string.from(
+        "hirsel-perf {\"helpers\":[\"workloads\"],\"cache_hit\":false,\"prior_ops\":0",
+    )
+    for name in [string.from(first), string.from(second)] {
+        let mut text = string.new()
+        result.unwrap(std.file.read_string(logs, mut text, name))
+        let mut at = 0u64
+        while let Some((line, next)) = string.next_line(text, at) {
+            at = next
+            figures(mut json, line)
+        }
+    }
+    for line in own {
+        figures(mut json, line)
+    }
+    stdout.write(out, "VERIFIED \(answer)\n")?
+    stderr.write(err, "\(json)}\n")
+}
+
+fn figures(mut json: String, line: String) {
+    let words = words(line)
+    if list.len(words) < 2 || !string.contains(words[1], "=") {
+        return
+    }
+    string.push(mut json, ",\"\(words[0])\":{")
+    for i in 1u64 .. list.len(words) {
+        let Some((key, value)) = std.string.split_once(words[i], "=") else {
+            fail("a figure of \(words[0]) has no value")
+        }
+        if i > 1 {
+            string.push(mut json, ",")
+        }
+        string.push(mut json, "\"\(key)\":\(number(value))")
+    }
+    string.push(mut json, "}")
+}
+
 pub fn number(text: String) -> u64 {
     result.unwrap(int.parse_uint(text, 10))
 }

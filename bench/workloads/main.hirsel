@@ -14,6 +14,7 @@ pub fn main(
     telemetry: Telemetry,
     input: Stdin,
     out: Stdout,
+    err: Stderr,
 ) -> Result[(), WriteError] waits {
     let began = host.mono_ns(clock)
     let phase = option.unwrap(args.get(argv, 1))
@@ -31,7 +32,7 @@ pub fn main(
         telemetry,
     )
     if phase == "recover" {
-        stdout.write(out, "STORED \(base.stored_bytes(w.dir))\n")?
+        stdout.write(out, "STORED bytes=\(base.stored_bytes(w.dir))\n")?
     }
     match (option.unwrap(args.get(argv, 0)), phase) {
         ("turns", "run") => turns.run(w, out, base.number(case), began)?,
@@ -43,6 +44,7 @@ pub fn main(
             w,
             root,
             out,
+            err,
             base.number(case),
             option.unwrap(args.get(argv, 3)),
             option.unwrap(args.get(argv, 4)),
@@ -55,6 +57,7 @@ pub fn main(
         ) => runs.verify(
             root,
             out,
+            err,
             base.number(case),
             option.unwrap(args.get(argv, 3)),
             option.unwrap(args.get(argv, 4)),
@@ -69,6 +72,7 @@ pub fn main(
             w,
             root,
             out,
+            err,
             case,
             option.unwrap(args.get(argv, 3)),
             option.unwrap(args.get(argv, 4)),

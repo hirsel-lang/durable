@@ -277,6 +277,7 @@ pub fn recover(w: base.World, out: Stdout, items: u64, began: u64) -> Result[(),
 pub fn verify(
     logs: Dir,
     out: Stdout,
+    err: Stderr,
     items: u64,
     first: String,
     second: String,
@@ -357,7 +358,6 @@ pub fn verify(
             partial += 1
         }
     }
-    stdout.write(
-        out, "VERIFIED results=\(total) runs=\(RUNS) snapshots=\(list.len(snapshots)) partial=\(partial)\n",
-    )
+    let read = "SNAPSHOTS count=\(list.len(snapshots)) partial=\(partial)"
+    base.finish(logs, out, err, "results=\(total) runs=\(RUNS)", first, second, [read])
 }

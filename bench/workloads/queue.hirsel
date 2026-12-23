@@ -510,7 +510,7 @@ pub fn run(w: base.World, input: Stdin, out: Stdout, name: String) waits {
     }
     result.unwrap(base.counters(w, out, "WROTE"))
     let (_, last) = base.call(mut c, all, ())
-    say(out, "COMMITS \(last - first)")
+    say(out, "COMMITS count=\(last - first)")
     say(out, "DURABLE \(name)")
     // Killed here. Every client has ended.
     let _ = host.wait_until(w.clock, host.mono_ns(w.clock) + 3600 * SECOND)
@@ -566,7 +566,6 @@ type History {
 
 type Log {
     start: u64,
-    commits: u64,
     kills: u64,
     jobs: List[History],
 }
@@ -581,7 +580,7 @@ fn lease_at(h: History, worker: u64, fence: u64) -> u64 {
 }
 
 fn read_clients(d: Dir, name: String) -> Log waits {
-    let mut log = Log(start: 0, commits: 0, kills: 0, jobs: list.new())
+    let mut log = Log(start: 0, kills: 0, jobs: list.new())
     for _ in 0u64 .. JOBS + 1 {
         list.push(mut log.jobs, History(added: 0, late: 0, leases: list.new()))
     }
@@ -598,9 +597,6 @@ fn read_clients(d: Dir, name: String) -> Log waits {
         match words[0] {
             "START" => {
                 log.start = of[1]
-            },
-            "COMMITS" => {
-                log.commits = of[1]
             },
             "KILL" => {
                 log.kills += 1
@@ -786,6 +782,7 @@ pub fn verify(
     w: base.World,
     logs: Dir,
     out: Stdout,
+    err: Stderr,
     name: String,
     first: String,
     second: String,
@@ -826,19 +823,20 @@ pub fn verify(
     if option.is_some(result.unwrap(runner.triggers.next_scanned(reader, mut rest))) {
         fail("the queue still has an item")
     }
-    say(
-        out, "VERIFIED \(name) jobs=\(JOBS) commits=\(log.commits) renewals=\(t.renewals) lost=\(t.lost)",
-    )
-    say(out, "RATE jobs_per_s=\(t.in_time * SECOND / ((JOBS - WARM) * PERIOD_NS))")
+    let mut own: List[
+        String,
+    ] = [
+        "RATE jobs_per_s=\(t.in_time * SECOND / ((JOBS - WARM) * PERIOD_NS))", "LEASES renewals=\(t.renewals) lost=\(t.lost)",
+    ]
     if arm == KilledWorker {
-        say(out, "KILLED kills=\(log.kills) held=\(t.hits) unseen=\(t.unseen)")
+        list.push(mut own, "KILLED kills=\(log.kills) held=\(t.hits) unseen=\(t.unseen)")
     } else if t.last_first > due(log.start, JOBS) + SECOND {
-        say(out, "OVERLOADED")
+        list.push(mut own, "OVERLOADED late_ns=\(t.last_first - due(log.start, JOBS))")
     } else {
         list.sort_ordered(mut t.waits)
         let waits = view t.waits
-        say(
-            out, "WAIT p50_ns=\(rank(waits, 50)) p95_ns=\(rank(waits, 95)) p99_ns=\(rank(waits, 99)) max_ns=\(rank(waits, 100))",
+        list.push(
+            mut own, "WAIT p50_ns=\(rank(waits, 50)) p95_ns=\(rank(waits, 95)) p99_ns=\(rank(waits, 99)) max_ns=\(rank(waits, 100))",
         )
     }
     list.sort_ordered(mut t.handovers)
@@ -849,8 +847,10 @@ pub fn verify(
         } else {
             ""
         }
-        say(
-            out, "HANDOVER count=\(count) median_ms=\(rank(t.handovers, 50))\(tail) max_ms=\(rank(t.handovers, 100))",
+        list.push(
+            mut own, "HANDOVER count=\(count) median_ms=\(rank(t.handovers, 50))\(tail) max_ms=\(rank(t.handovers, 100))",
         )
     }
+    let answer = "\(name) jobs=\(JOBS) kills=\(log.kills)"
+    result.unwrap(base.finish(logs, out, err, answer, first, second, own))
 }
