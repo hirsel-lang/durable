@@ -87,7 +87,8 @@ type Sighting: send {
 }
 
 type FarSide: send {
-    seen: Map[u64, Sighting]
+    seen: Map[u64, Sighting],
+    order: List[u64]
 }
 
 fn errand_format() -> std.json.Format[Errand] {
@@ -103,6 +104,7 @@ fn take_errand(
 ) -> (u64, Bytes) waits {
     let key = faults.request_key(head)
     let errand = result.unwrap(std.json.decode_typed(errand_format(), clone(body), 4096))
+    list.push(mut far.order, errand.number)
     let mut row = match map.remove(mut far.seen, errand.number) {
         Some(take known) => take known,
         None => Sighting(key: clone(key), asked: 0, ran: 0, answer: None),
@@ -230,6 +232,11 @@ fn errand_entries() -> runner.triggers.Entries {
     result.unwrap(effect.allow(mut allowed, errand_op(Never)))
     result.unwrap(effect.allow(mut allowed, errand_op(Closed)))
     result.unwrap(effect.allow(mut allowed, errand_op(Hour)))
+    result
+        .unwrap(effect.allow(
+        mut allowed,
+        result.unwrap(effect.operation(code.describe(repeat_read))),
+    ))
     take allowed
 }
 
@@ -252,6 +259,7 @@ fn errand_register(
     )?
     runner.granted(mut reg, code.describe(never_again), 131072, runner.DEFAULT_STEPS)?
     runner.granted(mut reg, code.describe(already_closed), 131072, runner.DEFAULT_STEPS)?
+    runner.granted(mut reg, code.describe(repeat_read), 131072, runner.DEFAULT_STEPS)?
     runner.granted(mut reg, code.describe(within_hour), 131072, runner.DEFAULT_STEPS)
 }
 
@@ -430,14 +438,72 @@ fn count_asked(mut asked: u64, note: faults.Note) -> Result[(), String] {
     Ok(())
 }
 
+type PeerHistory: send {
+    far: FarSide,
+    line: faults.PeerLine,
+    asked: u64
+}
+
+fn fresh_peer() -> PeerHistory {
+    PeerHistory(
+        far: FarSide(seen: map.new(), order: list.new()),
+        line: faults.PeerLine(turn: 0, late: None),
+        asked: 0,
+    )
+}
+
+fn serve_errands(
+    w: faults.World,
+    dir: Dir,
+    tasks: Tasks,
+    take history: PeerHistory,
+    faults_to_apply: List[faults.PeerFault],
+    ending: faults.Ending,
+    owed: bool,
+) -> Result[PeerHistory, String] waits {
+    let (notes, seen): (Sender[faults.Note], Receiver[faults.Note]) = channel.new(4096)
+    let PeerHistory(far: take far, line: take line, asked: previous) = take history
+    let mut asked = previous
+    let (outside, port) = provide.net(bytes 65536)
+    let (resume, resumed): (Sender[()], Receiver[()]) = channel.new(1)
+    let peer = task.spawn(
+        tasks,
+        bytes 4194304,
+        faults.FaultPeer(
+            port: take port,
+            notes: channel.sender(notes),
+            resume: take resumed,
+            faults: clone(faults_to_apply),
+            line: take line,
+            state: take far,
+        ),
+        far_side,
+    )
+    let faults.Server(stop: take stop, head: take run, ..) = start_errands(w, dir, tasks, outside)
+    faults.serve_round(
+        w.clock,
+        take stop,
+        take run,
+        seen,
+        take resume,
+        ending,
+        owed,
+        mut asked,
+        count_asked,
+    )?
+    faults.hang_up(outside)
+    let faults.PeerEnd(line: take next, state: take after) = faults.joined(task.join(take peer))
+    while let Ok(take note) = channel.try_receive(seen) {
+        count_asked(mut asked, note)?
+    }
+    Ok(PeerHistory(far: take after, line: take next, asked))
+}
+
 fn effect_case(take input: std.prop.Case[EffectCase, faults.World]) -> Result[(), String] waits {
     let w = input.context
     let tasks = input.tasks
-    let (notes, seen): (Sender[faults.Note], Receiver[faults.Note]) = channel.new(4096)
-    let mut far = FarSide(seen: map.new())
-    let mut line = faults.PeerLine(turn: 0, late: None)
+    let mut history = fresh_peer()
     let mut sent: List[Emitted] = list.new()
-    let mut asked = 0u64
     let mut image = std.sim.fs.new()
     let mut round = 0u64
     let batches = list.len(input.value.batches)
@@ -450,7 +516,7 @@ fn effect_case(take input: std.prop.Case[EffectCase, faults.World]) -> Result[()
         }
         let mut db = result.unwrap(store.open(tasks, dir, w.clock, w.random, faults.settings()))
         let h = result.unwrap(store.bind_declaration(mut db, mode, schema))
-        let found = audit_effects(db, h, sent, far, round < batches)?
+        let found = audit_effects(db, h, sent, history.far, round < batches)?
         let mut owed = found.open
         if !list.is_empty(found.parked) {
             owed = true
@@ -483,52 +549,15 @@ fn effect_case(take input: std.prop.Case[EffectCase, faults.World]) -> Result[()
             break
         }
         if round > batches + 40 {
-            return Error("errands are still open after \(asked) requests")
+            return Error("errands are still open after \(history.asked) requests")
         }
         let ending: faults.Ending = if round < batches {
             clone(input.value.batches[round].ending)
         } else {
             Stop
         }
-        let (outside, port) = provide.net(bytes 65536)
-        let (resume, resumed): (Sender[()], Receiver[()]) = channel.new(1)
-        let peer = task.spawn(
-            tasks,
-            bytes 4194304,
-            faults.FaultPeer(
-                port: take port,
-                notes: channel.sender(notes),
-                resume: take resumed,
-                faults: clone(input.value.faults),
-                line: take line,
-                state: take far,
-            ),
-            far_side,
-        )
-        let faults.Server(
-            stop: take stop,
-            head: take run,
-            ..,
-        ) = start_errands(w, dir, tasks, outside)
-        faults.serve_round(
-            w.clock,
-            take stop,
-            take run,
-            seen,
-            take resume,
-            ending,
-            true,
-            mut asked,
-            count_asked,
-        )?
+        history = serve_errands(w, dir, tasks, take history, input.value.faults, ending, true)?
         drop(take dir)
-        faults.hang_up(outside)
-        let faults.PeerEnd(line: take next, state: take after) = faults.joined(task.join(take peer))
-        while let Ok(take note) = channel.try_receive(seen) {
-            count_asked(mut asked, note)?
-        }
-        line = take next
-        far = take after
         image = faults.end_disk(take mount, ending, input.world_seed + round)
         round += 1
     }

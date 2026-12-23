@@ -117,3 +117,29 @@ pub fn send(
         }
     }
 }
+
+/// Only for repeatable operations. Pass the original command and policy from
+/// the durable intent, and a freshly authorized proposal from the same scope.
+/// None disables resends in effect.deliver. It does not guard a first send.
+pub fn retry_horizon(
+    recorded: Command,
+    recorded_ms: Option[u64],
+    proposed: Command,
+    current_ms: Option[u64],
+    authorized: bool,
+) -> Option[u64] {
+    let Some(original) = recorded_ms else {
+        return None
+    }
+    let Some(current) = current_ms else {
+        return None
+    }
+    if !authorized || recorded.to != proposed.to || recorded.body != proposed.body {
+        return None
+    }
+    let horizon = order.min(original, current)
+    if horizon == 0 {
+        return None
+    }
+    Some(horizon)
+}

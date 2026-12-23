@@ -1,0 +1,135 @@
+type ReadIntent: codec {
+    number: u64,
+    request: place.Command,
+    repeat_ms: Option[u64]
+}
+
+fn read_request(number: u64, value: u64, take to: place.PlaceRef) -> place.Command {
+    result.unwrap(place.command(take to, errand_format(), Errand(number, value)))
+}
+
+fn repeat_read(
+    g: ErrandGrant,
+    _caller: runner.Caller,
+    take read: ReadIntent,
+) -> Result[place.Ack, Capacity] waits {
+    let ReadIntent(number, request: take request, repeat_ms) = take read
+    if runner.triggers.is_first_attempt(runner.trigger_attempt(g.context)) {
+        return run_errand(g, take request, None)
+    }
+    let mut route = far_place()
+    if number == 4 {
+        route.operation = "other"
+    }
+    let proposal = read_request(
+        number,
+        if number == 3 {
+            8
+        } else {
+            7
+        },
+        take route,
+    )
+    let current: Option[u64] = if number == 1 {
+        None
+    } else {
+        Some(7200000)
+    }
+    let allowed = place.retry_horizon(request, repeat_ms, proposal, current, number != 2)
+    run_errand(g, take request, allowed)
+}
+
+fn issue_reads(
+    mut tx: store.Tx,
+    h: Tables,
+) -> Result[List[runner.triggers.Id], runner.triggers.Error] {
+    let op = result.unwrap(effect.operation(code.describe(repeat_read)))
+    let mut ids: List[runner.triggers.Id] = list.new()
+    for number in 0u64 .. 6 {
+        let read = ReadIntent(
+            number,
+            request: read_request(number, 7, far_place()),
+            repeat_ms: if number == 0 {
+                None
+            } else {
+                Some(3600000)
+            },
+        )
+        list.push(mut ids, effect.emit(mut tx, h.steps, errand_entries(), op, read)?)
+    }
+    Ok(take ids)
+}
+
+@test
+fn read_retry_after_lost_reply(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let w = faults.World(clock: c, random: r, net: n, telemetry: trace_sink)
+    let (dir, disk) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 262144, bytes 33554432)
+    let mut db = result.unwrap(store.open(tasks, dir, c, r, faults.settings()))
+    let h = result.unwrap(store.bind_declaration(mut db, Migrate, schema))
+    let issued = store.run(mut db, None, h, issue_reads)
+    let ids = faults.committed(mut db, take issued)
+    result.unwrap(store.close(take db))
+    let lost: List[
+        faults.PeerFault,
+    ] = [LoseReply, LoseReply, LoseReply, LoseReply, LoseReply, LoseReply]
+    let history = result.unwrap(serve_errands(w, dir, tasks, fresh_peer(), lost, Stop, true))
+    drop(take dir)
+    let image = faults.end_disk(take disk, PowerCut, 759)
+    let (root, mount) = std.sim.fs.mount(tasks, c, take image, 262144, bytes 33554432)
+    let mut reopened = result.unwrap(store.open(tasks, root, c, r, faults.settings()))
+    let bound = result.unwrap(store.bind_declaration(mut reopened, Open, schema))
+    for i in 0u64 .. 6 {
+        let sight = option.unwrap(map.get(history.far.seen, i))
+        assert(sight.asked == 1 && sight.ran == 1)
+        let Parked(
+            InDoubt(..),
+        ) = result
+            .unwrap(effect.status(
+            result.unwrap(store.reader(reopened)),
+            store.snapshot(reopened),
+            bound.triggers,
+            ids[i],
+        )) else {
+            fail("an unanswered request was not parked")
+        }
+    }
+    let released = store.run(mut reopened, None, (bound, clone(ids)), release_all)
+    faults.committed(mut reopened, take released)
+    result.unwrap(store.close(take reopened))
+    let after = result.unwrap(serve_errands(w, root, tasks, take history, list.new(), Stop, true))
+    let mut db2 = result.unwrap(store.open(tasks, root, c, r, faults.settings()))
+    let h2 = result.unwrap(store.bind_declaration(mut db2, Open, schema))
+    for i in 0u64 .. 6 {
+        let sight = option.unwrap(map.get(after.far.seen, i))
+        let status = result
+            .unwrap(effect.status(
+            result.unwrap(store.reader(db2)),
+            store.snapshot(db2),
+            h2.triggers,
+            ids[i],
+        ))
+        if i == 5 {
+            assert(sight.asked == 2 && sight.ran == 1)
+            let Finished(Returned(raw)) = status else {
+                fail("repeatable read was not recovered")
+            }
+            let ack: place.Ack = result.unwrap(std.codec.decode(std.codec.of(), raw))
+            assert(ack.status == 200 && ack.body == b"507")
+        } else {
+            assert(sight.asked == 1 && sight.ran == 1)
+            let Parked(InDoubt(..)) = status else {
+                fail("an ineligible read lost its unknown outcome")
+            }
+        }
+    }
+    result.unwrap(store.close(take db2))
+    drop(take root)
+    let _ = result.unwrap(task.join(take mount))
+    Ok(())
+}
