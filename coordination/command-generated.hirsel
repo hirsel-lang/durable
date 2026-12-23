@@ -100,13 +100,11 @@ fn answered(req: command.Request, take answer: command.Answer) -> Bytes {
     let reply = command.Reply(request: clone(req), answer: take answer)
     let packed: command.Wire = result.unwrap(command.packet(reply))
     let mut text = string.new()
-    let mut scratch: Bytes = list.new()
     result
         .unwrap(std.json.push_typed(
         mut text,
         (result.unwrap(std.json.typed()) : std.json.Format[command.Wire]),
         packed,
-        mut scratch,
     ))
     string.into_bytes(take text)
 }

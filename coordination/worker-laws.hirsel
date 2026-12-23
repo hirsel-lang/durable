@@ -270,13 +270,11 @@ fn worker_recovery(
             let _ = task.join(take active)
         } else {
             let mut text = string.new()
-            let mut scratch: Bytes = list.new()
             result
                 .unwrap(std.json.push_typed(
                 mut text,
                 (result.unwrap(std.json.typed()) : std.json.Format[delivery.Proof]),
                 verified,
-                mut scratch,
             ))
             let body = string.into_bytes(take text)
             let mut response = string.from(

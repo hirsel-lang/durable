@@ -423,14 +423,12 @@ fn post(
     op: delivery.Operation,
 ) -> Reply waits {
     let mut text = string.new()
-    let mut scratch: Bytes = list.new()
     let wire = delivery.Wire(operation: clone(op))
     result
         .unwrap(std.json.push_typed(
         mut text,
         (result.unwrap(std.json.typed()) : std.json.Format[delivery.Wire]),
         wire,
-        mut scratch,
     ))
     let Answer(
         status,
@@ -603,8 +601,7 @@ fn participant_persistence(
     let format: std.json.Format[delivery.Wire] = result.unwrap(std.json.typed())
     let input = delivery.Wire(operation: clone(prepare))
     let mut text = string.new()
-    let mut scratch: Bytes = list.new()
-    result.unwrap(std.json.push_typed(mut text, format, input, mut scratch))
+    result.unwrap(std.json.push_typed(mut text, format, input))
     let body = string.into_bytes(take text)
     let parsed = result.unwrap(std.json.decode_typed(format, (clone(body) : Bytes), 262144))
     faults.require(parsed.operation == prepare, "wire request changed in JSON")

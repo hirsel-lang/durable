@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/coordination",
-    version: "1.2.0",
+    version: "1.2.1",
     min_hirsel: "0.5.2",
     description: Some("Ordered commands, delivery, reservations, quotas, fanout, and rollups."),
     topics: Some(["durable", "coordination", "outbox", "quotas", "places"]),

@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/inbox",
-    version: "1.0.3",
+    version: "1.0.4",
     min_hirsel: "0.5.2",
     description: Some("Durable message delivery and deduplication for Hirsel Places."),
     topics: Some(["durable", "inbox", "deduplication", "messaging", "places"]),
