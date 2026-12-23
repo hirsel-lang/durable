@@ -57,6 +57,7 @@ pkg_v1.Package(
     tests: Some(Tests(
         sources: [
             ("laws.hirsel", "laws"),
+            ("intake-laws.hirsel", "laws"),
             ("receiver-laws.hirsel", "laws"),
             ("producer-laws.hirsel", "laws"),
             ("checkout-laws.hirsel", "laws"),

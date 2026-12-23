@@ -1,0 +1,146 @@
+type Intake: shareable + send {
+    files: store.Blobs[u64],
+    jobs: store.Table[u64, store.BlobInfo]
+}
+
+fn intake_schema(mut d: store.Declare) -> Result[Intake, store.Error] {
+    let files = store.declare_blobs(
+        mut d,
+        "files",
+        std.codec.key_u64(),
+        store.BlobLimits(chunk: 4, max: 6),
+    )?
+    let jobs: store.TableDecl[u64, store.BlobInfo] = store.declare_table(mut d, "jobs")?
+    Ok(Intake(files: take files, jobs: store.finish(mut d, take jobs)?))
+}
+
+fn intake_stage(mut tx: store.Tx, h: Intake) -> Result[List[store.BlobInfo], store.Error] {
+    let mut staged: List[store.BlobInfo] = list.new()
+    for data in [b"fail", b"live", b"stop", b"over", b"lost"] {
+        let u = store.blob_begin(mut tx, h.files)?
+        list.push(mut staged, store.blob_append(mut tx, h.files, u, data)?)
+    }
+    Ok(take staged)
+}
+
+fn intake_publish(mut tx: store.Tx, env: (Intake, u64, store.BlobInfo)) -> Result[(), store.Error] {
+    let u = store.BlobUpload(id: env.2.upload)
+    let info = store.blob_attach(mut tx, env.0.files, env.1, u)?
+    store.put(mut tx, env.0.jobs, env.1, info)?
+    if env.1 == 0 {
+        return Error(MigrationFault)
+    }
+    Ok(())
+}
+
+fn intake_cancel(mut tx: store.Tx, env: (Intake, store.BlobInfo)) -> Result[(), store.Error] {
+    assert(store.blob_abort(mut tx, env.0.files, store.BlobUpload(id: env.1.upload))?)
+    Ok(())
+}
+
+fn intake_overflow(
+    mut tx: store.Tx,
+    env: (Intake, store.BlobInfo),
+) -> Result[store.BlobInfo, store.Error] {
+    store.blob_append(mut tx, env.0.files, store.BlobUpload(id: env.1.upload), b"+++")
+}
+
+fn intake_clean(mut tx: store.Tx, h: Intake) -> Result[u64, store.Error] {
+    store.blob_sweep(mut tx, h.files, 18446744073709551615, 2)
+}
+
+fn intake_retired(
+    mut tx: store.Tx,
+    env: (Intake, List[store.BlobInfo]),
+) -> Result[(), store.Error] {
+    for old in env.1 {
+        let u = store.BlobUpload(id: old.upload)
+        assert(option.is_none(store.blob_staged(tx, env.0.files, u)?))
+        assert(!store.blob_abort(mut tx, env.0.files, u)?)
+    }
+    Ok(())
+}
+
+fn intake_observe(
+    db: store.Db,
+    h: Intake,
+    s: store.Snapshot,
+    staged: List[store.BlobInfo],
+    published: bool,
+    cleaned: bool,
+) waits {
+    let reader = result.unwrap(store.reader(db))
+    for k in 0u64 .. list.len(staged) {
+        let job = result.unwrap(store.get(reader, s, h.jobs, k))
+        let file = result.unwrap(store.blob_info(reader, s, h.files, k))
+        assert(job == file)
+        if published && k == 1 {
+            assert(job == Some(clone(staged[1])))
+            assert(
+                result.unwrap(store.blob_read(reader, s, h.files, option.unwrap(job), 0))
+                    == Some(b"live"),
+            )
+        } else {
+            assert(option.is_none(job))
+            if cleaned {
+                assert(option
+                    .is_none(result.unwrap(store.blob_read(reader, s, h.files, staged[k], 0))))
+            }
+        }
+    }
+}
+
+@test
+fn intake_power_cut(c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+    let (dir, mount) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 262144, bytes 33554432)
+    let mut db = result.unwrap(store.open(tasks, dir, c, r, faults.settings()))
+    let h = result.unwrap(store.bind_declaration(mut db, Migrate, intake_schema))
+    let stage = store.run(mut db, None, clone(h), intake_stage)
+    let staged = faults.committed(mut db, take stage)
+    let before = store.snapshot(db)
+    let Ok(
+        Aborted(store.Undone(value: MigrationFault, ..)),
+    ) = store.run(mut db, None, (clone(h), 0u64, clone(staged[0])), intake_publish) else {
+        fail("failed intake was not rolled back")
+    }
+    let publish = store.run(mut db, None, (clone(h), 1u64, clone(staged[1])), intake_publish)
+    faults.committed(mut db, take publish)
+    let cancel = store.run(mut db, None, (clone(h), clone(staged[2])), intake_cancel)
+    faults.committed(mut db, take cancel)
+    let Ok(
+        Aborted(store.Undone(value: Limit(Value), ..)),
+    ) = store.run(mut db, None, (clone(h), clone(staged[3])), intake_overflow) else {
+        fail("accepted a seventh byte")
+    }
+    intake_observe(db, h, before, staged, false, false)
+    drop(take before)
+    drop(take db)
+    drop(take dir)
+    let mut image = faults.end_disk(take mount, PowerCut, 751)
+    for round in 0u64 .. 3 {
+        let (root, disk) = std.sim.fs.mount(tasks, c, take image, 262144, bytes 33554432)
+        let mut next = result.unwrap(store.open(tasks, root, c, r, faults.settings()))
+        let bound = result.unwrap(store.bind_declaration(mut next, Open, intake_schema))
+        intake_observe(next, bound, store.snapshot(next), staged, true, round == 2)
+        if round == 2 {
+            let settled = store.run(mut next, None, (clone(bound), clone(staged)), intake_retired)
+            faults.committed(mut next, take settled)
+        } else {
+            loop {
+                let step = store.run(mut next, None, clone(bound), intake_clean)
+                let swept = faults.committed(mut next, take step)
+                if round == 0 || swept == 0 {
+                    break
+                }
+            }
+        }
+        drop(take next)
+        drop(take root)
+        if round == 2 {
+            let _ = result.unwrap(task.join(take disk))
+            break
+        }
+        image = faults.end_disk(take disk, PowerCut, 752 + round)
+    }
+    Ok(())
+}
