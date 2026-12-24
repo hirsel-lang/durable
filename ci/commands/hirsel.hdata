@@ -1,16 +1,20 @@
 pkg_v1.Package(
-    name: "local/@ROLE@",
+    name: "local/commands",
     version: "1.0.0",
     min_hirsel: "0.5.2",
     charge: ChargeV1,
-    sources: [("main.hirsel", "main"), ("shared.hirsel", "main")],
+    sources: [
+        ("producer.hirsel", "producer"),
+        ("receiver.hirsel", "receiver"),
+        ("shared.hirsel", "shared"),
+    ],
     dependencies: [
         (
             "coordination",
             Path(
                 package: "hirsel.ai/coordination",
                 major: 1,
-                path: "../coordination",
+                path: "../../coordination",
                 authority: [
                     Dir,
                     Net,
@@ -31,7 +35,7 @@ pkg_v1.Package(
             Path(
                 package: "hirsel.ai/effect",
                 major: 1,
-                path: "../effect",
+                path: "../../effect",
                 authority: [Dir, Net, Clock, Random, Stderr, Process, Tasks, Args, Secret, Cred],
             ),
         ),
@@ -40,7 +44,7 @@ pkg_v1.Package(
             Path(
                 package: "hirsel.ai/inbox",
                 major: 1,
-                path: "../inbox",
+                path: "../../inbox",
                 authority: [
                     Dir,
                     Net,
@@ -61,18 +65,5 @@ pkg_v1.Package(
         ("store", Toolchain(package: "store", major: 1, authority: [])),
         ("runner", Toolchain(package: "runner", major: 1, authority: [])),
     ],
-    program: Some(Program(
-        grants: Some([
-            Dir("."),
-            Clock,
-            Random,
-            Tasks,
-            Stdout,
-            Telemetry,
-            Net(Listen(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535)),
-            Net(Connect(cidr: "127.0.0.0/8", first_port: 1, last_port: 65535)),
-            Net(Resolve("localhost")),
-            Net(Tls("localhost 1-65535 Roots=sha256:@ROOTS@")),
-        ]),
-    )),
+    build: Some(Build(root_limit: Some(1342177280))),
 )

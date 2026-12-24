@@ -2,7 +2,9 @@
 fn served_trace(root: Dir) waits {
     let mut raw: Bytes = list.new()
     result.unwrap(std.file.read(root, mut raw, "observed"))
-    require(list.len(raw) == 8, "missing command observations")
+    if list.len(raw) != 8 {
+        fail("missing command observations")
+    }
     let mut observed: List[u64] = list.new()
     for byte in raw {
         list.push(mut observed, int.widen(byte))

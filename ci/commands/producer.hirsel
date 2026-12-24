@@ -14,7 +14,7 @@ fn schema(mut d: store.Declare) -> Result[Producer, store.Error] {
     Ok(Producer(
         commands: coordination.command.declare_tables(mut d, triggers)?,
         triggers: take triggers,
-        values: business(mut d)?,
+        values: shared.business(mut d)?,
         intents: store.finish(mut d, take intents)?,
     ))
 }
@@ -24,12 +24,12 @@ fn checked(
     h: Producer,
     ticket: coordination.command.Ticket,
 ) -> Result[(), store.Error] {
-    let last = value(tx, h.values, b"callbacks")?
+    let last = shared.value(tx, h.values, b"callbacks")?
     if last + 1 != ticket.number {
         return Error(MigrationFault)
     }
     store.put(mut tx, h.values, b"callbacks", ticket.number)?
-    if value(tx, h.values, b"fail")? == 1 {
+    if shared.value(tx, h.values, b"fail")? == 1 {
         return Error(MigrationFault)
     }
     Ok(())
@@ -59,10 +59,10 @@ fn noted(
         if reason != b"rejected" {
             return Error(MigrationFault)
         }
-        let count = value(tx, h.values, b"rejections")?
+        let count = shared.value(tx, h.values, b"rejections")?
         return store.put(mut tx, h.values, b"rejections", count + 1)
     }
-    let count = value(tx, h.values, b"notes")?
+    let count = shared.value(tx, h.values, b"notes")?
     store.put(mut tx, h.values, b"notes", count + 1)
 }
 
@@ -77,19 +77,26 @@ fn fold(
             mut tx,
             h,
             done,
-            note(),
+            shared.note(),
             Some(code.describe(noted)),
             b"note",
         )
     }
-    if value(tx, h.values, b"fail")? == 2 {
-        return coordination.command.apply_result(mut tx, h, done, digit(op.version), None, b"")
+    if shared.value(tx, h.values, b"fail")? == 2 {
+        return coordination.command.apply_result(
+            mut tx,
+            h,
+            done,
+            shared.digit(op.version),
+            None,
+            b"",
+        )
     }
     coordination.command.apply_result(
         mut tx,
         h,
         done,
-        digit(op.version),
+        shared.digit(op.version),
         Some(code.describe(collect)),
         b"collect",
     )
@@ -125,7 +132,7 @@ fn worker(
     caller: runner.Caller,
     take job: coordination.command.Job,
 ) -> Result[(), Capacity] waits {
-    require(caller.issuer == 0 && caller.subject == b"worker", "unexpected trigger author")
+    shared.require(caller.issuer == 0 && caller.subject == b"worker", "unexpected trigger author")
     let mut limits = std.http_client.limits(4096)
     limits.redirects = Return
     limits.conns_max = 1
@@ -141,9 +148,9 @@ fn worker(
     ))
     let client = std.http_client.handle(pool)
     let mut resolver = effect.place.resolver(g.clock, 4000)
-    if job.ticket.stream == stream("ledger") {
+    if job.ticket.stream == shared.stream("ledger") {
         let credential = result
-            .unwrap(secret.seal(clone(string.as_bytes(SESSION_TWO)), "tls_send(localhost)"))
+            .unwrap(secret.seal(clone(string.as_bytes(shared.SESSION_TWO)), "tls_send(localhost)"))
         for pair in [("change", "/receive"), ("lookup", "/lookup")] {
             effect.place.grant(
                 mut resolver,
@@ -159,7 +166,7 @@ fn worker(
         Ok(()) => true,
         Error(_) => false
     }
-    if job.ticket.stream == stream("ledger") {
+    if job.ticket.stream == shared.stream("ledger") {
         let _ = channel.send(g.finished, ok)
     }
     Ok(())
@@ -205,14 +212,14 @@ fn submit(
     let dest = coordination.command.sender(
         h.commands,
         target(),
-        stream("ledger"),
-        digit(1),
+        shared.stream("ledger"),
+        shared.digit(1),
         pin,
         Some(code.describe(collect)),
         b"collect",
     )?
     let ticket = coordination.command.send(mut tx, dest, n)?
-    let count = value(tx, h.values, b"intents") ?=> Store
+    let count = shared.value(tx, h.values, b"intents") ?=> Store
     store.put(mut tx, h.values, b"intents", count + 1) ?=> Store
     store.put(mut tx, h.intents, key, (n, (clone(ticket) : coordination.command.Ticket))) ?=> Store
     Ok(take ticket)
@@ -238,7 +245,7 @@ fn enqueue(
         coordination.command.open_sender(
             mut tx,
             h.commands,
-            route(writer, env.3, place),
+            shared.route(writer, env.3, place),
             target(),
             policy,
             2,
@@ -258,25 +265,25 @@ fn enqueue(
                 3u64
             },
         )?
-        require(first.number == 1, "repeated intent allocated another ticket")
+        shared.require(first.number == 1, "repeated intent allocated another ticket")
     } else if mode == "decline" {
         let dest = coordination.command.sender(
             h.commands,
             target(),
-            stream("ledger"),
-            digit(1),
+            shared.stream("ledger"),
+            shared.digit(1),
             pins.0,
             Some(code.describe(collect)),
             b"collect",
         )?
         let second = coordination.command.send(mut tx, dest, 10u64)?
-        require(second.number == 2, "second ticket")
+        shared.require(second.number == 2, "second ticket")
     } else if mode == "queue" {
         let absent = coordination.command.sender(
             h.commands,
             target(),
-            stream("offline"),
-            digit(1),
+            shared.stream("offline"),
+            shared.digit(1),
             pins.0,
             Some(code.describe(collect)),
             b"collect",
@@ -286,8 +293,8 @@ fn enqueue(
         let dest = coordination.command.sender(
             h.commands,
             target(),
-            stream("ledger"),
-            digit(2),
+            shared.stream("ledger"),
+            shared.digit(2),
             pins.1,
             Some(code.describe(collect)),
             b"collect",
@@ -295,8 +302,8 @@ fn enqueue(
         let memo = coordination.command.sender(
             h.commands,
             target(),
-            stream("ledger"),
-            note(),
+            shared.stream("ledger"),
+            shared.note(),
             pins.2,
             Some(code.describe(noted)),
             b"note",
@@ -310,8 +317,8 @@ fn enqueue(
         let memo = coordination.command.sender(
             h.commands,
             target(),
-            stream("ledger"),
-            note(),
+            shared.stream("ledger"),
+            shared.note(),
             pins.2,
             Some(code.describe(noted)),
             b"note",
@@ -328,8 +335,8 @@ fn enqueue(
             )?
         }
     } else if mode == "retry" {
-        let gen = value(tx, h.values, b"generation") ?=> Store
-        let previous = value(tx, h.values, b"current") ?=> Store
+        let gen = shared.value(tx, h.values, b"generation") ?=> Store
+        let previous = shared.value(tx, h.values, b"current") ?=> Store
         let expected = if previous == env.4 {
             gen
         } else {
@@ -339,7 +346,7 @@ fn enqueue(
             mut tx,
             h.commands,
             target(),
-            coordination.command.Ticket(stream: stream("ledger"), number: env.4),
+            coordination.command.Ticket(stream: shared.stream("ledger"), number: env.4),
             expected,
         )?
         store.put(mut tx, h.values, b"current", env.4) ?=> Store
@@ -396,7 +403,7 @@ fn serve(
         (),
     ] = runner.PlaceConfig(
         backing: runner.disk_backing(dir),
-        sizes: settings().settings,
+        sizes: shared.settings().settings,
         selection: Reopen,
         place: code.describe(register),
         n_place: 4194304,
@@ -420,7 +427,7 @@ fn serve(
         members: None,
     )
 
-    let server = start_place(take cfg)
+    let server = shared.start_place(take cfg)
     for _i in 0u64 .. count {
         let Ok(
             true,
@@ -431,12 +438,12 @@ fn serve(
             fail("worker settlement")
         }
     }
-    stop_receiver(take server)
+    shared.stop_receiver(take server)
 }
 
 fn inspect(db: store.Db, h: Producer, out: Stdout) waits {
     for k in [b"intents", b"callbacks", b"result", b"declined", b"notes", b"rejections"] {
-        print_count(db, h.values, k, out)
+        shared.print_count(db, h.values, k, out)
     }
     let report = result
         .unwrap(store.look(
@@ -445,65 +452,70 @@ fn inspect(db: store.Db, h: Producer, out: Stdout) waits {
         None,
         h,
         fn(tx, v) -> Result[String, ()] {
-            let u = coordination.command.usage(tx, v.commands, stream("ledger")) ?=> |_| ()
+            let u = coordination.command.usage(tx, v.commands, shared.stream("ledger")) ?=> |_| ()
             let mut text = "\(u.pending) \(u.charged) \(u.history) \(u.retained) \(u.row_bytes)"
-            let off = coordination.command.Ticket(stream: stream("offline"), number: 1)
+            let off = coordination.command.Ticket(stream: shared.stream("offline"), number: 1)
             if let Ok(
                 Blocked(Offline, _),
-            ) = coordination.command.status(tx, v.commands, off, digit(1)) {
+            ) = coordination.command.status(tx, v.commands, off, shared.digit(1)) {
                 string.push(mut text, " offline")
             }
-            let count = value(tx, v.values, b"callbacks") ?=> |_| ()
+            let count = shared.value(tx, v.values, b"callbacks") ?=> |_| ()
             if u.pending > 0 {
-                let id = coordination.command.Ticket(stream: stream("ledger"), number: count + 1)
-                if let Ok(Uncertain) = coordination.command.status(tx, v.commands, id, digit(1)) {
+                let id = coordination.command.Ticket(
+                    stream: shared.stream("ledger"),
+                    number: count + 1,
+                )
+                if let Ok(
+                    Uncertain,
+                ) = coordination.command.status(tx, v.commands, id, shared.digit(1)) {
                     string.push(mut text, " uncertain")
                 }
                 if let Ok(
                     Blocked(Interrupted, _),
-                ) = coordination.command.status(tx, v.commands, id, digit(1)) {
+                ) = coordination.command.status(tx, v.commands, id, shared.digit(1)) {
                     string.push(mut text, " interrupted")
                 }
                 if let Ok(
                     Blocked(Size, _),
-                ) = coordination.command.status(tx, v.commands, id, note()) {
+                ) = coordination.command.status(tx, v.commands, id, shared.note()) {
                     string.push(mut text, " size")
                 }
                 if let Ok(
                     AwaitingCallback(Ok(3), _),
-                ) = coordination.command.status(tx, v.commands, id, digit(1)) {
+                ) = coordination.command.status(tx, v.commands, id, shared.digit(1)) {
                     string.push(mut text, " callback")
                 }
                 if let Ok(
                     Blocked(Unsupported, _),
-                ) = coordination.command.status(tx, v.commands, id, digit(1)) {
+                ) = coordination.command.status(tx, v.commands, id, shared.digit(1)) {
                     string.push(mut text, " unsupported")
                 }
             }
             if count >= 6 {
-                let old = coordination.command.Ticket(stream: stream("ledger"), number: 1)
-                require(
-                    coordination.command.status(tx, v.commands, old, digit(1)) ?=> |_| ()
+                let old = coordination.command.Ticket(stream: shared.stream("ledger"), number: 1)
+                shared.require(
+                    coordination.command.status(tx, v.commands, old, shared.digit(1)) ?=> |_| ()
                         == Retired,
                     "old status",
                 )
             }
             if count == 6 {
-                let fifth = coordination.command.Ticket(stream: stream("ledger"), number: 5)
-                let sixth = coordination.command.Ticket(stream: stream("ledger"), number: 6)
-                require(
-                    coordination.command.status(tx, v.commands, fifth, digit(2)) ?=> |_| ()
+                let fifth = coordination.command.Ticket(stream: shared.stream("ledger"), number: 5)
+                let sixth = coordination.command.Ticket(stream: shared.stream("ledger"), number: 6)
+                shared.require(
+                    coordination.command.status(tx, v.commands, fifth, shared.digit(2)) ?=> |_| ()
                         == Refused(10u64),
                     "digit refusal",
                 )
-                require(
-                    coordination.command.status(tx, v.commands, sixth, note()) ?=> |_| ()
+                shared.require(
+                    coordination.command.status(tx, v.commands, sixth, shared.note()) ?=> |_| ()
                         == Refused(b"rejected"),
                     "note refusal",
                 )
                 let Error(
                     Conflict,
-                ) = coordination.command.status(tx, v.commands, sixth, digit(2)) else {
+                ) = coordination.command.status(tx, v.commands, sixth, shared.digit(2)) else {
                     fail("wrong result codec")
                 }
             }
@@ -519,9 +531,9 @@ fn inspect(db: store.Db, h: Producer, out: Stdout) waits {
         store.snapshot(db),
         h.triggers,
     ))
-    require(outcomes == 0, "leaked trigger outcomes")
+    shared.require(outcomes == 0, "leaked trigger outcomes")
     result.unwrap(stdout.write(out, "\(text) "))
-    inventory(db, out)
+    shared.inventory(db, out)
 }
 
 pub fn main(
@@ -546,10 +558,10 @@ pub fn main(
         serve(d, c, r, tasks, n, trace_sink, url, count)
         return Ok(())
     }
-    let mut db = result.unwrap(store.open(tasks, d, c, r, settings()))
+    let mut db = result.unwrap(store.open(tasks, d, c, r, shared.settings()))
     let h = result.unwrap(store.bind_declaration(mut db, Migrate, schema))
     if mode == "init" {
-        result.unwrap(std.file.write(d, "writer", encode(store.identity(db))))
+        result.unwrap(std.file.write(d, "writer", shared.encode(store.identity(db))))
     } else if mode == "inspect" {
         inspect(db, h, out)
         let ticket = result.unwrap(store.checkpoint(mut db))
@@ -561,14 +573,14 @@ pub fn main(
             String,
             store.StoreId,
             u64,
-        ) = (clone(h), read(d, "pins"), clone(mode), read(d, "receiver"), count)
+        ) = (clone(h), shared.read(d, "pins"), clone(mode), shared.read(d, "receiver"), count)
         let change = store.run(mut db, None, take env, enqueue)
         if mode == "change" {
             let Ok(Aborted(store.Undone(value: Conflict, ..))) = change else {
                 fail("changed intent")
             }
         } else {
-            committed(mut db, take change)
+            shared.committed(mut db, take change)
         }
     }
     result.unwrap(store.close(take db))

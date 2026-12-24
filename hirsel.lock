@@ -116,6 +116,13 @@ pkg_v1.Lock(
             kind: Toolchain,
             edges: ["runner@1", "std@1", "store@1"],
         )),
+        ("local/commands@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "ci/commands",
+            ),
+            edges: ["hirsel.ai/coordination@1", "hirsel.ai/effect@1", "hirsel.ai/inbox@1", "jwtbind@1", "runner@1", "std@1", "store@1"],
+        )),
         ("local/durable_bench@1", LockRow(
             kind: Member(
                 version: "1.0.0",

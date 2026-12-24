@@ -254,6 +254,8 @@ jobs:
       checks: |
         hirsel fmt --check hirsel.hdata ./*/hirsel.hdata
         hirsel fmt --check auth/tests/*/hirsel.hdata
+        hirsel fmt --check ci/commands
+        hirsel check ci/commands --frozen
         hirsel pack effect --frozen -o effect.hpkg
         hirsel pack inbox --frozen -o inbox.hpkg
         hirsel pack auth --frozen -o auth.hpkg

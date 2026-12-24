@@ -215,14 +215,35 @@ waiting commands. `charged` still covers both.
 ## Run the consumers
 
 Run `hirsel test coordination --all --frozen --rerun --exact hirsel.ai/coordination@1/laws/ordered_commands`.
-The [loopback test](../ci/commands/flow.py) builds two programs in independent
-workspaces. From the repository root with Hirsel, OpenSSL and Python on Linux,
-use a new absolute scratch directory for the ephemeral certificates and Stores.
+The [loopback test](../ci/commands/flow.py) runs the producer and receiver of
+[ci/commands](../ci/commands) as two programs with their own Stores. From the
+repository root with Hirsel, OpenSSL and Python on Linux, use a new absolute
+scratch directory for the ephemeral certificates and Stores. The producer's
+grants pin this run's certificate, and the receiver can make no connection. The
+last step checks the observed order against the model, in a copy of the
+committed tree.
 
 ```sh
 work=$(mktemp -d)
-bash ci/commands/build.sh "$work" receiver
-bash ci/commands/build.sh "$work" producer
+mkdir "$work/producer" "$work/receiver"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+    -subj '/CN=Loopback CA' -keyout "$work/ca.key" -out "$work/ca.pem"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+    -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost' \
+    -addext 'extendedKeyUsage=serverAuth' -addext 'basicConstraints=critical,CA:FALSE' \
+    -CA "$work/ca.pem" -CAkey "$work/ca.key" -keyout "$work/server.key" -out "$work/server.pem"
+roots=$(sha256sum "$work/ca.pem" | cut -d' ' -f1)
+grants=(--dir . --grant Clock --grant Random --grant Tasks --grant Args --grant Stdout --grant Telemetry)
+listen='Listen 127.0.0.0/8 0-65535'
+hirsel build ci/commands --frozen --entry local/commands@1/receiver/main \
+    "${grants[@]}" --grant "Net=$listen" -o "$work/receiver/app"
+hirsel build ci/commands --frozen --entry local/commands@1/producer/main \
+    "${grants[@]}" -o "$work/producer/app" \
+    --grant "Net=$listen; Connect 127.0.0.0/8 1-65535; Resolve localhost; Tls localhost 1-65535 Roots=sha256:$roots"
 python3 ci/commands/flow.py "$work"
-bash ci/commands/trace.sh "$work"
+mkdir "$work/trace"
+git archive HEAD | tar -x -C "$work/trace"
+cat ci/commands/trace.hirsel >> "$work/trace/coordination/command-model.hirsel"
+(cd "$work/trace" && hirsel test coordination --all --frozen --rerun --test-timeout 300 \
+    --exact hirsel.ai/coordination@1/laws/served_trace --rebind-dir "root=$work")
 ```

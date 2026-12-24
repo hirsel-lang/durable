@@ -6,6 +6,7 @@ pkg_v1.Workspace(
         "coordination",
         "tenants",
         "faults",
+        "ci/commands",
         "bench",
         "bench/drive",
         "bench/workloads",

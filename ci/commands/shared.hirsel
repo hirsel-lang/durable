@@ -1,10 +1,10 @@
-fn require(condition: bool, reason: String) {
+pub fn require(condition: bool, reason: String) {
     if !condition {
         fail(string.from(reason))
     }
 }
 
-fn settings() -> store.Opening {
+pub fn settings() -> store.Opening {
     let mut options = store.default_settings()
     options.limits = Some(store.small_place_limits())
     options.resident_limit = Some(2097152)
@@ -14,7 +14,7 @@ fn settings() -> store.Opening {
     store.writer_opening(Directory, 67108864, options)
 }
 
-fn committed[R, E](
+pub fn committed[R, E](
     mut db: store.Db,
     take change: Result[store.Outcome[R, E], store.Error],
 ) -> R waits {
@@ -44,13 +44,13 @@ fn host_place[G: send, H: shareable + inert + send, S: send, A: shareable + send
     runner.operate(take config, take stop, status, Some(take watch))
 }
 
-type Server {
+pub type Server {
     addr: Addr,
     stop: Sender[()],
     head: Task[Result[runner.Ended, runner.StartError]]
 }
 
-fn start_place[G: send, H: shareable + inert + send, S: send, A: shareable + send](
+pub fn start_place[G: send, H: shareable + inert + send, S: send, A: shareable + send](
     take config: runner.PlaceConfig[G, H, S, A],
 ) -> Server waits {
     let tasks = config.tasks
@@ -96,7 +96,7 @@ fn start_place[G: send, H: shareable + inert + send, S: send, A: shareable + sen
     Server(addr: option.unwrap(latest.read(status).addr), stop: take stop, head: take head)
 }
 
-fn stop_receiver(take server: Server) waits {
+pub fn stop_receiver(take server: Server) waits {
     let Server(stop: take stop, head: take head, ..) = take server
     result.unwrap(channel.send(stop, ()))
     let Ok(Ok(Stopped(_))) = task.join(take head) else {
@@ -104,13 +104,13 @@ fn stop_receiver(take server: Server) waits {
     }
 }
 
-const PUBLIC_KEYS: String =
+pub const PUBLIC_KEYS: String =
     "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"fixture\",\"alg\":\"EdDSA\",\"x\":\"8u_uoBuRlTNxB_N7aJnV_6IP7WuPREMnNWmjFprehiQ\"}]}"
 
-const SESSION_TWO: String =
+pub const SESSION_TWO: String =
     "eyJhbGciOiJFZERTQSIsImtpZCI6ImZpeHR1cmUifQ.eyJpc3MiOiJraXQudGVzdCIsImF1ZCI6Im1lcmNoYW50Iiwic3ViIjoiY2hlY2tvdXQiLCJleHAiOjIwMDAsImp0aSI6InNlY29uZCJ9.sTuNN56GoSql6BX0UUT-mX_IcXYNELfw9_aRMk-_EEYr8w2Ifdrhwr2awiJM7G7ruy_QjzMtlrcABUs8gm2ABw"
 
-fn stream(place: String) -> coordination.command.Stream {
+pub fn stream(place: String) -> coordination.command.Stream {
     coordination.command.Stream(
         producer: b"checkout",
         channel: b"ledger",
@@ -118,7 +118,7 @@ fn stream(place: String) -> coordination.command.Stream {
     )
 }
 
-fn route(
+pub fn route(
     writer: store.StoreId,
     receiver: store.StoreId,
     place: String,
@@ -133,7 +133,7 @@ fn route(
     )
 }
 
-fn digit(version: u64) -> coordination.command.Contract[u64, u64, u64] {
+pub fn digit(version: u64) -> coordination.command.Contract[u64, u64, u64] {
     result
         .unwrap(coordination.command.contract(
         "append",
@@ -142,7 +142,7 @@ fn digit(version: u64) -> coordination.command.Contract[u64, u64, u64] {
     ))
 }
 
-fn note() -> coordination.command.Contract[Bytes, Bytes, Bytes] {
+pub fn note() -> coordination.command.Contract[Bytes, Bytes, Bytes] {
     result
         .unwrap(coordination.command.contract(
         "note",
@@ -151,31 +151,31 @@ fn note() -> coordination.command.Contract[Bytes, Bytes, Bytes] {
     ))
 }
 
-fn encode[T: codec](v: T) -> Bytes {
+pub fn encode[T: codec](v: T) -> Bytes {
     let mut raw: Bytes = list.new()
     result.unwrap(std.codec.encode(std.codec.of(), mut raw, v))
     take raw
 }
 
-fn read[T: codec](d: Dir, name: String) -> T waits {
+pub fn read[T: codec](d: Dir, name: String) -> T waits {
     let mut raw: Bytes = list.new()
     result.unwrap(std.file.read(d, mut raw, name))
     result.unwrap(std.codec.decode(std.codec.of(), raw))
 }
 
-fn business(mut d: store.Declare) -> Result[store.Table[Bytes, u64], store.Error] {
+pub fn business(mut d: store.Declare) -> Result[store.Table[Bytes, u64], store.Error] {
     let decl: store.TableDecl[Bytes, u64] = store.declare_table(mut d, "business")?
     store.finish(mut d, take decl)
 }
 
-fn value(tx: store.Tx, t: store.Table[Bytes, u64], key: Bytes) -> Result[u64, store.Error] {
+pub fn value(tx: store.Tx, t: store.Table[Bytes, u64], key: Bytes) -> Result[u64, store.Error] {
     match store.fetch(tx, t, key)? {
         Some(n) => Ok(n),
         None => Ok(0)
     }
 }
 
-fn print_count(db: store.Db, t: store.Table[Bytes, u64], key: Bytes, out: Stdout) waits {
+pub fn print_count(db: store.Db, t: store.Table[Bytes, u64], key: Bytes, out: Stdout) waits {
     let n = match result
         .unwrap(store.get(result.unwrap(store.reader(db)), store.snapshot(db), t, key)) {
         Some(x) => x,
@@ -184,7 +184,7 @@ fn print_count(db: store.Db, t: store.Table[Bytes, u64], key: Bytes, out: Stdout
     result.unwrap(stdout.write(out, "\(n) "))
 }
 
-fn inventory(db: store.Db, out: Stdout) waits {
+pub fn inventory(db: store.Db, out: Stdout) waits {
     let a = store.accounts(db)
     result
         .unwrap(stdout.write(out, "logical=\(a.logical) version=\(store.main_commit_version(db))"))
