@@ -11,6 +11,8 @@ following source adaptations for the toolchain.
 - Use the typed table declaration API for the same keys and values,
   declare_table_with for explicit codecs, and string interpolation for ports.
   No table name, schema, value type or expected observation changes.
+- Delete two `take`s, in edge.hirsel and oauth_server.hirsel, on arguments
+  that are only borrowed. The compiler refuses them now.
 
 The workflow first seeds a private Store with this archive. The second build
 uses the current packed Auth. It reads all three saved values, checks the

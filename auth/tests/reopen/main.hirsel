@@ -17,7 +17,7 @@ fn seed_store(mut db: store.Db, tables: auth.Tables, r: Random, out: Stdout) wai
         .unwrap(store.run(
         mut db,
         None,
-        take fixture,
+        fixture,
         fn(mut tx, data) -> Result[String, auth.Error] {
             let p = auth.Provider(
                 issuer: ISSUER,
@@ -80,7 +80,7 @@ fn verify_store(mut db: store.Db, tables: auth.Tables, d: Dir) waits {
         .unwrap(store.run(
         mut db,
         None,
-        take values,
+        values,
         fn(mut tx, data) -> Result[(), auth.Error] {
             let session = auth.verify(mut tx, data.0, data.1)?
             assert(session.subject == b"existing-principal" && session.expires_at_ms == 1060000)
