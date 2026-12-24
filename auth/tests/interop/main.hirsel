@@ -728,7 +728,7 @@ pub fn main(
     result.unwrap(std.file.write(d, "app-cert.der", clone(identity.chain[0])))
     let mut ca_pem: Bytes = list.new()
     std.https.push_roots(mut ca_pem, ca)
-    result.unwrap(std.file.write(d, "app-ca.pem", take ca_pem))
+    result.unwrap(std.file.write(d, "app-ca.pem", ca_pem))
     let server = option.unwrap(std.https.server([take identity]))
     let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(port), 64))
     let state = App(
