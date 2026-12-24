@@ -574,7 +574,7 @@ pub fn main(
             store.StoreId,
             u64,
         ) = (clone(h), shared.read(d, "pins"), clone(mode), shared.read(d, "receiver"), count)
-        let change = store.run(mut db, None, take env, enqueue)
+        let change = store.run(mut db, None, env, enqueue)
         if mode == "change" {
             let Ok(Aborted(store.Undone(value: Conflict, ..))) = change else {
                 fail("changed intent")
