@@ -33,12 +33,6 @@ jobs:
         with:
           path: source
           persist-credentials: false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          repository: hirsel-lang/testing
-          ref: ac3b82934a11fe045881be7056ff4d39f907f2f7
-          path: ci-testing
-          persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@cb2721d8d03a49262cef300103c831ff777bc34f
         with:
           seed: bootstrap-f6e2ac89
@@ -46,14 +40,11 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24"
-      - name: Stage the packed auth consumer
+      - name: Bind the packed auth library to its consumer
         run: |
-          hirsel run ci-testing/tools/consumer --frozen --dir . -- init source/auth/tests/interop
-          hirsel pack source/auth --frozen -o consumer/auth.hpkg > consumer/AUTH.pack
-          hirsel run source/ci/prepare --frozen --dir . -- interop
-          hirsel run ci-testing/tools/consumer --frozen --dir consumer -- stage AUTH
-          hirsel lock consumer
-          hirsel check consumer --frozen
+          cp -r source/auth/tests/interop consumer
+          hirsel pack source/auth --frozen -o consumer/auth.hpkg
+          (cd consumer && hirsel add auth.hpkg --allow Dir,Net,Clock,Random,Tasks,Secret)
       - name: Check streamed passkey forms
         run: hirsel test consumer --all --frozen --rerun --test-timeout 300 -j 2 --grant Tasks --grant Clock --grant Net
       - name: Drive the packed auth library against dex in Chromium

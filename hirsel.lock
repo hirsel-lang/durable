@@ -144,13 +144,6 @@ pkg_v1.Lock(
             ),
             edges: ["runner@1", "std@1", "store@1"],
         )),
-        ("local/fixtures@1", LockRow(
-            kind: Member(
-                version: "1.0.0",
-                dir: "ci/prepare",
-            ),
-            edges: ["std@1"],
-        )),
         ("reservation@1", LockRow(
             kind: Toolchain,
             edges: ["std@1"],

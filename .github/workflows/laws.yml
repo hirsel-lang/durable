@@ -253,9 +253,7 @@ jobs:
       corpus-floors: '{"effect --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":6,"inbox --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":3,"coordination --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":18,"auth --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":66,"tenants --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry --grant Stdout":11}'
       checks: |
         hirsel fmt --check hirsel.hdata ./*/hirsel.hdata
-        hirsel fmt --check --data auth/tests/escape/hirsel.hdata.in
-        hirsel fmt --check --data auth/tests/reopen/hirsel.hdata.in
-        hirsel fmt --check --data auth/tests/interop/hirsel.hdata.in
+        hirsel fmt --check auth/tests/*/hirsel.hdata
         hirsel pack effect --frozen -o effect.hpkg
         hirsel pack inbox --frozen -o inbox.hpkg
         hirsel pack auth --frozen -o auth.hpkg
@@ -269,23 +267,16 @@ jobs:
         with:
           path: source
           persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: hirsel-lang/testing
-          ref: ac3b82934a11fe045881be7056ff4d39f907f2f7
-          path: ci-testing
-          persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@cb2721d8d03a49262cef300103c831ff777bc34f
         with:
           seed: bootstrap-f6e2ac89
           sha256: 2f310795e2eb3fce91500b24ed748910ea4832680ce69d81d5a9fe9891bf8eb1
       - run: |
-          hirsel run ci-testing/tools/consumer --frozen --dir . -- init source/auth/tests/escape
-          hirsel pack source/auth --frozen -o consumer/auth.hpkg > consumer/AUTH.pack
-          hirsel run source/ci/prepare --frozen --dir . -- escape
-          hirsel run ci-testing/tools/consumer --frozen --dir consumer -- stage AUTH
-          hirsel lock consumer
-          hirsel test consumer --all --frozen --rerun --test-timeout 300 -j 2
+          cp -r source/auth/tests/escape consumer
+          hirsel pack source/auth --frozen -o consumer/auth.hpkg
+          cd consumer
+          hirsel add auth.hpkg --allow Dir,Net,Clock,Random,Telemetry,Stderr,Process,Tasks,Args,Secret,Cred
+          hirsel test . --all --frozen --rerun --test-timeout 300 -j 2
 
   reopen:
     runs-on: ubuntu-24.04
@@ -295,26 +286,19 @@ jobs:
         with:
           path: source
           persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: hirsel-lang/testing
-          ref: ac3b82934a11fe045881be7056ff4d39f907f2f7
-          path: ci-testing
-          persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@cb2721d8d03a49262cef300103c831ff777bc34f
         with:
           seed: bootstrap-f6e2ac89
           sha256: 2f310795e2eb3fce91500b24ed748910ea4832680ce69d81d5a9fe9891bf8eb1
       - run: |
-          hirsel run ci-testing/tools/consumer --frozen --dir . -- init source/auth/tests/reopen
-          hirsel run source/ci/prepare --frozen --dir . -- previous
-          hirsel run ci-testing/tools/consumer --frozen --dir consumer -- stage AUTH
-          hirsel lock consumer
-          hirsel build consumer --frozen --dir data --grant Args --grant Random --grant Tasks --grant Stdout -o seed
+          cp -r source/auth/tests/reopen previous
+          cp -r source/auth/tests/reopen current
+          hirsel pack source/auth --frozen -o current/auth.hpkg
+          mkdir data
+          (cd previous && hirsel add auth-3.6.3.hpkg --allow Dir,Net,Clock,Random,Tasks,Secret \
+            --root "$(awk '$1 == "hirsel.ai/auth@3" { print $3 }' previous.pack)")
+          hirsel build previous --frozen --dir data --grant Args --grant Random --grant Tasks --grant Stdout -o seed
           hirsel launcher run ./seed -- seed >data/seeded
-          hirsel pack source/auth --frozen -o consumer/auth.hpkg > consumer/AUTH.pack
-          hirsel run source/ci/prepare --frozen --dir . -- reopen
-          hirsel run ci-testing/tools/consumer --frozen --dir consumer -- stage AUTH
-          hirsel lock consumer
-          hirsel build consumer --frozen --dir data --grant Args --grant Random --grant Tasks --grant Stdout -o reopen
+          (cd current && hirsel add auth.hpkg --allow Dir,Net,Clock,Random,Tasks,Secret)
+          hirsel build current --frozen --dir data --grant Args --grant Random --grant Tasks --grant Stdout -o reopen
           hirsel launcher run ./reopen -- reopen
