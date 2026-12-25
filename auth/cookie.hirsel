@@ -158,13 +158,13 @@ pub fn set_cookie(
     max_age_s: i64,
 ) -> Result[(), auth.Error] {
     let wire = format_set_cookie(spec, value, max_age_s)?
-    std.http.header(mut resp, b"Set-Cookie", take wire) ?=> |_| Rejected
+    std.http.header(mut resp, b"Set-Cookie", wire) ?=> |_| Rejected
     no_store(mut resp)
 }
 
 pub fn clear_cookie(mut resp: std.http.Response, spec: CookieSpec) -> Result[(), auth.Error] {
     let value = format_clear_cookie(spec)?
-    std.http.header(mut resp, b"Set-Cookie", take value) ?=> |_| Rejected
+    std.http.header(mut resp, b"Set-Cookie", value) ?=> |_| Rejected
     no_store(mut resp)
 }
 

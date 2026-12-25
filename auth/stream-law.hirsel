@@ -45,7 +45,7 @@ fn serve_stream(take job: StreamServer) waits {
         "GET",
         "/data",
         std.router.Route(
-            handler: private_route,
+            handler: Waiting(private_route),
             body_max: None,
             upgrade_bytes: None,
             stream_bytes: Some(131072),
