@@ -19,7 +19,11 @@ pkg_v1.Package(
         ("runner", Toolchain(package: "runner", major: 1, authority: [])),
     ],
     tests: Some(Tests(
-        sources: [("laws.hirsel", "laws"), ("hub-laws.hirsel", "laws")],
+        sources: [
+            ("laws.hirsel", "laws"),
+            ("hub-laws.hirsel", "laws"),
+            ("fuzz-laws.hirsel", "laws"),
+        ],
         root_limit: Some(268435456),
         grants: [
             Stdout,

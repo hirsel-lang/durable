@@ -1,0 +1,724 @@
+//! Class-level adversarial HTTP, idempotency, revocation, quota, and reopen fuzz laws for `inbox`.
+
+type FuzzMsg: codec {
+    seq: u64,
+    value: u64,
+    revoke_bob: bool
+}
+
+type FuzzStore: shareable + send {
+    counts: store.Table[Bytes, u64],
+    executions: store.Table[Bytes, (u64, u64)],
+    revoked: store.Table[Bytes, u64]
+}
+
+fn fuzz_schema(mut d: store.Declare) -> Result[FuzzStore, store.Error] {
+    let counts: store.TableDecl[Bytes, u64] = store.declare_table(mut d, "fuzz_counts")?
+    let executions: store.TableDecl[Bytes, (u64, u64)] = store.declare_table(mut d, "fuzz_exec")?
+    let revoked: store.TableDecl[Bytes, u64] = store.declare_table(mut d, "fuzz_revoked")?
+    Ok(FuzzStore(
+        counts: store.finish(mut d, take counts)?,
+        executions: store.finish(mut d, take executions)?,
+        revoked: store.finish(mut d, take revoked)?,
+    ))
+}
+
+fn fuzz_verify(tx: store.Tx, h: FuzzStore, author: runner.Caller, _msg: FuzzMsg) -> Result[(), ()] {
+    if author.issuer != 7 {
+        return Error(())
+    }
+    if author.subject != b"alice" && author.subject != b"bob" {
+        return Error(())
+    }
+    if result.unwrap(store.fetch(tx, h.revoked, author.subject)) != None {
+        return Error(())
+    }
+    Ok(())
+}
+
+fn fuzz_accept(
+    mut tx: store.Tx,
+    h: FuzzStore,
+    proof: inbox.Verified,
+    take msg: FuzzMsg,
+) -> Result[u64, ()] {
+    if inbox.issuer(proof) != 7 {
+        fail("inbox passed unverified issuer")
+    }
+    let who: Bytes = clone(inbox.subject(proof))
+    let count = match store.fetch(tx, h.counts, clone(who)) ?=> |_| () {
+        Some(n) => n + 1,
+        None => 1u64,
+    }
+    store.put(mut tx, h.counts, clone(who), count) ?=> |_| ()
+    let mut ek = clone(who)
+    list.push(mut ek, b':')
+    list.append(mut ek, string.into_bytes("\(msg.seq)"))
+    let times = match store.fetch(tx, h.executions, clone(ek)) ?=> |_| () {
+        Some(row) => row.0 + 1,
+        None => 1u64,
+    }
+    store.put(mut tx, h.executions, ek, (times, msg.value)) ?=> |_| ()
+    if msg.revoke_bob {
+        store.put(mut tx, h.revoked, b"bob", 1u64) ?=> |_| ()
+    }
+    // Mutating before returning Error(()) verifies full rollback on business refusal.
+    if msg.value == 0 {
+        return Error(())
+    }
+    Ok(count)
+}
+
+fn fuzz_claim(_g: (), request: runner.ClaimRequest) -> Result[runner.Claimed, ()] {
+    let mut key: Bytes = list.new()
+    let mut who: Bytes = list.new()
+    let mut issuer = 7u8
+    let mut seen_key = false
+    let mut seen_who = false
+    for field in request.headers {
+        if field.0 == "idempotency-key" {
+            if seen_key {
+                return Error(())
+            }
+            seen_key = true
+            key = clone(field.1)
+        } else if field.0 == "x-source" {
+            if seen_who {
+                return Error(())
+            }
+            seen_who = true
+            who = clone(field.1)
+        } else if field.0 == "x-issuer" {
+            if field.1 == b"bad" {
+                issuer = 99u8
+            }
+        }
+    }
+    if list.is_empty(key) || list.is_empty(who) {
+        return Error(())
+    }
+    Ok(runner.Claimed(caller: store.Caller(issuer, subject: take who), key: take key))
+}
+
+fn fuzz_binding(take key: Bytes) -> runner.HttpBinding {
+    let mut fields: List[runner.FieldSource] = list.new()
+    list.push(mut fields, runner.FieldSource(field: "seq", source: Body))
+    list.push(mut fields, runner.FieldSource(field: "value", source: Body))
+    list.push(mut fields, runner.FieldSource(field: "revoke_bob", source: Body))
+    runner.HttpBinding(
+        op: "fuzz_deliver",
+        method: Post,
+        path: "/fuzz",
+        entry: take key,
+        fields: take fields,
+        mode: Keyed,
+        ok_status: 201,
+        error_status: 422,
+        body_max: 512,
+        arg_max: 2048,
+        deadline_ms: 4000,
+        steps: runner.DEFAULT_STEPS,
+    )
+}
+
+fn fuzz_register(mut reg: runner.Registry[(), FuzzStore]) -> Result[(), runner.RegisterError] {
+    let mut headers: List[String] = list.new()
+    list.push(mut headers, "idempotency-key")
+    list.push(mut headers, "x-source")
+    list.push(mut headers, "x-issuer")
+    let check = runner.Claim(
+        f: code.describe(fuzz_claim),
+        headers: take headers,
+        claim_bytes: 8192,
+        claim_steps: runner.DEFAULT_STEPS,
+    )
+    let rule = runner.KeyedRule(
+        claim: take check,
+        retention_ms: 60000,
+        keys_max: 14,
+        principal_keys_max: 5,
+    )
+    inbox.bind(
+        mut reg,
+        code.describe(fuzz_verify),
+        code.describe(fuzz_accept),
+        fuzz_binding,
+        take rule,
+        131072,
+        runner.DEFAULT_STEPS,
+    )
+}
+
+fn fuzz_front(_s: (), _h: FuzzStore, _input: ()) -> Result[(), Capacity] {
+    Ok(())
+}
+
+fn start_fuzz_inbox(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+    dir: Dir,
+    reopen: bool,
+) -> runner.fixture.Fixture waits {
+    let (budget_log, _) = provide.stderr(bytes 0, None)
+    let claim_mint = runner.Mint(
+        seed: (),
+        mint: fuzz_front,
+        mint_bytes: 8192,
+        mint_steps: runner.DEFAULT_STEPS,
+    )
+    let grants: runner.Grants[
+        (),
+        FuzzStore,
+        (),
+    ] = runner.Grants(attempt: None, call: None, claim: Some(take claim_mint), bind: None)
+    let mut http = faults.http_config()
+    http.sockets_max = 4u64
+    http.http_max = 4u64
+    http.conns_max = 4u64
+    http.ip_sockets_max = 4u64
+    http.refuse_max = 1000u64
+    http.refuse_ms = 1u64
+    let app: runner.PlaceHttp[
+        (),
+        FuzzStore,
+        (),
+    ] = runner.PlaceHttp(
+        settings: runner.DriverHttp(
+            raw: std.router.builder(),
+            app: runner.no_http_app(),
+            managed: list.new(),
+            fallback: None,
+            http: take http,
+            relay: runner.RelayConfig(http_max: 4, sends_max: 4, positions_max: 4, arg_max: 2048),
+            server_bytes: Some(33554432),
+            state_bytes: Some(2097152),
+            request_bytes: Some(65536),
+            subscription_read_bytes: None,
+            frame_bytes: Some(65536),
+            stream_queue: Some(4),
+            services: runner.no_services(),
+        ),
+        err: budget_log,
+    )
+    let mut sizes = faults.settings().settings
+    sizes.resident_limit = Some(16777216)
+    let cfg: runner.PlaceConfig[
+        (),
+        FuzzStore,
+        (),
+        (),
+    ] = runner.PlaceConfig(
+        backing: runner.disk_backing(dir),
+        sizes: take sizes,
+        selection: if reopen {
+            Reopen
+        } else {
+            Current(0u64)
+        },
+        place: code.describe(fuzz_register),
+        n_place: 1048576,
+        schema: code.describe(fuzz_schema),
+        session: runner.wire_defaults(262144u64, std.http_origin.native_origin()),
+        max_sessions: 2u64,
+        proxies: list.new(),
+        publisher_bytes: Some(8388608),
+        listen: Network(std.net.localhost(0u16)),
+        net: n,
+        tasks,
+        clock: c,
+        random: r,
+        telemetry: trace_sink,
+        stop: runner.Stop(lag_ms: 1u64, grace_ms: 2000u64),
+        wire: None,
+        grants: Some(take grants),
+        triggers: None,
+        idle: None,
+        http: Some(take app),
+        members: None,
+    )
+    match runner.fixture.start(take cfg, 5000u64) {
+        Ok(take served) => take served,
+        Error(Start(problem)) => fail(runner.start_text(problem)),
+        Error(_) => fail("the fuzz inbox Place did not start"),
+    }
+}
+
+fn send_http(
+    n: Net,
+    c: Clock,
+    addr: Addr,
+    method: String,
+    target: String,
+    key: Option[Bytes],
+    who: Option[Bytes],
+    bad_issuer: bool,
+    body: Bytes,
+) -> (u16, Bytes, bool) waits {
+    let mut headers: List[std.http_client.Header] = list.new()
+    list.push(
+        mut headers,
+        std.http_client.Header(name: "Content-Type", value: Public(b"application/json")),
+    )
+    list.push(mut headers, std.http_client.Header(name: "Connection", value: Public(b"close")))
+    if let Some(k) = key {
+        list.push(
+            mut headers,
+            std.http_client.Header(name: "Idempotency-Key", value: Public(clone(k))),
+        )
+    }
+    if let Some(w) = who {
+        list.push(mut headers, std.http_client.Header(name: "X-Source", value: Public(clone(w))))
+    }
+    if bad_issuer {
+        list.push(mut headers, std.http_client.Header(name: "X-Issuer", value: Public(b"bad")))
+    }
+    let req = std.http_client.Request(
+        method: clone(method),
+        target: clone(target),
+        headers: take headers,
+        body: Fixed(list.len(body)),
+    )
+    let mut client = result
+        .unwrap(std.http_client.dial(
+        n,
+        addr,
+        "a",
+        c,
+        req,
+        std.clock.deadline_after_ms(host.mono_ns(c), 4000),
+    ))
+    if !list.is_empty(body) {
+        result.unwrap(std.http_client.write(mut client, body))
+    }
+    result.unwrap(std.http_client.finish_request(mut client, 8192))
+    let (status, replayed) = response_status(std.http_client.head(client))
+    let mut out: Bytes = list.with_capacity(8192)
+    while result.unwrap(std.http_client.read(mut client, mut out)) != 0 {}
+    (status, take out, replayed)
+}
+
+type KeyRecord {
+    seq: u64,
+    value: u64,
+    revoke_bob: bool,
+    status: u16,
+    body: Bytes
+}
+
+fn next_rand(mut state: u64) -> u64 {
+    state = int.wrapping_mul(state, 6364136223846793005u64)
+    state = int.wrapping_add(state, 1442695040888963407u64)
+    state
+}
+
+fn encode_msg(seq: u64, value: u64, revoke_bob: bool) -> Bytes {
+    let format: std.json.Format[FuzzMsg] = result.unwrap(std.json.typed())
+    let mut out = string.new()
+    result.unwrap(std.json.push_typed(mut out, format, FuzzMsg(seq, value, revoke_bob)))
+    string.into_bytes(take out)
+}
+
+fn principal_key(who: Bytes, key: Bytes) -> Bytes {
+    let mut out = clone(who)
+    list.push(mut out, b'|')
+    list.append(mut out, key)
+    take out
+}
+
+/// bug: `inbox.bind` keyed HTTP receiver violates idempotency, cross-principal isolation,
+/// conflict rejection, mid-stream revocation, rollback on handler refusal, quota bounds,
+/// malformed HTTP rejection, or receipt persistence across disk close/reopen.
+/// oracle: Deterministic PRNG multi-principal sequence (64 randomized keyed ops + adversarial
+/// HTTP/JSON/oversized/header inputs + clean reopen + replay & conflict verification) matches
+/// an exact in-memory reference model and leaves Store tables consistent with zero duplicate runs.
+@test
+fn fuzz_inbox_adversarial_http_idempotency_and_reopen(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let (dir, disk) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 262144, bytes 33554432)
+    let served = start_fuzz_inbox(c, r, tasks, n, trace_sink, dir, false)
+    let addr = option.unwrap(runner.fixture.status(served).addr)
+
+    // Phase 1: Adversarial malformed HTTP, missing headers, wrong method/path, bad JSON, oversized body.
+    let (
+        s_no_key,
+        _,
+        _,
+    ) = send_http(n, c, addr, "POST", "/fuzz", None, Some(b"alice"), false, encode_msg(1, 5, false))
+    if s_no_key < 400 || s_no_key >= 500 {
+        fail("missing idempotency key must be rejected with 4xx")
+    }
+    let (
+        s_no_who,
+        _,
+        _,
+    ) = send_http(n, c, addr, "POST", "/fuzz", Some(b"adv1"), None, false, encode_msg(1, 5, false))
+    if s_no_who < 400 || s_no_who >= 500 {
+        fail("missing principal must be rejected with 4xx")
+    }
+    let (
+        s_bad_iss,
+        b_bad_iss,
+        _,
+    ) = send_http(
+        n,
+        c,
+        addr,
+        "POST",
+        "/fuzz",
+        Some(b"adv2"),
+        Some(b"alice"),
+        true,
+        encode_msg(1, 5, false),
+    )
+    if s_bad_iss != 422 {
+        let txt = match string.from_utf8(b_bad_iss) {
+            Ok(s) => s,
+            Error(_) => string.from("<non-utf8>"),
+        }
+        fail("wrong issuer must fail verify with 422, got \(s_bad_iss) body=\(txt)")
+    }
+    let (
+        s_get,
+        _,
+        _,
+    ) = send_http(n, c, addr, "GET", "/fuzz", Some(b"adv3"), Some(b"alice"), false, list.new())
+    if s_get < 400 || s_get >= 500 {
+        fail("GET to POST keyed route must be rejected with 4xx")
+    }
+    let (
+        s_path,
+        _,
+        _,
+    ) = send_http(
+        n,
+        c,
+        addr,
+        "POST",
+        "/fuzz/extra",
+        Some(b"adv4"),
+        Some(b"alice"),
+        false,
+        encode_msg(1, 5, false),
+    )
+    if s_path < 400 || s_path >= 500 {
+        fail("wrong path must be rejected with 4xx")
+    }
+    let bad_bodies: List[
+        Bytes,
+    ] = [
+        b"",
+        b"{",
+        b"[]",
+        b"null",
+        b"{\"seq\":\"bad\",\"value\":1,\"revoke_bob\":false}",
+        b"{\"seq\":1,\"value\":-5,\"revoke_bob\":false}",
+        b"{\"seq\":1,\"value\":18446744073709551616,\"revoke_bob\":false}",
+        b"{\"seq\":1,\"value\":1}\0trailing",
+        b"{\"seq\":1}",
+    ]
+    for i in 0u64 .. list.len(bad_bodies) {
+        let key = string.into_bytes("bad-json-\(i)")
+        let (
+            st,
+            _,
+            _,
+        ) = send_http(
+            n,
+            c,
+            addr,
+            "POST",
+            "/fuzz",
+            Some(key),
+            Some(b"alice"),
+            false,
+            clone(bad_bodies[i]),
+        )
+        if st < 400 || st >= 500 {
+            fail("malformed JSON body \(i) must be rejected with 4xx, got \(st)")
+        }
+    }
+    let mut oversized: Bytes = list.with_capacity(700)
+    list.append(mut oversized, b"{\"seq\":1,\"value\":1,\"revoke_bob\":false,\"pad\":\"")
+    for _j in 0u64 .. 640 {
+        list.push(mut oversized, b'x')
+    }
+    list.append(mut oversized, b"\"}")
+    let (
+        s_big,
+        _,
+        _,
+    ) = send_http(n, c, addr, "POST", "/fuzz", Some(b"adv-big"), Some(b"alice"), false, oversized)
+    if s_big < 400 || s_big >= 500 {
+        fail("oversized body must be rejected with 4xx")
+    }
+
+    // Phase 2: Randomized multi-principal state-machine fuzz with exact model oracle.
+    // Includes: cross-principal identical keys, duplicate replays, mutated-body conflicts,
+    // handler refusal rollbacks (`value == 0`), unauthorized callers (`eve`), dynamic
+    // revocation of `bob`, and quota saturation (`principal_keys_max = 6`, `keys_max = 10`).
+    let mut rng = 0x51a7e912c4d3b801u64
+    let mut records: Map[Bytes, KeyRecord] = map.new()
+    let mut accepted_counts: Map[Bytes, u64] = map.new()
+    let mut principal_used: Map[Bytes, u64] = map.new()
+    // Account for `s_bad_iss` (`(issuer=99, subject="alice")`) which consumed 1 global slot.
+    let mut total_used = 1u64
+    let mut bob_revoked = false
+    let mut next_seq = 100u64
+    let mut replay_checks: List[(Bytes, Bytes, Bytes, u16, Bytes)] = list.new()
+
+    for step in 0u64 .. 64 {
+        rng = next_rand(mut rng)
+        let who_pick = rng % 5
+        let who: Bytes = match who_pick {
+            0 | 1 => b"alice",
+            2 | 3 => b"bob",
+            _ => b"eve",
+        }
+        rng = next_rand(mut rng)
+        let key_slot = rng % 8
+        let key = string.into_bytes("k-\(key_slot)")
+        let pk = principal_key(clone(who), clone(key))
+
+        if let Some(prev) = map.get(records, clone(pk)) {
+            // Replay either identical payload or mutated conflict payload.
+            rng = next_rand(mut rng)
+            let mutate = (rng % 2) == 1
+            let val = if mutate {
+                prev.value + 1
+            } else {
+                prev.value
+            }
+            let payload = encode_msg(prev.seq, val, prev.revoke_bob)
+            let (
+                st,
+                body,
+                replayed,
+            ) = send_http(
+                n,
+                c,
+                addr,
+                "POST",
+                "/fuzz",
+                Some(clone(key)),
+                Some(clone(who)),
+                false,
+                payload,
+            )
+            if mutate {
+                if st != 422 || replayed {
+                    fail(
+                        "step \(step): mutated body under existing key must return 422 non-replayed, got \(st)",
+                    )
+                }
+            } else {
+                if st != prev.status || body != prev.body || !replayed {
+                    fail(
+                        "step \(step): identical replay disagreed with recorded receipt (got \(st), replayed=\(replayed))",
+                    )
+                }
+            }
+            continue
+        }
+
+        // Fresh key for this principal.
+        let seq = next_seq
+        next_seq += 1
+        rng = next_rand(mut rng)
+        let value = match rng % 5 {
+            0 => 0u64, // handler refuses after mutating Store -> must roll back!
+            v => v * 10 + step,
+        }
+        // Trigger dynamic revocation of bob around step 16 from alice.
+        let revoke_bob = who == b"alice" && !bob_revoked && step >= 14 && value > 0
+        let payload = encode_msg(seq, value, revoke_bob)
+        let (
+            st,
+            body,
+            replayed,
+        ) = send_http(
+            n,
+            c,
+            addr,
+            "POST",
+            "/fuzz",
+            Some(clone(key)),
+            Some(clone(who)),
+            false,
+            clone(payload),
+        )
+        if replayed {
+            fail("step \(step): brand new key reported Idempotent-Replayed: true")
+        }
+        let p_used = match map.get(principal_used, clone(who)) {
+            Some(n) => n,
+            None => 0u64,
+        }
+        let at_quota = p_used >= 5 || total_used >= 14
+        if at_quota {
+            if st != 503 {
+                fail("step \(step): expected 503 at quota saturation, got \(st)")
+            }
+            continue
+        }
+        let allowed_caller = who == b"alice" || (who == b"bob" && !bob_revoked)
+        if !allowed_caller || value == 0 {
+            if st != 422 {
+                fail("step \(step): refused/unauthorized call must return 422, got \(st)")
+            }
+            map.insert(mut principal_used, clone(who), p_used + 1)
+            total_used += 1
+            map.insert(
+                mut records,
+                clone(pk),
+                KeyRecord(seq, value, revoke_bob, status: st, body: clone(body)),
+            )
+            list.push(mut replay_checks, (clone(who), clone(key), take payload, st, take body))
+            continue
+        }
+        // Accepted 201!
+        let expected_count = match map.get(accepted_counts, clone(who)) {
+            Some(n) => n + 1,
+            None => 1u64,
+        }
+        let expected_body = string.into_bytes("\"\(expected_count)\"")
+        if st != 201 || body != expected_body {
+            fail("step \(step): expected 201 \(expected_count), got \(st)")
+        }
+        map.insert(mut accepted_counts, clone(who), expected_count)
+        map.insert(mut principal_used, clone(who), p_used + 1)
+        total_used += 1
+        if revoke_bob {
+            bob_revoked = true
+        }
+        map.insert(
+            mut records,
+            clone(pk),
+            KeyRecord(seq, value, revoke_bob, status: st, body: clone(body)),
+        )
+        list.push(mut replay_checks, (clone(who), clone(key), take payload, st, take body))
+    }
+
+    // Phase 3: Clean shutdown -> disk image transfer -> reopen Place -> verify replay,
+    // conflict rejection, and Store consistency with ZERO duplicate handler executions.
+    let Ok(Stopped(_)) = runner.fixture.end(take served, 5000u64) else {
+        fail("fuzz inbox Place did not stop cleanly")
+    }
+    drop(take dir)
+    let image = result.unwrap(task.join(take disk))
+    let (dir2, disk2) = std.sim.fs.mount(tasks, c, take image, 262144, bytes 33554432)
+    let served2 = start_fuzz_inbox(c, r, tasks, n, trace_sink, dir2, true)
+    let addr2 = option.unwrap(runner.fixture.status(served2).addr)
+
+    for entry in replay_checks {
+        let (who, key, payload, want_status, want_body) = entry
+        let (
+            st,
+            body,
+            replayed,
+        ) = send_http(
+            n,
+            c,
+            addr2,
+            "POST",
+            "/fuzz",
+            Some(clone(key)),
+            Some(clone(who)),
+            false,
+            clone(payload),
+        )
+        if st != want_status || body != want_body || !replayed {
+            fail("post-reopen replay disagreed with pre-reopen receipt")
+        }
+        // Mutated payload for the same pre-reopen key must still be refused with 422.
+        let (
+            cst,
+            _,
+            crep,
+        ) = send_http(
+            n,
+            c,
+            addr2,
+            "POST",
+            "/fuzz",
+            Some(clone(key)),
+            Some(clone(who)),
+            false,
+            encode_msg(999999, 777, false),
+        )
+        if cst != 422 || crep {
+            fail("post-reopen conflict under existing key must return 422")
+        }
+    }
+
+    let Ok(Stopped(_)) = runner.fixture.end(take served2, 5000u64) else {
+        fail("reopened fuzz inbox Place did not stop cleanly")
+    }
+
+    // Phase 4: Inspect persisted Store directly to prove zero leaked writes and exact counts.
+    let mut db = result.unwrap(store.open(tasks, dir2, c, r, faults.settings()))
+    let h = result.unwrap(store.bind_declaration(mut db, Open, fuzz_schema))
+    let reader = result.unwrap(store.reader(db))
+    let snap = store.snapshot(db)
+    let check_store = store.look(
+        reader,
+        snap,
+        None,
+        (h, clone(accepted_counts), next_seq),
+        fn(tx, arg) -> Result[(), String] {
+            let (tables, want, max_seq) = arg
+            // Unauthorized `eve` must have ZERO rows in counts.
+            if result.unwrap(store.fetch(tx, tables.counts, b"eve")) != None {
+                return Error("unauthorized principal leaked into counts table")
+            }
+            for who in [b"alice", b"bob"] {
+                let got = result.unwrap(store.fetch(tx, tables.counts, clone(who)))
+                let exp: Option[u64] = match map.get(want, who) {
+                    Some(v) => Some(clone(v)),
+                    None => None,
+                }
+                if got != exp {
+                    return Error("persisted count disagreed with model")
+                }
+            }
+            for who in [b"alice", b"bob", b"eve"] {
+                for seq in 100u64 .. max_seq {
+                    let mut ek = clone(who)
+                    list.push(mut ek, b':')
+                    list.append(mut ek, string.into_bytes("\(seq)"))
+                    if let Some(
+                        (times, val),
+                    ) = result.unwrap(store.fetch(tx, tables.executions, ek)) {
+                        if who == b"eve" {
+                            return Error("unauthorized principal leaked into executions table")
+                        }
+                        if times != 1 {
+                            return Error("duplicate handler execution persisted in Store")
+                        }
+                        if val == 0 {
+                            return Error("rolled-back refusal leaked into executions table")
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+    )
+    let Ok(Seen(looked)) = check_store else {
+        fail("Store inspection failed")
+    }
+    if let Error(msg) = looked.value {
+        fail(msg)
+    }
+    result.unwrap(store.close(take db))
+    drop(take dir2)
+    let _ = result.unwrap(task.join(take disk2))
+    Ok(())
+}

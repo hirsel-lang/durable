@@ -114,13 +114,17 @@ fn cose(raw: Bytes, mut at: u64) -> Result[PublicKey, Error] {
         return Error(Rejected)
     }
     if kty == Some(1u8) && alg == Some(0x27u8) && crv == Some(6u8) && y == None {
-        if ed25519.weak_point(xb) {
+        if list.len(xb) != 32 || ed25519.weak_point(xb) {
             return Error(Rejected)
         }
+        let _ = std.jwt.ed25519_key(clone(xb)) ?=> |_| Rejected
         return Ok(EdKey(take xb))
     }
     if kty == Some(2u8) && alg == Some(0x26u8) && crv == Some(1u8) {
         let Some(take yb) = take y else {
+            return Error(Rejected)
+        }
+        if list.len(xb) != 32 || list.len(yb) != 32 {
             return Error(Rejected)
         }
         let _ = std.jwt.p256_key(xb, yb) ?=> |_| Rejected

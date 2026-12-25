@@ -1,0 +1,688 @@
+// Class-level adversarial fuzz, codec, boundary-arithmetic, and state-machine
+// invariant laws for `hirsel.ai/effect`.
+type IndexStep: send {
+    op: u64,
+    key: u64,
+    val: u64,
+    epoch_delta: u64,
+    seq_delta: u64,
+    bad_prev: bool,
+    abort: bool
+}
+
+type IndexCase: send {
+    steps: List[IndexStep]
+}
+
+fn pick_index_step(mut s: std.prop.Source) -> IndexStep {
+    IndexStep(
+        op: std.prop.below(mut s, 9),
+        key: std.prop.below(mut s, 6),
+        val: std.prop.below(mut s, 1000),
+        epoch_delta: std.prop.below(mut s, 4),
+        seq_delta: std.prop.below(mut s, 4),
+        bad_prev: std.prop.weighted(mut s, 1, 5),
+        abort: std.prop.weighted(mut s, 1, 8),
+    )
+}
+
+fn show_index_case(c: IndexCase, mut out: String) {
+    string.push(mut out, "steps=\(list.len(c.steps))")
+}
+
+fn index_cases() -> std.prop.Gen[IndexCase] {
+    std.prop.make(
+        fn(mut s: std.prop.Source) -> IndexCase {
+            let n = 1 + std.prop.below(mut s, 36)
+            let mut steps: List[IndexStep] = list.with_capacity(n)
+            for _ in 0u64 .. n {
+                list.push(mut steps, pick_index_step(mut s))
+            }
+            IndexCase(steps: take steps)
+        },
+        show_index_case,
+    )
+}
+
+fn mark_before(a: index.Mark, b: index.Mark) -> bool {
+    a.epoch < b.epoch || (a.epoch == b.epoch && a.seq < b.seq)
+}
+
+fn model_apply(
+    mut mark: index.Mark,
+    mut rows: Map[u64, u64],
+    push: index.Push[u64, u64],
+) -> index.ApplyResult {
+    if !mark_before(mark, push.at) {
+        return Ignored
+    }
+    let follows = if push.at.epoch == mark.epoch {
+        int.checked_add(mark.seq, 1u64) == Some(push.at.seq)
+    } else {
+        int.checked_add(mark.epoch, 1u64) == Some(push.at.epoch) && push.at.seq == 1
+    }
+    if push.previous != mark || !follows {
+        return Gap(clone(mark))
+    }
+    match push.change {
+        Upsert(k, v) => map.insert(mut rows, k, v),
+        Retract(k) => {
+            let _ = map.remove(mut rows, k)
+        },
+    }
+    mark = clone(push.at)
+    Applied
+}
+
+fn build_push(mark: index.Mark, step: IndexStep) -> index.Push[u64, u64] {
+    let prev = if step.bad_prev {
+        index.Mark(epoch: mark.epoch, seq: int.saturating_add(mark.seq, 1u64))
+    } else {
+        clone(mark)
+    }
+    let at = match step.op {
+        // Normal next sequence in current epoch.
+        0 | 1 => index.Mark(epoch: mark.epoch, seq: int.saturating_add(mark.seq, 1u64)),
+        // Normal epoch advance to (epoch + 1, 1).
+        2 => index.Mark(epoch: int.saturating_add(mark.epoch, 1u64), seq: 1u64),
+        // Duplicate at current watermark.
+        3 => clone(mark),
+        // Stale mark behind current watermark.
+        4 => index.Mark(
+            epoch: if mark.epoch > 0 && step.epoch_delta > 0 {
+                mark.epoch - 1
+            } else {
+                mark.epoch
+            },
+            seq: if mark.seq > 0 {
+                mark.seq - 1
+            } else {
+                0
+            },
+        ),
+        // Forward gap in sequence.
+        5 => index.Mark(
+            epoch: mark.epoch,
+            seq: int.saturating_add(mark.seq, 2u64 + step.seq_delta),
+        ),
+        // Epoch bump with bad seq (0 or >= 2).
+        6 => index.Mark(
+            epoch: int.saturating_add(mark.epoch, 1u64 + step.epoch_delta),
+            seq: if step.seq_delta == 0 {
+                0u64
+            } else {
+                1u64 + step.seq_delta
+            },
+        ),
+        // Boundary u64::MAX attacks.
+        7 => index.Mark(epoch: 18446744073709551615u64, seq: 18446744073709551615u64),
+        // Retract next sequence in current epoch.
+        _ => index.Mark(epoch: mark.epoch, seq: int.saturating_add(mark.seq, 1u64)),
+    }
+    let change: index.Change[u64, u64] = if step.op == 8 || (step.op == 1 && step.val % 2 == 0) {
+        Retract(step.key)
+    } else {
+        Upsert(step.key, step.val)
+    }
+    index.Push(previous: take prev, at: take at, change: take change)
+}
+
+type IndexEnv: send {
+    clock: Clock,
+    random: Random
+}
+
+fn apply_eq(a: index.ApplyResult, b: index.ApplyResult) -> bool {
+    match (a, b) {
+        (Applied, Applied) => true,
+        (Ignored, Ignored) => true,
+        (Gap(x), Gap(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn read_eq(a: index.Read[u64], b: index.Read[u64]) -> bool {
+    match (a, b) {
+        (Fresh(x), Fresh(y)) => x == y,
+        (Stale(x), Stale(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn run_index_case(take input: std.prop.Case[IndexCase, IndexEnv]) -> Result[(), String] waits {
+    let env = input.context
+    let mut db = result
+        .unwrap(store.memory(
+        env.clock,
+        env.random,
+        store.writer_opening(Memory, 33554432u64, store.default_settings()),
+    ))
+    let mut d = result.unwrap(store.declare(db, Migrate))
+    let idx = result.unwrap(index.declare(mut d, "fuzz", std.codec.key_u64(), std.codec.of_u64()))
+    let _ = result.unwrap(store.seal(mut db, take d))
+    let mut mark = index.Mark(epoch: 0, seq: 0)
+    let mut rows: Map[u64, u64] = map.new()
+    for step in input.value.steps {
+        let push = build_push(mark, step)
+        let mut trial_mark = clone(mark)
+        let mut trial_rows = clone(rows)
+        let expected = model_apply(mut trial_mark, mut trial_rows, push)
+        let args: (
+            index.Index[u64, u64],
+            index.Push[u64, u64],
+            bool,
+        ) = (clone(idx), clone(push), step.abort)
+        let tx_out = result
+            .unwrap(store.run(
+            mut db,
+            None,
+            args,
+            fn(mut tx, a) -> Result[index.ApplyResult, ()] {
+                let got = result.unwrap(index.apply(mut tx, a.0, a.1))
+                if a.2 {
+                    return Error(())
+                }
+                Ok(take got)
+            },
+        ))
+        match take tx_out {
+            Committed(done) => {
+                if step.abort {
+                    return Error("aborted transaction committed")
+                }
+                if !apply_eq(done.value, expected) {
+                    return Error("index.apply disagreed with reference model")
+                }
+                if mark_before(trial_mark, mark) {
+                    return Error("watermark regressed")
+                }
+                mark = take trial_mark
+                rows = take trial_rows
+            },
+            Aborted(_) => if !step.abort {
+                return Error("unexpected abort")
+            },
+            _ => return Error("unexpected store disposition"),
+        }
+        // Check reads against the model for every key and boundary freshness marks.
+        let reader = result.unwrap(store.reader(db))
+        let snap = store.snapshot(db)
+        let future = index.Mark(epoch: int.saturating_add(mark.epoch, 1u64), seq: 1u64)
+        let max_mark = index.Mark(epoch: 18446744073709551615u64, seq: 18446744073709551615u64)
+        let check_args: (
+            index.Index[u64, u64],
+            index.Mark,
+            index.Mark,
+            index.Mark,
+            Map[u64, u64],
+        ) = (clone(idx), clone(mark), take future, take max_mark, clone(rows))
+        let Seen(
+            store.Seen(value: take verified, ..),
+        ) = result
+            .unwrap(store.look(
+            reader,
+            snap,
+            None,
+            check_args,
+            fn(tx, a) -> Result[(), String] {
+                let (i, cur, next_m, max_m, expected_rows) = view a
+                for k in 0u64 .. 6u64 {
+                    let want: Option[u64] = match map.get(expected_rows, k) {
+                        Some(v) => Some(clone(v)),
+                        None => None,
+                    }
+                    let uncond = result.unwrap(index.get(tx, i, k, None))
+                    if !read_eq(uncond, Fresh(want)) {
+                        return Error("unconditional index.get diverged from model")
+                    }
+                    let exact = result.unwrap(index.get(tx, i, k, Some(clone(cur))))
+                    if !read_eq(exact, Fresh(want)) {
+                        return Error("exact-watermark index.get diverged from model")
+                    }
+                    let stale = result.unwrap(index.get(tx, i, k, Some(clone(next_m))))
+                    if !read_eq(stale, Stale(clone(cur))) {
+                        return Error("future-watermark index.get did not report Stale(cur)")
+                    }
+                    if mark_before(cur, max_m) {
+                        let at_max = result.unwrap(index.get(tx, i, k, Some(clone(max_m))))
+                        if !read_eq(at_max, Stale(clone(cur))) {
+                            return Error("u64::MAX watermark check did not report Stale")
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )) else {
+            return Error("snapshot look failed")
+        }
+        verified?
+    }
+    Ok(())
+}
+
+/// bug: `effect.index` loses monotonicity, misclassifies gaps/duplicates/stale pushes,
+/// overflows on `u64::MAX` marks, leaks rolled-back writes, or corrupts state across disk reopen.
+/// oracle: Exact reference model (`Map[u64, u64]` + monotonic `Mark`) across randomized push/abort
+/// sequences, `u64::MAX` overflow boundaries, and disk Store close + reopen.
+@test
+fn fuzz_index_watermark_and_reopen_invariants(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cfg = std.prop.config()
+    cfg.seed = 9001
+    cfg.cases = 120
+    cfg.max_shrinks = 40
+    cfg.case_bytes = 67108864
+    cfg.case_steps = 1 << 34
+    std.prop.check_tasks(tasks, IndexEnv(clock: c, random: r), cfg, index_cases(), run_index_case)?
+    // Explicit boundary + disk reopen verification: write through u64::MAX seq/epoch edges,
+    // close Store, reopen from disk, verify watermark & rows persist and continue advancing cleanly.
+    let dir = scratch(d)
+    let options = store.writer_opening(Directory, 134217728u64, store.default_settings())
+    let mut db = result.unwrap(store.open(tasks, dir, c, r, options))
+    let mut decl = result.unwrap(store.declare(db, Migrate))
+    let idx = result
+        .unwrap(index.declare(mut decl, "reopen", std.codec.key_u64(), std.codec.of_u64()))
+    let _ = result.unwrap(store.seal(mut db, take decl))
+    let first_tx = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        clone(idx),
+        fn(mut tx, i) -> Result[(), store.Error] {
+            let max_u64 = 18446744073709551615u64
+            let m0 = index.Mark(epoch: 0, seq: 0)
+            let m1 = index.Mark(epoch: 0, seq: 1)
+            let m2 = index.Mark(epoch: 1, seq: 1)
+            assert(apply_eq(
+                index.apply(
+                    mut tx,
+                    i,
+                    index.Push(
+                        previous: m0,
+                        at: index.Mark(epoch: max_u64, seq: max_u64),
+                        change: Upsert(1u64, 99u64),
+                    ),
+                )?,
+                Gap(m0),
+            ))
+            assert(apply_eq(
+                index.apply(
+                    mut tx,
+                    i,
+                    index.Push(previous: m0, at: m1, change: Upsert(1u64, 11u64)),
+                )?,
+                Applied,
+            ))
+            assert(apply_eq(
+                index.apply(
+                    mut tx,
+                    i,
+                    index.Push(previous: m1, at: m2, change: Upsert(2u64, 22u64)),
+                )?,
+                Applied,
+            ))
+            // Replay and retract-absent boundaries.
+            assert(apply_eq(
+                index.apply(
+                    mut tx,
+                    i,
+                    index.Push(previous: m0, at: m1, change: Upsert(1u64, 999u64)),
+                )?,
+                Ignored,
+            ))
+            assert(apply_eq(
+                index.apply(
+                    mut tx,
+                    i,
+                    index.Push(
+                        previous: m2,
+                        at: index.Mark(epoch: 1, seq: 2),
+                        change: Retract(99u64),
+                    ),
+                )?,
+                Applied,
+            ))
+            Ok(())
+        },
+    ))
+    let Committed(done) = first_tx else {
+        fail("disk index commit failed")
+    }
+    result.unwrap(store.durable(mut db, done.ticket))
+    result.unwrap(store.close(take db))
+    let mut reopened = result.unwrap(store.open(tasks, dir, c, r, options))
+    let mut decl2 = result.unwrap(store.declare(reopened, Open))
+    let idx2 = result
+        .unwrap(index.declare(mut decl2, "reopen", std.codec.key_u64(), std.codec.of_u64()))
+    let _ = result.unwrap(store.seal(mut reopened, take decl2))
+    let second_tx = result
+        .unwrap(store.run(
+        mut reopened,
+        None,
+        clone(idx2),
+        fn(mut tx, i) -> Result[(), store.Error] {
+            let m_after = index.Mark(epoch: 1, seq: 2)
+            assert(read_eq(index.get(tx, i, 1u64, Some(m_after))?, Fresh(Some(11u64))))
+            assert(read_eq(index.get(tx, i, 2u64, Some(m_after))?, Fresh(Some(22u64))))
+            assert(read_eq(index.get(tx, i, 99u64, Some(m_after))?, Fresh(None)))
+            // Pre-reopen pushes remain ignored; next push advances monotonically.
+            assert(apply_eq(
+                index.apply(
+                    mut tx,
+                    i,
+                    index.Push(
+                        previous: index.Mark(epoch: 0, seq: 1),
+                        at: index.Mark(epoch: 1, seq: 1),
+                        change: Retract(1u64),
+                    ),
+                )?,
+                Ignored,
+            ))
+            assert(apply_eq(
+                index.apply(
+                    mut tx,
+                    i,
+                    index.Push(
+                        previous: m_after,
+                        at: index.Mark(epoch: 1, seq: 3),
+                        change: Retract(1u64),
+                    ),
+                )?,
+                Applied,
+            ))
+            assert(read_eq(
+                index.get(tx, i, 1u64, Some(index.Mark(epoch: 1, seq: 3)))?,
+                Fresh(None),
+            ))
+            Ok(())
+        },
+    ))
+    let Committed(_) = second_tx else {
+        fail("post-reopen index commit failed")
+    }
+    result.unwrap(store.close(take reopened))
+    Ok(())
+}
+
+type HorizonCase {
+    place_a: String,
+    op_a: String,
+    val_a: u64,
+    mutate_place: bool,
+    mutate_op: bool,
+    mutate_val: bool,
+    recorded_ms: Option[u64],
+    current_ms: Option[u64],
+    authorized: bool
+}
+
+fn pick_opt_ms(mut s: std.prop.Source) -> Option[u64] {
+    match std.prop.below(mut s, 6) {
+        0 => None,
+        1 => Some(0u64),
+        2 => Some(1u64),
+        3 => Some(18446744073709551615u64),
+        4 => Some(18446744073709551614u64),
+        _ => Some(std.prop.below(mut s, 1000000u64)),
+    }
+}
+
+fn pick_adversarial_text(mut s: std.prop.Source) -> String {
+    match std.prop.below(mut s, 8) {
+        0 => string.from(""),
+        1 => string.from("replica"),
+        2 => string.from("with\"quotes\\and\nctrl"),
+        3 => string.from("a/b/../c?x=1#y"),
+        4 => string.from("null\0byte"),
+        5 => {
+            let mut big = string.new()
+            string.push_repeat(mut big, "x", 256)
+            take big
+        },
+        6 => string.from("unicode-αβγ-🚀"),
+        _ => string.from("op-\(std.prop.below(mut s, 100))"),
+    }
+}
+
+fn horizon_cases() -> std.prop.Gen[HorizonCase] {
+    std.prop.make(
+        fn(mut s: std.prop.Source) -> HorizonCase {
+            HorizonCase(
+                place_a: pick_adversarial_text(mut s),
+                op_a: pick_adversarial_text(mut s),
+                val_a: std.prop.below(mut s, 100000u64),
+                mutate_place: std.prop.weighted(mut s, 1, 4),
+                mutate_op: std.prop.weighted(mut s, 1, 4),
+                mutate_val: std.prop.weighted(mut s, 1, 4),
+                recorded_ms: pick_opt_ms(mut s),
+                current_ms: pick_opt_ms(mut s),
+                authorized: std.prop.below(mut s, 2) == 1,
+            )
+        },
+        fn(_c: HorizonCase, mut out: String) {
+            string.push(mut out, "horizon-case")
+        },
+    )
+}
+
+fn horizon_law(c: HorizonCase) -> Result[(), String] {
+    let format = errand_format()
+    let to_a = place.PlaceRef(place: clone(c.place_a), operation: clone(c.op_a))
+    let mut place_b = clone(c.place_a)
+    if c.mutate_place {
+        string.push(mut place_b, "!")
+    }
+    let mut op_b = clone(c.op_a)
+    if c.mutate_op {
+        string.push(mut op_b, "!")
+    }
+    let val_b = if c.mutate_val {
+        c.val_a + 1u64
+    } else {
+        c.val_a
+    }
+    let to_b = place.PlaceRef(place: take place_b, operation: take op_b)
+    let cmd_a = result.unwrap(place.command(take to_a, format, Errand(number: 1, value: c.val_a)))
+    let cmd_b = result.unwrap(place.command(take to_b, format, Errand(number: 1, value: val_b)))
+    // Command must survive std.codec round-trip identically.
+    let codec: std.codec.Codec[place.Command] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    let Ok(_) = std.codec.encode(codec, mut raw, clone(cmd_a)) else {
+        return Error("place.Command encode failed")
+    }
+    let Ok(decoded) = std.codec.decode(codec, raw) else {
+        return Error("place.Command decode failed")
+    }
+    let same = !c.mutate_place && !c.mutate_op && !c.mutate_val
+    let got = place.retry_horizon(decoded, c.recorded_ms, cmd_b, c.current_ms, c.authorized)
+    let expected: Option[u64] = match (c.recorded_ms, c.current_ms) {
+        (Some(a), Some(b)) if c.authorized && same => {
+            let m = order.min(a, b)
+            if m == 0 {
+                None
+            } else {
+                Some(m)
+            }
+        },
+        _ => None,
+    }
+    if got != expected {
+        return Error("retry_horizon disagreed with oracle")
+    }
+    Ok(())
+}
+
+type StatusPeer: send {
+    statuses: List[u64],
+    idx: u64,
+    saw_injected: bool
+}
+
+fn status_answer(
+    mut state: StatusPeer,
+    head: Bytes,
+    body: Bytes,
+    _fault: faults.PeerFault,
+    _notes: Sender[faults.Note],
+) -> (u64, Bytes) waits {
+    let text = result.unwrap(string.from_utf8(clone(head)))
+    let mut lower = string.new()
+    std.string.push_lower(mut lower, text)
+    if let Some(_) = std.string.find(lower, 0, "x-injected:") {
+        state.saw_injected = true
+    }
+    let code = if state.idx < list.len(state.statuses) {
+        state.statuses[state.idx]
+    } else {
+        200u64
+    }
+    state.idx += 1
+    (code, clone(body))
+}
+
+fn run_status_peer(take job: faults.FaultPeer[StatusPeer]) -> faults.PeerEnd[StatusPeer] waits {
+    faults.pump(take job, status_answer)
+}
+
+/// bug: `effect.place.command` / `retry_horizon` / `send` mishandles adversarial `PlaceRef`
+/// text, boundary horizons (`0`, `u64::MAX`), command mutation, missing routes, invalid keys,
+/// CRLF/NUL key bytes, or 2xx/4xx/5xx/lost-reply HTTP classifications.
+/// oracle: Exact `retry_horizon` specification over 400 randomized cases plus `NoRoute`,
+/// `InvalidKey`, header-injection immunity, and HTTP response classification against a mock peer.
+@test
+fn fuzz_place_codec_and_retry_horizon(c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let mut cfg = std.prop.config()
+    cfg.seed = 4242
+    cfg.cases = 400
+    std.prop.check(cfg, horizon_cases(), horizon_law)?
+    // Verify `place.send` rejects missing routes (`NoRoute`), rejects empty key (`InvalidKey`),
+    // safely encodes CRLF/NUL/oversized keys without header injection, and classifies
+    // 2xx -> Ok(Ack), 4xx -> Error(Refused(Ack)), 5xx / dropped reply -> None.
+    let (outside, port) = provide.net(bytes 65536)
+    let (notes, _seen): (Sender[faults.Note], Receiver[faults.Note]) = channel.new(64)
+    let (_resume, resumed): (Sender[()], Receiver[()]) = channel.new(1)
+    let peer_statuses: List[u64] = [200u64, 201u64, 400u64, 422u64, 500u64, 503u64, 200u64, 200u64]
+    let peer_faults: List[
+        faults.PeerFault,
+    ] = [Deliver, Deliver, Deliver, Deliver, Deliver, Deliver, LoseReply, Deliver]
+    let peer = task.spawn(
+        tasks,
+        bytes 4194304,
+        faults.FaultPeer(
+            port: take port,
+            notes: take notes,
+            resume: take resumed,
+            faults: take peer_faults,
+            line: faults.PeerLine(turn: 0, late: None),
+            state: StatusPeer(statuses: take peer_statuses, idx: 0, saw_injected: false),
+        ),
+        run_status_peer,
+    )
+    let mut routes = place.resolver(c, 2000)
+    let format = errand_format()
+    let missing_ref = place.PlaceRef(place: "absent", operation: "op")
+    let missing_cmd = result
+        .unwrap(place.command(clone(missing_ref), format, Errand(number: 1, value: 2)))
+    let Some(Error(NoRoute)) = place.send(routes, b"valid-key", take missing_cmd) else {
+        fail("expected NoRoute for ungranted PlaceRef")
+    }
+    let mut limits = std.http_client.limits(65536)
+    limits.redirects = Return
+    let pool = result.unwrap(std.http_client.pool(outside, c, tasks, System, PublicWeb1, limits))
+    let endpoint = result
+        .unwrap(std.http_client.endpoint(std.http_client.handle(pool), "https://peer.test"))
+    let cred = result.unwrap(secret.seal(b"tok", "tls_send(peer.test)"))
+    let present_ref = place.PlaceRef(place: "peer", operation: "push")
+    place.grant(mut routes, clone(present_ref), take endpoint, "/push", take cred)
+    let cmd_empty = result
+        .unwrap(place.command(clone(present_ref), format, Errand(number: 1, value: 2)))
+    let Some(Error(InvalidKey)) = place.send(routes, b"", take cmd_empty) else {
+        fail("expected InvalidKey for empty idempotency key")
+    }
+    // 1. 200 with CRLF/NUL/high-byte key: must succeed with zero header injection.
+    let crlf_key: Bytes = [
+        13u8,
+        10u8,
+        b'X',
+        b'-',
+        b'I',
+        b'n',
+        b'j',
+        b'e',
+        b'c',
+        b't',
+        b'e',
+        b'd',
+        b':',
+        b' ',
+        b'1',
+        0u8,
+        255u8,
+    ]
+    let c1 = result.unwrap(place.command(clone(present_ref), format, Errand(number: 1, value: 10)))
+    let Some(Ok(ack1)) = place.send(routes, crlf_key, take c1) else {
+        fail("expected 200 Ack for binary/CRLF key")
+    }
+    if ack1.status != 200 {
+        fail("expected status 200")
+    }
+    // 2. 201 with 512-byte key: must succeed as 2xx Ack.
+    let mut huge_key: Bytes = list.with_capacity(512)
+    list.fill(mut huge_key, 512, b'a')
+    let c2 = result.unwrap(place.command(clone(present_ref), format, Errand(number: 2, value: 20)))
+    let Some(Ok(ack2)) = place.send(routes, huge_key, take c2) else {
+        fail("expected 201 Ack for 512-byte key")
+    }
+    if ack2.status != 201 {
+        fail("expected status 201")
+    }
+    // 3. 400 -> Error(Refused(Ack(400))).
+    let c3 = result.unwrap(place.command(clone(present_ref), format, Errand(number: 3, value: 30)))
+    let Some(Error(Refused(ack3))) = place.send(routes, b"k3", take c3) else {
+        fail("expected Refused for 400")
+    }
+    if ack3.status != 400 {
+        fail("expected status 400")
+    }
+    // 4. 422 -> Error(Refused(Ack(422))).
+    let c4 = result.unwrap(place.command(clone(present_ref), format, Errand(number: 4, value: 40)))
+    let Some(Error(Refused(ack4))) = place.send(routes, b"k4", take c4) else {
+        fail("expected Refused for 422")
+    }
+    if ack4.status != 422 {
+        fail("expected status 422")
+    }
+    // 5. 500 -> None (in doubt).
+    let c5 = result.unwrap(place.command(clone(present_ref), format, Errand(number: 5, value: 50)))
+    if let Some(_) = place.send(routes, b"k5", take c5) {
+        fail("expected None for 500")
+    }
+    // 6. 503 -> None (in doubt).
+    let c6 = result.unwrap(place.command(clone(present_ref), format, Errand(number: 6, value: 60)))
+    if let Some(_) = place.send(routes, b"k6", take c6) {
+        fail("expected None for 503")
+    }
+    // 7. LoseReply (dropped connection before response) -> None (in doubt).
+    let c7 = result.unwrap(place.command(clone(present_ref), format, Errand(number: 7, value: 70)))
+    if let Some(_) = place.send(routes, b"k7", take c7) {
+        fail("expected None for LoseReply")
+    }
+    // 8. Subsequent 200 recovers cleanly on the same resolver/pool.
+    let c8 = result.unwrap(place.command(clone(present_ref), format, Errand(number: 8, value: 80)))
+    let Some(Ok(ack8)) = place.send(routes, b"k8", take c8) else {
+        fail("expected 200 recovery after transient errors")
+    }
+    if ack8.status != 200 {
+        fail("expected status 200 on recovery")
+    }
+    faults.hang_up(outside)
+    let ended = faults.joined(task.join(take peer))
+    if ended.state.saw_injected {
+        fail("idempotency key injected an HTTP header")
+    }
+    Ok(())
+}

@@ -17,6 +17,7 @@ pkg_v1.Package(
             ("generated.hirsel", "laws"),
             ("retry-laws.hirsel", "laws"),
             ("turn-laws.hirsel", "laws"),
+            ("fuzz-laws.hirsel", "laws"),
         ],
         dependencies: Some([
             (

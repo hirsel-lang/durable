@@ -71,6 +71,7 @@ pkg_v1.Package(
             ("command-former-receiver.hirsel", "laws"),
             ("command-former-receiver-laws.hirsel", "laws"),
             ("delivery-generated.hirsel", "laws"),
+            ("fuzz-laws.hirsel", "laws"),
         ],
         dependencies: Some([
             (

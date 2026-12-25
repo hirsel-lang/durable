@@ -25,6 +25,7 @@ pkg_v1.Package(
             ("laws.hirsel", "laws"),
             ("peer-law.hirsel", "laws"),
             ("generated.hirsel", "laws"),
+            ("fuzz-laws.hirsel", "laws"),
         ],
         dependencies: Some([
             (
@@ -64,6 +65,10 @@ pkg_v1.Package(
                 ),
             ),
             ("hirsel.ai/inbox@1/laws/keyed_delivery", TestRun(root_limit: Some(1342177280))),
+            (
+                "hirsel.ai/inbox@1/laws/fuzz_inbox_adversarial_http_idempotency_and_reopen",
+                TestRun(root_limit: Some(1342177280)),
+            ),
         ],
     )),
 )

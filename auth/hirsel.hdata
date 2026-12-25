@@ -52,6 +52,7 @@ pkg_v1.Package(
             ("edge-law.hirsel", "laws"),
             ("oauth-server-law.hirsel", "laws"),
             ("oauth-server-rows-law.hirsel", "oauth_server"),
+            ("fuzz-laws.hirsel", "laws"),
         ],
         dependencies: Some([("jwtbind", Toolchain(package: "jwtbind", major: 1, authority: []))]),
         root_limit: Some(134217728),

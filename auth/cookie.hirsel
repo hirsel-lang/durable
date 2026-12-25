@@ -71,10 +71,18 @@ pub fn read_cookie(req: std.http.Request, spec: CookieSpec) -> Result[String, Co
             }
             let start = pair.value.start
             let end = pair.value.end
-            let value = if end > start && field[start] == b'"' {
+            let value = if end > start && (field[start] == b'"' || field[end - 1] == b'"') {
+                if end < start + 2 || field[start] != b'"' || field[end - 1] != b'"' {
+                    return Error(Malformed)
+                }
                 list.slice(field, start + 1, end - 1)
             } else {
                 list.slice(field, start, end)
+            }
+            for b in value {
+                if b == b'"' {
+                    return Error(Malformed)
+                }
             }
             found = Some(string.from_utf8(clone(value)) ?=> |_| Malformed)
         }

@@ -495,9 +495,18 @@ fn loopback_ip(host: String) -> bool {
     host == "127.0.0.1" || host == "::1" || host == "[::1]"
 }
 
+fn has_unsafe_url_byte(text: String) -> bool {
+    for b in string.as_bytes(text) {
+        if b < 32 || b == 127 || b == b'\\' {
+            return true
+        }
+    }
+    false
+}
+
 /// An absolute URL without userinfo or fragment, https or (on a loopback host) http.
 fn web_url(text: String) -> Option[std.uri.Uri] {
-    if string.byte_len(text) == 0 || string.byte_len(text) > URI_MAX {
+    if string.byte_len(text) == 0 || string.byte_len(text) > URI_MAX || has_unsafe_url_byte(text) {
         return None
     }
     let Ok(u) = std.uri.parse(text) else {
@@ -507,6 +516,16 @@ fn web_url(text: String) -> Option[std.uri.Uri] {
         return None
     }
     if let Some(_) = u.fragment {
+        return None
+    }
+    if u.port != None {
+        let Some(port) = std.uri.port_number(text, u) else {
+            return None
+        }
+        if port == 0 {
+            return None
+        }
+    } else if u.path.start > 0 && string.as_bytes(text)[u.path.start - 1] == b':' {
         return None
     }
     let Some(host) = host_text(text, u) else {
@@ -736,6 +755,7 @@ pub fn server(take cfg: Config) -> Result[Server, ConfigError] {
     if !std.string.starts_with(cfg.sign_in, "/")
         || std.string.starts_with(cfg.sign_in, "//")
         || string.byte_len(cfg.sign_in) > PATH_MAX
+        || has_unsafe_url_byte(cfg.sign_in)
         || cfg.return_to_param == "" {
         return Error(BadSignIn)
     }
@@ -972,12 +992,14 @@ fn read_form(mut body: std.http.Responder) -> Result[Fields, u16] waits {
 }
 
 fn field(fields: Fields, name: String) -> Result[Option[String], ()] {
+    let mut seen = false
     let mut found: Option[String] = None
     for (k, v) in fields {
         if k == name {
-            if let Some(_) = found {
+            if seen {
                 return Error(())
             }
+            seen = true
             if v != "" {
                 found = Some(clone(v))
             }

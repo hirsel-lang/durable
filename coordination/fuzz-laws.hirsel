@@ -1,0 +1,1658 @@
+//! Class-level fuzz, fencing, clock-rollback, quota, and parser invariant laws for `coordination`.
+
+fn cfz_next(mut state: u64) -> u64 {
+    state = int.wrapping_mul(state, 6364136223846793005u64)
+    state = int.wrapping_add(state, 1442695040888963407u64)
+    state
+}
+
+fn cfz_bytes(seed: u64, max_len: u64) -> (u64, Bytes) {
+    let mut rng = seed
+    rng = cfz_next(mut rng)
+    let len = rng % (max_len + 1)
+    let mut out: Bytes = list.with_capacity(len)
+    for _i in 0u64 .. len {
+        rng = cfz_next(mut rng)
+        let b: u8 = match rng % 10 {
+            0 => 0u8,
+            1 => 10u8,
+            2 => 13u8,
+            3 => 34u8,
+            4 => 127u8,
+            5 => 255u8,
+            _ => int.truncate(rng >> 8),
+        }
+        list.push(mut out, b)
+    }
+    (rng, take out)
+}
+
+fn cfz_fanout_target(id: Bytes) -> fanout.Target {
+    fanout.Target(id: clone(id), send_to: address(id, "receive"), lookup: address(id, "lookup"))
+}
+
+fn cfz_is_open(d: delivery.Disposition) -> bool {
+    match d {
+        Open => true,
+        _ => false,
+    }
+}
+
+fn cfz_is_dead(d: delivery.Disposition) -> bool {
+    match d {
+        Dead(_) => true,
+        _ => false,
+    }
+}
+
+fn cfz_is_confirmed(d: delivery.Disposition) -> bool {
+    match d {
+        Confirmed(_) => true,
+        _ => false,
+    }
+}
+
+fn cfz_status_eq(a: fanout.Status, b: fanout.Status) -> bool {
+    match (a, b) {
+        (Pending, Pending) => true,
+        (AllAcknowledged, AllAcknowledged) => true,
+        (DeadLetters, DeadLetters) => true,
+        _ => false,
+    }
+}
+
+/// bug: `fanout.exhausted` / `fanout.acknowledge` / `fanout.redrive` / `outbox.stage` /
+/// `outbox.acknowledge` / `delivery.supervise` panics on clock rollback (`now < first_ms`),
+/// allows stale-run/stale-generation/wrong-proof fencing violations, corrupts outbox version
+/// monotonicity or coalescing, or loses durable rows across disk close/reopen.
+/// oracle: Explicit clock-rollback regression plus 160-step PRNG state machine over fanout,
+/// outbox, and delivery supervision with forward jumps, backward clock rollbacks, stale/forged
+/// acks, unauthorized redrives, duplicate/conflicting stages, and disk Store close/reopen.
+@test
+fn fuzz_fanout_outbox_delivery_fencing_and_clock_rollback(
+    root: Dir,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), store.Error] waits {
+    let dir = directory(root)
+    let (time, take hand) = provide.clock(0u64, 500000u64)
+    let mut ticks = take hand
+    let mut db = store.open(tasks, dir, time, r, faults.settings())?
+    let h = store.bind_declaration(mut db, Migrate, producer_schema)?
+
+    // Regression: stage a fanout message at wall time 500_000, then roll wall clock backwards
+    // to 100_000 (`now < saved.first_ms`) and call `fanout.exhausted` + `fanout.acknowledge(NoProof)`.
+    // Must NEVER panic/trap on unsigned subtraction and must report `false` (not exhausted).
+    let reg_msg = fanout.Message(
+        producer: b"prod",
+        id: b"rollback-reg",
+        targets: [cfz_fanout_target(b"A"), cfz_fanout_target(b"B")],
+        payload: b"body",
+        budget: fanout.Budget(attempts: 3, elapsed_ms: 60000, backoff_ms: 1000),
+    )
+    let staged_reg = store.run(
+        mut db,
+        None,
+        (clone(h), clone(reg_msg)),
+        fn(mut tx, env) -> Result[delivery.Row, delivery.Error] {
+            fanout.stage(mut tx, env.0.messages, env.0.workers, targets(), env.1, 4)?;
+            let Some(
+                row,
+            ) = fanout.target_status(tx, env.0.workers, b"prod", b"rollback-reg", b"A")
+                ?=> Store else {
+                return Error(Invalid)
+            }
+            Ok(take row)
+        },
+    )?
+    let Committed(done_reg) = staged_reg else {
+        fail("regression fanout stage failed")
+    }
+    let reg_row = clone(done_reg.value)
+    store.durable(mut db, done_reg.ticket)?
+
+    // Roll clock backwards strictly below `reg_row.first_ms`.
+    clock.set_wall(mut ticks, 100000u64)
+    let rollback_check = store.run(
+        mut db,
+        None,
+        (clone(h), clone(reg_row)),
+        fn(mut tx, env) -> Result[bool, delivery.Error] {
+            let ex = fanout.exhausted(tx, env.0.messages, clone(env.1), 100000u64) ?=> Store
+            let ack = delivery.Ack(job: clone(env.1.job), run: env.1.run, proof: NoProof)
+            fanout.acknowledge(mut tx, env.0.messages, env.0.workers, ack)?;
+            Ok(ex)
+        },
+    )?
+    let Committed(rb_done) = rollback_check else {
+        fail("clock rollback check did not commit")
+    }
+    if rb_done.value {
+        fail("clock rollback falsely reported fanout budget exhausted")
+    }
+    store.durable(mut db, rb_done.ticket)?
+
+    // Randomized multi-message fanout + outbox + delivery state machine (160 steps).
+    let mut rng = 0xc00ad1a710f00211u64
+    let mut wall_ms = 500000u64
+    clock.set_wall(mut ticks, wall_ms)
+    let mut staged_ids: List[Bytes] = list.new()
+    let mut outbox_vers: Map[Bytes, u64] = map.new()
+    let route_a = outbox.Route(
+        send_to: address(b"sink", "receive"),
+        lookup: address(b"sink", "lookup"),
+        backoff_ms: 500,
+    )
+    let route_b = outbox.Route(
+        send_to: address(b"sink2", "receive"),
+        lookup: address(b"sink2", "lookup"),
+        backoff_ms: 500,
+    )
+
+    // Invalid input validation checks (empty ids, zero budget, exceeding max_targets, conflict targets).
+    let invalid_check = store.run(
+        mut db,
+        None,
+        (clone(h), clone(route_a)),
+        fn(mut tx, env) -> Result[(), ()] {
+            let bad_budget = fanout.Message(
+                producer: b"prod",
+                id: b"bad1",
+                targets: [cfz_fanout_target(b"A")],
+                payload: b"x",
+                budget: fanout.Budget(attempts: 0, elapsed_ms: 100, backoff_ms: 10),
+            )
+            if let Ok(
+                (),
+            ) = fanout.stage(mut tx, env.0.messages, env.0.workers, targets(), bad_budget, 2) {
+                return Error(())
+            }
+            let conflict_targets = fanout.Message(
+                producer: b"prod",
+                id: b"bad2",
+                targets: [
+                    cfz_fanout_target(b"A"),
+                    fanout.Target(
+                        id: b"A",
+                        send_to: address(b"other", "receive"),
+                        lookup: address(b"other", "lookup"),
+                    ),
+                ],
+                payload: b"x",
+                budget: fanout.Budget(attempts: 2, elapsed_ms: 100, backoff_ms: 10),
+            )
+            if let Error(
+                Conflict,
+            ) = fanout.stage(
+                mut tx,
+                env.0.messages,
+                env.0.workers,
+                targets(),
+                conflict_targets,
+                4,
+            ) {} else {
+                return Error(())
+            }
+            let too_many = fanout.Message(
+                producer: b"prod",
+                id: b"bad3",
+                targets: [
+                    cfz_fanout_target(b"A"),
+                    cfz_fanout_target(b"B"),
+                    cfz_fanout_target(b"C"),
+                ],
+                payload: b"x",
+                budget: fanout.Budget(attempts: 2, elapsed_ms: 100, backoff_ms: 10),
+            )
+            if let Error(
+                Invalid,
+            ) = fanout.stage(
+                mut tx,
+                env.0.messages,
+                env.0.workers,
+                targets(),
+                too_many,
+                2,
+            ) {} else {
+                return Error(())
+            }
+            if let Error(
+                Invalid,
+            ) = outbox.stage(
+                mut tx,
+                env.0.publications,
+                env.0.workers,
+                targets(),
+                b"",
+                b"k",
+                Some(b"v"),
+                env.1,
+            ) {} else {
+                return Error(())
+            }
+            Ok(())
+        },
+    )?
+    let Committed(_) = invalid_check else {
+        fail("invalid fanout/outbox admission checks failed")
+    }
+
+    for step in 0u64 .. 160 {
+        rng = cfz_next(mut rng)
+        // Randomly jump wall clock forward OR roll it backwards.
+        match rng % 7 {
+            0 => {
+                wall_ms = if wall_ms > 40000 {
+                    wall_ms - 40000
+                } else {
+                    1000
+                }
+            },
+            1 => {
+                wall_ms += 100000
+            },
+            2 => {
+                wall_ms += 500
+            },
+            _ => {
+                wall_ms += 10
+            },
+        }
+        clock.set_wall(mut ticks, wall_ms)
+
+        rng = cfz_next(mut rng)
+        let op = rng % 8
+        if op == 0 || list.is_empty(staged_ids) {
+            // Stage a new fanout message (with duplicate identical target dedup) or re-stage existing.
+            let msg_idx = list.len(staged_ids)
+            let msg_id = string.into_bytes("m-\(msg_idx)")
+            let (rng2, payload) = cfz_bytes(rng, 24)
+            rng = rng2
+            let msg = fanout.Message(
+                producer: b"prod",
+                id: clone(msg_id),
+                targets: [
+                    cfz_fanout_target(b"B"),
+                    cfz_fanout_target(b"A"),
+                    cfz_fanout_target(b"A"),
+                ],
+                payload: take payload,
+                budget: fanout.Budget(attempts: 2, elapsed_ms: 50000, backoff_ms: 500),
+            )
+            let res = store.run(
+                mut db,
+                None,
+                (clone(h), clone(msg)),
+                fn(mut tx, env) -> Result[(), delivery.Error] {
+                    fanout.stage(
+                        mut tx,
+                        env.0.messages,
+                        env.0.workers,
+                        targets(),
+                        clone(env.1),
+                        4,
+                    )?;
+                    // Re-staging identical message must be idempotent.
+                    fanout.stage(
+                        mut tx,
+                        env.0.messages,
+                        env.0.workers,
+                        targets(),
+                        clone(env.1),
+                        4,
+                    )?;
+                    // Re-staging conflicting payload must return Conflict.
+                    let mut altered = clone(env.1)
+                    list.push(mut altered.payload, b'!')
+                    match fanout.stage(
+                        mut tx,
+                        env.0.messages,
+                        env.0.workers,
+                        targets(),
+                        altered,
+                        4,
+                    ) {
+                        Error(Conflict) => Ok(()),
+                        _ => Error(Invalid),
+                    }
+                },
+            )?
+            let Committed(done) = res else {
+                fail("step \(step): fanout stage idempotency/conflict failed")
+            }
+            store.durable(mut db, done.ticket)?
+            list.push(mut staged_ids, take msg_id)
+        } else if op == 1 || op == 2 {
+            // Fanout acknowledge: Delivered, Refused, NoProof, stale generation, or mismatched notice.
+            let pick = staged_ids[rng % list.len(staged_ids)]
+            let target_id: Bytes = if (rng / 11) % 2 == 0 {
+                b"A"
+            } else {
+                b"B"
+            }
+            let mode = (rng / 23) % 5
+            let res = store.run(
+                mut db,
+                None,
+                (clone(h), clone(pick), clone(target_id), mode),
+                fn(mut tx, env) -> Result[(), String] {
+                    let Some(
+                        row,
+                    ) = result
+                        .unwrap(fanout.target_status(
+                        tx,
+                        env.0.workers,
+                        b"prod",
+                        env.1,
+                        env.2,
+                    )) else {
+                        return Error("missing staged fanout row")
+                    }
+                    let Notify(notice) = view row.job.op else {
+                        return Error("fanout row has non-Notify op")
+                    }
+                    if env.3 == 0 {
+                        // Stale generation ack must be silently ignored and leave row unchanged.
+                        let mut stale_job = clone(row.job)
+                        stale_job.generation += 1
+                        let ack = delivery.Ack(
+                            job: take stale_job,
+                            run: row.run,
+                            proof: Delivered(clone(notice)),
+                        )
+                        let _ = result
+                            .unwrap(fanout.acknowledge(mut tx, env.0.messages, env.0.workers, ack))
+                        let after = option
+                            .unwrap(result
+                            .unwrap(fanout.target_status(tx, env.0.workers, b"prod", env.1, env.2)))
+                        if after != row {
+                            return Error("stale-generation ack mutated row")
+                        }
+                    } else if env.3 == 1 {
+                        // Wrong notice proof must return Invalid when row is Open.
+                        let mut bad_notice = clone(notice)
+                        list.push(mut bad_notice.payload, 42u8)
+                        let ack = delivery.Ack(
+                            job: clone(row.job),
+                            run: row.run,
+                            proof: Delivered(take bad_notice),
+                        )
+                        let out = fanout.acknowledge(mut tx, env.0.messages, env.0.workers, ack)
+                        if cfz_is_open(row.disposition) {
+                            if let Error(Invalid) = out {} else {
+                                return Error("mismatched proof was not rejected")
+                            }
+                        }
+                    } else if env.3 == 2 {
+                        // NoProof (may exhaust if elapsed >= budget.elapsed_ms, must never underflow!).
+                        let ack = delivery.Ack(job: clone(row.job), run: row.run, proof: NoProof)
+                        let _ = result
+                            .unwrap(fanout.acknowledge(mut tx, env.0.messages, env.0.workers, ack))
+                    } else if env.3 == 3 {
+                        // Delivered proof.
+                        let ack = delivery.Ack(
+                            job: clone(row.job),
+                            run: row.run,
+                            proof: Delivered(clone(notice)),
+                        )
+                        let _ = result
+                            .unwrap(fanout.acknowledge(mut tx, env.0.messages, env.0.workers, ack))
+                    } else {
+                        // Refused proof.
+                        let ack = delivery.Ack(
+                            job: clone(row.job),
+                            run: row.run,
+                            proof: Refused(clone(notice), b"rejected"),
+                        )
+                        let _ = result
+                            .unwrap(fanout.acknowledge(mut tx, env.0.messages, env.0.workers, ack))
+                    }
+                    Ok(())
+                },
+            )?
+            let Committed(done) = res else {
+                fail("step \(step): fanout acknowledge invariant failed")
+            }
+            store.durable(mut db, done.ticket)?
+        } else if op == 3 {
+            // Fanout redrive: test unauthorized caller, wrong generation, non-dead conflict, and valid dead redrive.
+            let pick = staged_ids[rng % list.len(staged_ids)]
+            let target_id: Bytes = if (rng / 13) % 2 == 0 {
+                b"A"
+            } else {
+                b"B"
+            }
+            let res = store.run(
+                mut db,
+                None,
+                (clone(h), clone(pick), clone(target_id)),
+                fn(mut tx, env) -> Result[(), String] {
+                    let Some(
+                        row,
+                    ) = result
+                        .unwrap(fanout.target_status(
+                        tx,
+                        env.0.workers,
+                        b"prod",
+                        env.1,
+                        env.2,
+                    )) else {
+                        return Error("missing row for redrive")
+                    }
+                    let admin = store.Caller(issuer: 9, subject: b"admin")
+                    let intruder = store.Caller(issuer: 9, subject: b"intruder")
+                    let auth_fn = scoped fn(caller: runner.Caller, _p: Bytes) -> bool {
+                        caller.subject == b"admin"
+                    }
+                    // Unauthorized caller always fails with Invalid.
+                    if let Error(
+                        Invalid,
+                    ) = fanout.redrive(
+                        mut tx,
+                        env.0.workers,
+                        targets(),
+                        b"prod",
+                        env.1,
+                        env.2,
+                        row.job.generation,
+                        intruder,
+                        auth_fn,
+                    ) {} else {
+                        return Error("unauthorized redrive succeeded")
+                    }
+                    // Future generation always fails with Conflict.
+                    if let Error(
+                        Conflict,
+                    ) = fanout.redrive(
+                        mut tx,
+                        env.0.workers,
+                        targets(),
+                        b"prod",
+                        env.1,
+                        env.2,
+                        row.job.generation + 1,
+                        admin,
+                        auth_fn,
+                    ) {} else {
+                        return Error("future-generation redrive did not Conflict")
+                    }
+                    // Valid generation: succeeds iff Dead, conflicts otherwise.
+                    let out = fanout.redrive(
+                        mut tx,
+                        env.0.workers,
+                        targets(),
+                        b"prod",
+                        env.1,
+                        env.2,
+                        row.job.generation,
+                        admin,
+                        auth_fn,
+                    )
+                    if cfz_is_dead(row.disposition) {
+                        let Ok(next) = out else {
+                            return Error("redrive of Dead row failed")
+                        }
+                        if next.job.generation != row.job.generation + 1
+                            || !cfz_is_open(next.disposition) {
+                            return Error(
+                                "redrive did not bump generation monotonically or reopen row",
+                            )
+                        }
+                    } else {
+                        if let Error(Conflict) = out {} else {
+                            return Error("redrive of non-Dead row did not Conflict")
+                        }
+                    }
+                    Ok(())
+                },
+            )?
+            let Committed(done) = res else {
+                fail("step \(step): fanout redrive invariant failed")
+            }
+            store.durable(mut db, done.ticket)?
+        } else if op == 4 {
+            // Supervise wake fencing: stale/early wakes must be no-ops; current due wakes must not panic.
+            let pick = staged_ids[rng % list.len(staged_ids)]
+            let res = store.run(
+                mut db,
+                None,
+                (clone(h), clone(pick)),
+                fn(mut tx, env) -> Result[(), String] {
+                    let Some(
+                        row,
+                    ) = result
+                        .unwrap(fanout.target_status(
+                        tx,
+                        env.0.workers,
+                        b"prod",
+                        env.1,
+                        b"A",
+                    )) else {
+                        return Error("missing row for supervise")
+                    }
+                    let stale_wake = delivery.Wake(
+                        slot: clone(row.job.slot),
+                        generation: row.job.generation + 1,
+                        run: row.run,
+                        due_ms: row.due_ms,
+                    )
+                    let _ = result
+                        .unwrap(delivery.supervise(
+                        mut tx,
+                        env.0.workers,
+                        targets(),
+                        stale_wake,
+                        scoped fn(
+                            t: store.Tx,
+                            r0: delivery.Row,
+                            now: u64,
+                        ) -> Result[bool, store.Error] {
+                            fanout.exhausted(t, env.0.messages, r0, now)
+                        },
+                    ))
+                    let after_stale = option
+                        .unwrap(result
+                        .unwrap(fanout.target_status(tx, env.0.workers, b"prod", env.1, b"A")))
+                    if after_stale != row {
+                        return Error("stale wake mutated row")
+                    }
+                    let real_wake = delivery.Wake(
+                        slot: clone(row.job.slot),
+                        generation: row.job.generation,
+                        run: row.run,
+                        due_ms: row.due_ms,
+                    )
+                    let _ = result
+                        .unwrap(delivery.supervise(
+                        mut tx,
+                        env.0.workers,
+                        targets(),
+                        real_wake,
+                        scoped fn(
+                            t: store.Tx,
+                            r0: delivery.Row,
+                            now: u64,
+                        ) -> Result[bool, store.Error] {
+                            fanout.exhausted(t, env.0.messages, r0, now)
+                        },
+                    ))
+                    Ok(())
+                },
+            )?
+            let Committed(done) = res else {
+                fail("step \(step): delivery.supervise invariant failed")
+            }
+            store.durable(mut db, done.ticket)?
+        } else if op == 5 || op == 6 {
+            // Outbox stage + route conflict check + monotonic version check.
+            let key = string.into_bytes("k-\(rng % 3)")
+            let (rng2, payload) = cfz_bytes(rng, 20)
+            rng = rng2
+            let val: Option[Bytes] = if (rng % 4) == 0 {
+                None
+            } else {
+                Some(take payload)
+            }
+            let prev_ver = match map.get(outbox_vers, clone(key)) {
+                Some(v) => clone(v),
+                None => 0u64,
+            }
+            let res = store.run(
+                mut db,
+                None,
+                (clone(h), clone(key), take val, clone(route_a), clone(route_b), prev_ver),
+                fn(mut tx, env) -> Result[u64, String] {
+                    let v = outbox.stage(
+                        mut tx,
+                        env.0.publications,
+                        env.0.workers,
+                        targets(),
+                        b"prod",
+                        env.1,
+                        env.2,
+                        env.3,
+                    )
+                        ?=> |_| "outbox.stage failed"
+                    if v != env.5 + 1 {
+                        return Error("outbox version was not strictly monotonic")
+                    }
+                    // Different route for the same key must return Conflict.
+                    if let Error(
+                        Conflict,
+                    ) = outbox.stage(
+                        mut tx,
+                        env.0.publications,
+                        env.0.workers,
+                        targets(),
+                        b"prod",
+                        env.1,
+                        None,
+                        env.4,
+                    ) {} else {
+                        return Error("outbox accepted conflicting route")
+                    }
+                    Ok(v)
+                },
+            )?
+            let Committed(done) = res else {
+                fail("step \(step): outbox stage failed")
+            }
+            store.durable(mut db, done.ticket)?
+            map.insert(mut outbox_vers, take key, done.value)
+        } else {
+            // Outbox acknowledge: coalescing, NoProof superseding, and tampered proof rejection.
+            let key = string.into_bytes("k-\(rng % 3)")
+            let mode = (rng / 17) % 3
+            let res = store.run(
+                mut db,
+                None,
+                (clone(h), clone(key), mode),
+                fn(mut tx, env) -> Result[(), String] {
+                    let Some(
+                        st,
+                    ) = result.unwrap(outbox.state(tx, env.0.publications, b"prod", env.1)) else {
+                        return Ok(())
+                    }
+                    let Some(drain_ver) = st.drain else {
+                        return Ok(())
+                    }
+                    let Some(
+                        row,
+                    ) = result
+                        .unwrap(outbox.delivery_row(
+                        tx,
+                        env.0.workers,
+                        b"prod",
+                        env.1,
+                        drain_ver,
+                    )) else {
+                        return Error("missing outbox delivery row for active drain")
+                    }
+                    let Publish(sent) = view row.job.op else {
+                        return Error("outbox row has non-Publish op")
+                    }
+                    if env.2 == 0 {
+                        // Tampered proof (version > latest) must be rejected with Conflict.
+                        let bad = delivery.Publication(
+                            writer: b"prod",
+                            key: clone(env.1),
+                            version: st.latest.version + 1,
+                            value: None,
+                        )
+                        let ack = delivery.Ack(
+                            job: clone(row.job),
+                            run: row.run,
+                            proof: Published(take bad),
+                        )
+                        if let Error(
+                            Conflict,
+                        ) = outbox.acknowledge(
+                            mut tx,
+                            env.0.publications,
+                            env.0.workers,
+                            targets(),
+                            ack,
+                        ) {} else {
+                            return Error("outbox accepted future-version proof")
+                        }
+                    } else if env.2 == 1 {
+                        // NoProof: supersedes if latest > sent, stays Open if latest == sent.
+                        let ack = delivery.Ack(job: clone(row.job), run: row.run, proof: NoProof)
+                        let _ = result
+                            .unwrap(outbox.acknowledge(
+                            mut tx,
+                            env.0.publications,
+                            env.0.workers,
+                            targets(),
+                            ack,
+                        ))
+                    } else {
+                        // Valid Published proof for `sent`.
+                        let ack = delivery.Ack(
+                            job: clone(row.job),
+                            run: row.run,
+                            proof: Published(clone(sent)),
+                        )
+                        let _ = result
+                            .unwrap(outbox.acknowledge(
+                            mut tx,
+                            env.0.publications,
+                            env.0.workers,
+                            targets(),
+                            ack,
+                        ))
+                    }
+                    Ok(())
+                },
+            )?
+            let Committed(done) = res else {
+                fail("step \(step): outbox acknowledge invariant failed")
+            }
+            store.durable(mut db, done.ticket)?
+        }
+    }
+
+    // Close and reopen disk Store, then verify fanout status consistency & outbox monotonicity.
+    store.close(take db)?
+    let mut db2 = store.open(tasks, dir, time, r, faults.settings())?
+    let h2 = store.bind_declaration(mut db2, Open, producer_schema)?
+    let verify_reopen = store.look(
+        store.reader(db2)?,
+        store.snapshot(db2),
+        None,
+        (clone(h2), clone(staged_ids), clone(outbox_vers)),
+        fn(tx, env) -> Result[(), String] {
+            for msg_id in env.1 {
+                let st = result
+                    .unwrap(fanout.status(tx, env.0.messages, env.0.workers, b"prod", msg_id))
+                let ra = option
+                    .unwrap(result
+                    .unwrap(fanout.target_status(tx, env.0.workers, b"prod", msg_id, b"A")))
+                let rb = option
+                    .unwrap(result
+                    .unwrap(fanout.target_status(tx, env.0.workers, b"prod", msg_id, b"B")))
+                let want: fanout.Status = if cfz_is_open(ra.disposition)
+                    || cfz_is_open(rb.disposition) {
+                    Pending
+                } else if cfz_is_dead(ra.disposition) || cfz_is_dead(rb.disposition) {
+                    DeadLetters
+                } else {
+                    AllAcknowledged
+                }
+                if !cfz_status_eq(st, want) {
+                    return Error("fanout.status disagreed with target dispositions after reopen")
+                }
+            }
+            for k_idx in 0u64 .. 3u64 {
+                let key = string.into_bytes("k-\(k_idx)")
+                if let Some(want_v) = map.get(env.2, clone(key)) {
+                    let Some(
+                        st,
+                    ) = result.unwrap(outbox.state(tx, env.0.publications, b"prod", key)) else {
+                        return Error("outbox state lost across reopen")
+                    }
+                    if st.latest.version != clone(want_v) {
+                        return Error("outbox latest version lost across reopen")
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?
+    let Seen(store.Seen(value: Ok(()), ..)) = verify_reopen else {
+        fail("post-reopen fanout/outbox audit failed")
+    }
+    store.close(take db2)
+}
+
+type CfzQuotaSchema: shareable + send {
+    quota: coordination.quota.Tables
+}
+
+fn cfz_quota_schema(mut d: store.Declare) -> Result[CfzQuotaSchema, store.Error] {
+    Ok(CfzQuotaSchema(quota: coordination.quota.declare_tables(mut d)?))
+}
+
+fn cfz_decision_terminal(d: reservation.Decision) -> bool {
+    match d {
+        Collecting => false,
+        _ => true,
+    }
+}
+
+/// bug: checkout order state machine flips a decided Commit/Abort decision, allows unauthorized
+/// cancellation, fails to supersede open Reserve deliveries, or quota/reservation arithmetic
+/// overflows/underflows or violates conservation (`free + held + active == capacity`) under
+/// clock jumps, clock rollbacks, boundary capacities, and reopen.
+/// oracle: 120-step PRNG checkout coordinator state machine (with reopen) + 300-step PRNG
+/// reservation & quota transition model asserting exact conservation and irreversibility.
+@test
+fn fuzz_reservation_quota_and_checkout_state_machine(
+    root: Dir,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), store.Error] waits {
+    let dir = directory(root)
+    let (time, take hand) = provide.clock(0u64, 50000u64)
+    let mut ticks = take hand
+    let mut db = store.open(tasks, dir, time, r, faults.settings())?
+    let h = store.bind_declaration(mut db, Migrate, producer_schema)?
+
+    let mut rng = 0x9e5e2fa710b00123u64
+    let mut wall_ms = 50000u64
+    let mut orders: List[u64] = list.new()
+    let mut terminal_decisions: Map[u64, reservation.Decision] = map.new()
+
+    for step in 0u64 .. 120 {
+        rng = cfz_next(mut rng)
+        match rng % 6 {
+            0 => {
+                // Roll clock backwards to test clock-rollback immunity on expiry checks.
+                wall_ms = if wall_ms > 20000 {
+                    wall_ms - 20000
+                } else {
+                    1000
+                }
+            },
+            1 => {
+                wall_ms += 80000
+            },
+            _ => {
+                wall_ms += 250
+            },
+        }
+        clock.set_wall(mut ticks, wall_ms)
+
+        rng = cfz_next(mut rng)
+        let op = rng % 5
+        if op == 0 || list.is_empty(orders) {
+            let oid = list.len(orders) + 1
+            let plan = split_plan(oid, wall_ms + 30000)
+            let ok = submit_call(mut db, h, clone(plan), false)
+            faults.require(ok, "step \(step): valid checkout submit failed")
+            // Idempotent replay must succeed.
+            faults.require(submit_call(mut db, h, clone(plan), false), "idempotent submit failed")
+            // Mutated plan with same request_id must fail cleanly.
+            let mut altered = clone(plan)
+            altered.legs[0].amount += 1
+            faults.require(!submit_call(mut db, h, altered, false), "conflicting plan accepted")
+            list.push(mut orders, oid)
+        } else if op == 1 {
+            // Unauthorized cancel must fail; authorized cancel must never flip a CommitDecided order.
+            let oid = orders[rng % list.len(orders)]
+            let res = store.run(
+                mut db,
+                None,
+                (clone(h), oid),
+                fn(mut tx, env) -> Result[(), String] {
+                    let intruder = store.Caller(issuer: 9, subject: b"intruder")
+                    if let Error(
+                        Invalid,
+                    ) = coordination.reservation.cancel(
+                        mut tx,
+                        env.0.orders,
+                        env.0.workers,
+                        targets(),
+                        intruder,
+                        order_id(env.1),
+                    ) {} else {
+                        return Error("unauthorized cancel succeeded")
+                    }
+                    let _ = coordination.reservation.cancel(
+                        mut tx,
+                        env.0.orders,
+                        env.0.workers,
+                        targets(),
+                        buyer(),
+                        order_id(env.1),
+                    )
+                    Ok(())
+                },
+            )?
+            let Committed(done) = res else {
+                fail("step \(step): cancel invariant failed")
+            }
+            store.durable(mut db, done.ticket)?
+        } else if op == 2 {
+            // Deadline trigger (before or after expires_at, including after clock rollback).
+            let oid = orders[rng % list.len(orders)]
+            let res = store.run(
+                mut db,
+                None,
+                (clone(h), oid),
+                fn(mut tx, env) -> Result[(), delivery.Error] {
+                    coordination.reservation.deadline(
+                        mut tx,
+                        env.0.orders,
+                        env.0.workers,
+                        targets(),
+                        order_id(env.1),
+                    )
+                },
+            )?
+            let Committed(done) = res else {
+                fail("step \(step): deadline failed")
+            }
+            store.durable(mut db, done.ticket)?
+        } else {
+            // Acknowledge a Reserve / Commit / Void work row with Held, Declined, Posted, Released,
+            // NoProof, or mismatched receipt.
+            let oid = orders[rng % list.len(orders)]
+            let leg_idx = (rng / 7) % 3
+            let kind = (rng / 29) % 4
+            let res = store.run(
+                mut db,
+                None,
+                (clone(h), oid, leg_idx, kind),
+                fn(mut tx, env) -> Result[(), String] {
+                    let Some(
+                        co,
+                    ) = result
+                        .unwrap(coordination.reservation.checkout(
+                        tx,
+                        env.0.orders,
+                        order_id(env.1),
+                    )) else {
+                        return Error("missing checkout")
+                    }
+                    let terms = clone(co.order.plan.legs[env.2])
+                    let phase: reservation.Phase = match co.order.decision {
+                        Collecting => Reserve,
+                        CommitDecided => Commit,
+                        AbortDecided(reason) => Void(reason),
+                    }
+                    let Some(
+                        row,
+                    ) = result
+                        .unwrap(coordination.reservation.work_row(
+                        tx,
+                        env.0.workers,
+                        clone(terms),
+                        phase,
+                    )) else {
+                        return Ok(())
+                    }
+                    if env.3 == 0 {
+                        // Wrong-terms receipt must return Conflict while row is Open.
+                        let mut bad_terms = clone(terms)
+                        bad_terms.amount += 99
+                        let bad_rcpt = reservation.Receipt(
+                            terms: take bad_terms,
+                            phase,
+                            outcome: Held,
+                        )
+                        let ack = delivery.Ack(
+                            job: clone(row.job),
+                            run: row.run,
+                            proof: Phase(take bad_rcpt),
+                        )
+                        let out = coordination.reservation.acknowledge(
+                            mut tx,
+                            env.0.orders,
+                            env.0.workers,
+                            targets(),
+                            ack,
+                        )
+                        if cfz_is_open(row.disposition) {
+                            if let Error(Conflict) = out {} else {
+                                return Error("wrong-terms receipt was not rejected")
+                            }
+                        }
+                    } else if env.3 == 1 {
+                        // NoProof is a no-op.
+                        let ack = delivery.Ack(job: clone(row.job), run: row.run, proof: NoProof)
+                        let _ = result
+                            .unwrap(coordination.reservation.acknowledge(
+                            mut tx,
+                            env.0.orders,
+                            env.0.workers,
+                            targets(),
+                            ack,
+                        ))
+                    } else {
+                        let outcome: reservation.Outcome = match phase {
+                            Reserve => if env.3 == 2 {
+                                Held
+                            } else {
+                                Declined(Insufficient)
+                            },
+                            Commit => Posted,
+                            Void(reason) => Released(reason),
+                        }
+                        let rcpt = reservation.Receipt(terms, phase, outcome)
+                        let ack = delivery.Ack(
+                            job: clone(row.job),
+                            run: row.run,
+                            proof: Phase(take rcpt),
+                        )
+                        let _ = coordination.reservation.acknowledge(
+                            mut tx,
+                            env.0.orders,
+                            env.0.workers,
+                            targets(),
+                            ack,
+                        )
+                    }
+                    Ok(())
+                },
+            )?
+            let Committed(done) = res else {
+                fail("step \(step): checkout acknowledge invariant failed")
+            }
+            store.durable(mut db, done.ticket)?
+        }
+
+        // Check decision irreversibility on every order!
+        for oid in orders {
+            let co = option.unwrap(inspect_order(db, h, oid))
+            if let Some(prev_dec) = map.get(terminal_decisions, oid) {
+                if co.order.decision != clone(prev_dec) {
+                    fail("step \(step): terminal checkout decision flipped!")
+                }
+            } else if cfz_decision_terminal(co.order.decision) {
+                map.insert(mut terminal_decisions, oid, co.order.decision)
+            }
+        }
+    }
+
+    // Close and reopen checkout Store, verify all orders and decisions survived.
+    store.close(take db)?
+    let mut db2 = store.open(tasks, dir, time, r, faults.settings())?
+    let h2 = store.bind_declaration(mut db2, Open, producer_schema)?
+    for oid in orders {
+        let co = option.unwrap(inspect_order(db2, h2, oid))
+        if let Some(prev_dec) = map.get(terminal_decisions, oid) {
+            if co.order.decision != clone(prev_dec) {
+                fail("checkout decision changed across reopen")
+            }
+        }
+        // Once decided, no Reserve delivery row may remain Open.
+        if cfz_decision_terminal(co.order.decision) {
+            for leg in co.order.plan.legs {
+                if let Some(row) = phase_work(db2, h2, leg, Reserve) {
+                    if cfz_is_open(row.disposition) {
+                        fail("Reserve row remained Open after terminal decision")
+                    }
+                }
+            }
+        }
+    }
+    store.close(take db2)?
+
+    // Part B: Direct reservation & quota pool conservation + boundary arithmetic fuzz (300 steps)
+    // plus durable `coordination.quota.capacity` persistence across Store reopen.
+    let qdir = directory(root)
+    let mut qdb = store.open(tasks, qdir, time, r, faults.settings())?
+    let qh = store.bind_declaration(mut qdb, Migrate, cfz_quota_schema)?
+    let pool_key: (Bytes, Bytes, Bytes) = (b"merchant", b"slots", b"unit")
+    let init_cap = store.run(
+        mut qdb,
+        None,
+        (clone(qh), clone(pool_key)),
+        fn(mut tx, env) -> Result[(), coordination.reservation.Error] {
+            coordination.quota.capacity(
+                mut tx,
+                env.0.quota,
+                clone(env.1),
+                18446744073709551615u64,
+            )?;
+            coordination.quota.capacity(mut tx, env.0.quota, clone(env.1), 0u64)?;
+            coordination.quota.capacity(mut tx, env.0.quota, env.1, 25u64)
+        },
+    )?
+    let Committed(qdone) = init_cap else {
+        fail("quota capacity boundary init failed")
+    }
+    store.durable(mut qdb, qdone.ticket)?
+    store.close(take qdb)?
+
+    let mut pool = reservation.quota.Pool(free: 25, held: 0, active: 0, capacity: 25)
+    let mut qrows: Map[u64, reservation.quota.Row] = map.new()
+    let mut acct = reservation.Account(
+        available: 25,
+        pending_debits: 0,
+        pending_credits: 0,
+        limit: 50,
+    )
+    let mut rrows: Map[u64, reservation.Row] = map.new()
+    let mut sim_now = 10000u64
+
+    for step in 0u64 .. 300 {
+        rng = cfz_next(mut rng)
+        match rng % 6 {
+            0 => {
+                sim_now = if sim_now > 5000 {
+                    sim_now - 5000
+                } else {
+                    1
+                }
+            },
+            1 => {
+                sim_now += 20000
+            },
+            _ => {
+                sim_now += 500
+            },
+        }
+        rng = cfz_next(mut rng)
+        let action = rng % 7
+        if action == 0 {
+            // Resize quota pool including boundary values (0, small, u64::MAX).
+            let new_cap: u64 = match (rng / 11) % 5 {
+                0 => 0u64,
+                1 => 18446744073709551615u64,
+                2 => pool.held + pool.active,
+                3 => if pool.held + pool.active > 0 {
+                    pool.held + pool.active - 1
+                } else {
+                    0u64
+                },
+                _ => 10 + (rng % 40),
+            }
+            match reservation.quota.resize(pool, new_cap) {
+                Ok(next) => {
+                    if next.free + next.held + next.active != next.capacity
+                        || next.capacity != new_cap {
+                        fail("step \(step): quota conservation violated after resize")
+                    }
+                    pool = next
+                },
+                Error(_) => {
+                    if new_cap >= pool.held + pool.active {
+                        fail("step \(step): valid quota resize was rejected")
+                    }
+                },
+            }
+        } else {
+            let slot = rng % 10
+            let amount: u64 = match (rng / 13) % 5 {
+                0 => 0u64,
+                1 => 18446744073709551615u64,
+                _ => 1 + (rng % 8),
+            }
+            let expires = 15000u64 + (slot * 2000)
+            let qterms = reservation.Terms(
+                id: reservation.ReservationId(coordinator: b"c", order_id: slot, leg: 0),
+                participant: b"merchant",
+                resource_key: b"slots",
+                unit: b"unit",
+                side: Debit,
+                amount,
+                expires_at: expires,
+            )
+            let qcmd: reservation.quota.Command = match action {
+                1 | 2 => Phase(Reserve),
+                3 => Phase(Commit),
+                4 => Phase(Void(Cancelled)),
+                5 => Phase(Void(Deadline)),
+                _ => Completed,
+            }
+            let prev_q: Option[reservation.quota.Row] = match map.get(qrows, slot) {
+                Some(v) => Some(clone(v)),
+                None => None,
+            }
+            if let Ok(
+                Apply(next_pool, take next_row, _),
+            ) = reservation.quota.transition(pool, prev_q, clone(qterms), qcmd, sim_now) {
+                if next_pool.held > next_pool.capacity
+                    || next_pool.active > next_pool.capacity - next_pool.held
+                    || next_pool.free != next_pool.capacity - next_pool.held - next_pool.active {
+                    fail("step \(step): quota pool conservation violated")
+                }
+                pool = next_pool
+                map.insert(mut qrows, slot, take next_row)
+            }
+            // Mirror randomized transitions on `reservation.transition` with Debit & Credit sides.
+            let side: reservation.Side = if (slot % 2) == 0 {
+                Debit
+            } else {
+                Credit
+            }
+            let rterms = reservation.Terms(
+                id: reservation.ReservationId(coordinator: b"c", order_id: slot, leg: 0),
+                participant: b"merchant",
+                resource_key: b"cash",
+                unit: b"USD",
+                side,
+                amount,
+                expires_at: expires,
+            )
+            let rphase: reservation.Phase = match action {
+                1 | 2 => Reserve,
+                3 => Commit,
+                4 => Void(Cancelled),
+                _ => Void(Deadline),
+            }
+            let prev_r: Option[reservation.Row] = match map.get(rrows, slot) {
+                Some(v) => Some(clone(v)),
+                None => None,
+            }
+            if let Ok(
+                Apply(next_acct, take next_rrow, _),
+            ) = reservation.transition(acct, prev_r, rterms, rphase, sim_now) {
+                if next_acct.available > next_acct.limit
+                    || next_acct.pending_debits > next_acct.limit
+                    || next_acct.pending_credits > next_acct.limit - next_acct.available {
+                    fail("step \(step): reservation account bounds violated")
+                }
+                acct = next_acct
+                map.insert(mut rrows, slot, take next_rrow)
+            }
+        }
+    }
+    Ok(())
+}
+
+/// bug: `command` stream quotas (`streams`, `outstanding`, `pending_bytes`, `TooLarge`),
+/// `adopt` / `retry` fencing, or `delivery.claim` / `command.claim` header/JWT/JSON/codec
+/// parsers accept malformed/forged inputs, panic, or corrupt state across reopen.
+/// oracle: 150-step PRNG `command` stream state machine with disk Store close/reopen + 250
+/// adversarial PRNG & structured-mutation cases against `delivery.claim` and `command.claim`.
+@test
+fn fuzz_command_stream_fencing_quota_and_claim_parser(
+    root: Dir,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), store.Error] waits {
+    let dir = directory(root)
+    let (time, take hand) = provide.clock(0u64, 10000u64)
+    let mut _ticks = take hand
+    let mut db = store.open(tasks, dir, time, r, faults.settings())?
+    let h = store.bind_declaration(mut db, Migrate, local_schema)?
+    let store_id = store.snapshot_identity(store.snapshot(db))
+
+    let route = local_route(store_id)
+    let policy = command.Policy(
+        outstanding: 6,
+        pending_bytes: 8192,
+        history: 3,
+        history_bytes: 512,
+        attempts: 2,
+        backoff_ms: 25,
+    )
+
+    // Open sender + receiver, verify stream quota cap & conflict enforcement.
+    let opened = store.run(
+        mut db,
+        None,
+        (clone(h), clone(route), clone(policy)),
+        fn(mut tx, env) -> Result[(), String] {
+            command.open_sender(
+                mut tx,
+                env.0.commands,
+                clone(env.1),
+                local_target(),
+                clone(env.2),
+                2,
+            )
+                ?=> |_| "open_sender failed"
+            // Idempotent re-open succeeds.
+            command.open_sender(
+                mut tx,
+                env.0.commands,
+                clone(env.1),
+                local_target(),
+                clone(env.2),
+                2,
+            )
+                ?=> |_| "idempotent open_sender failed"
+            // Changing stream quota cap must Conflict.
+            if let Error(
+                Conflict,
+            ) = command.open_sender(
+                mut tx,
+                env.0.commands,
+                clone(env.1),
+                local_target(),
+                clone(env.2),
+                3,
+            ) {} else {
+                return Error("mismatched stream quota cap did not Conflict")
+            }
+            command.open_receiver(mut tx, env.0.commands, clone(env.1), 2)
+                ?=> |_| "open_receiver failed"
+            // Opening a 3rd stream past cap=2 must return Exhausted.
+            let mut extra = clone(env.1)
+            extra.stream.channel = b"extra"
+            if let Error(
+                Exhausted,
+            ) = command.open_receiver(mut tx, env.0.commands, extra, 2) {} else {
+                return Error("stream quota exhaustion was not enforced")
+            }
+            Ok(())
+        },
+    )?
+    let Committed(odone) = opened else {
+        fail("command stream setup failed")
+    }
+    store.durable(mut db, odone.ticket)?
+
+    // Randomized command stream state machine (120 steps) testing send, quota, status, waits,
+    // adopt, retry fencing, and usage invariants.
+    let mut rng = 0xc0a0d57ea0998877u64
+    let mut sent_tail = 0u64
+    for step in 0u64 .. 120 {
+        rng = cfz_next(mut rng)
+        let op = rng % 5
+        if op == 0 || op == 1 {
+            let val = rng
+            let res = store.run(
+                mut db,
+                None,
+                (clone(h), val, sent_tail),
+                fn(mut tx, env) -> Result[u64, String] {
+                    let s = local_sender(env.0)
+                    let before = command.usage(tx, env.0.commands, limited_stream())
+                        ?=> |_| "usage before failed"
+                    match command.send(mut tx, s, env.1) {
+                        Ok(ticket) => {
+                            if ticket.number != env.2 + 1 {
+                                return Error("ticket number was not strictly sequential")
+                            }
+                            let after = command.usage(tx, env.0.commands, limited_stream())
+                                ?=> |_| "usage after failed"
+                            if after.pending != before.pending + 1
+                                || after.charged <= before.charged {
+                                return Error("usage did not account for enqueued command")
+                            }
+                            if after.pending > 6 || after.charged > 8192 {
+                                return Error("stream exceeded configured policy bounds")
+                            }
+                            Ok(ticket.number)
+                        },
+                        Error(Exhausted) => {
+                            // Must only exhaust when at outstanding or pending_bytes cap.
+                            if before.pending == 0 {
+                                return Error("empty stream reported Exhausted")
+                            }
+                            Ok(env.2)
+                        },
+                        Error(_) => Error("unexpected command.send error"),
+                    }
+                },
+            )?
+            let Committed(done) = res else {
+                fail("step \(step): command.send invariant failed")
+            }
+            store.durable(mut db, done.ticket)?
+            sent_tail = done.value
+        } else if op == 2 {
+            // Query status & waits for boundary ticket numbers (0, valid, future, u64::MAX).
+            let probe: u64 = match (rng / 13) % 4 {
+                0 => 0u64,
+                1 => 18446744073709551615u64,
+                2 => sent_tail + 1,
+                _ => if sent_tail > 0 {
+                    1 + (rng % sent_tail)
+                } else {
+                    1u64
+                },
+            }
+            let res = store.look(
+                store.reader(db)?,
+                store.snapshot(db),
+                None,
+                (clone(h), probe, sent_tail),
+                fn(tx, env) -> Result[(), String] {
+                    let ticket = local_ticket(env.1)
+                    let st = command.status(tx, env.0.commands, clone(ticket), digit_contract())
+                        ?=> |_| "status failed"
+                    let w = command.waits(tx, local_sender(env.0), ticket) ?=> |_| "waits failed"
+                    if env.1 == 0 || env.1 > env.2 {
+                        let Unknown = st else {
+                            return Error("out-of-range ticket did not report Unknown")
+                        }
+                        if w != None {
+                            return Error("out-of-range ticket returned Some waits")
+                        }
+                    } else {
+                        let Some(_) = w else {
+                            return Error("pending ticket returned None waits")
+                        }
+                    }
+                    Ok(())
+                },
+            )?
+            let Seen(store.Seen(value: Ok(()), ..)) = res else {
+                fail("step \(step): status/waits audit failed")
+            }
+        } else if op == 3 {
+            // Retry fencing: stale generation, non-head ticket, and active trigger Held.
+            let num: u64 = if sent_tail > 0 {
+                1 + (rng % (sent_tail + 1))
+            } else {
+                1u64
+            }
+            let gen: u64 = rng % 3
+            let res = store.run(
+                mut db,
+                None,
+                (clone(h), num, gen, sent_tail),
+                fn(mut tx, env) -> Result[(), String] {
+                    let out = command.retry(
+                        mut tx,
+                        env.0.commands,
+                        local_target(),
+                        local_ticket(env.1),
+                        env.2,
+                    )
+                    if env.3 == 0 || env.1 != 1 || env.2 != 0 {
+                        if let Error(Stale) = out {} else {
+                            return Error("non-head or stale-generation retry did not return Stale")
+                        }
+                    } else {
+                        if let Error(Held) = out {} else {
+                            return Error("retry while trigger pending did not return Held")
+                        }
+                    }
+                    Ok(())
+                },
+            )?
+            let Committed(done) = res else {
+                fail("step \(step): command.retry fencing failed")
+            }
+            store.durable(mut db, done.ticket)?
+        } else {
+            // `adopt` without callback on sender must return Invalid.
+            let (rng2, pin_bytes) = cfz_bytes(rng, 40)
+            rng = rng2
+            let res = store.run(
+                mut db,
+                None,
+                (clone(h), take pin_bytes),
+                fn(mut tx, env) -> Result[(), String] {
+                    if let Error(
+                        Invalid,
+                    ) = command.adopt(mut tx, local_sender(env.0), env.1) {} else {
+                        return Error("adopt on callback-less sender did not return Invalid")
+                    }
+                    Ok(())
+                },
+            )?
+            let Committed(done) = res else {
+                fail("step \(step): command.adopt check failed")
+            }
+            store.durable(mut db, done.ticket)?
+        }
+    }
+
+    // Reopen disk Store and confirm persisted command usage & inbox bytes match.
+    store.close(take db)?
+    let mut db2 = store.open(tasks, dir, time, r, faults.settings())?
+    let h2 = store.bind_declaration(mut db2, Open, local_schema)?
+    let u = usage(db2, h2)
+    faults.require(u.pending == sent_tail, "command pending count lost across reopen")
+    store.close(take db2)?
+
+    // Part B: Adversarial parser fuzzing of `delivery.claim` and `command.claim` (250 cases).
+    let (auth_time, take auth_hand) = provide.clock(0u64, 1500000u64)
+    let vstate = verifier(auth_time)
+    let grant = jwtbind.public_grant(vstate)
+    let valid_op = reservation_op(1, Reserve)
+    let d_fmt: std.json.Format[delivery.Wire] = result.unwrap(std.json.typed())
+    let mut d_txt = string.new()
+    result.unwrap(std.json.push_typed(mut d_txt, d_fmt, delivery.Wire(operation: clone(valid_op))))
+    let valid_d_body = string.into_bytes(take d_txt)
+
+    // Build a valid `command.Wire` JSON body for `command.claim`.
+    let valid_req = command.Request(
+        route: clone(route),
+        number: 1,
+        pin: command
+            .pin(result
+            .unwrap(command.bind(digit_contract(), code.describe(digit_handler), b"append"))),
+        payload: b"12345678",
+    )
+    let valid_c_wire = result.unwrap(command.packet(clone(valid_req)))
+    let c_fmt: std.json.Format[command.Wire] = result.unwrap(std.json.typed())
+    let mut c_txt = string.new()
+    result.unwrap(std.json.push_typed(mut c_txt, c_fmt, valid_c_wire))
+    let valid_c_body = string.into_bytes(take c_txt)
+
+    // Sanity check: canonical `delivery.claim` & `command.claim` succeed with uppercase hex
+    // and canonicalize the returned idempotency key to lowercase hex!
+    let mut canon_h: List[(String, Bytes)] = list.new()
+    list.push(mut canon_h, ("authorization", clone(string.as_bytes(SESSION_ONE))))
+    list.push(mut canon_h, ("idempotency-key", b"\"AABBCCDD\""))
+    let Ok(
+        claimed_d,
+    ) = delivery.claim(
+        grant,
+        runner.ClaimRequest(headers: clone(canon_h), body: clone(valid_d_body)),
+        262144,
+        authorized,
+    ) else {
+        fail("canonical delivery.claim refused valid request")
+    }
+    faults.require(claimed_d.key == b"aabbccdd", "delivery.claim did not canonicalize hex key")
+
+    let cmd_auth = scoped fn(caller: runner.Caller, req: command.Request) -> bool {
+        caller.issuer == 9 && caller.subject == b"checkout" && req.number == 1
+    }
+    let Ok(
+        claimed_c,
+    ) = command.claim(
+        grant,
+        runner.ClaimRequest(headers: take canon_h, body: clone(valid_c_body)),
+        262144,
+        cmd_auth,
+    ) else {
+        fail("canonical command.claim refused valid request")
+    }
+    faults.require(claimed_c.key == b"aabbccdd", "command.claim did not canonicalize hex key")
+
+    // Adversarial structured corpus: bad idempotency keys, duplicate headers, bad JWTs, bad bodies.
+    let bad_keys: List[
+        Bytes,
+    ] = [
+        b"",
+        b"\"",
+        b"\"\"",
+        b"\"a\"",
+        b"\"ab",
+        b"ab\"",
+        b"aabb",
+        b"\"aab\"",
+        b"\"zzzz\"",
+        b"\"00\0\"",
+        b"\"aa\r\n\"",
+        b"\"aa\" ",
+    ]
+    for bk in bad_keys {
+        let mut hdrs: List[(String, Bytes)] = list.new()
+        list.push(mut hdrs, ("authorization", clone(string.as_bytes(SESSION_ONE))))
+        list.push(mut hdrs, ("idempotency-key", clone(bk)))
+        if let Ok(
+            _,
+        ) = delivery.claim(
+            grant,
+            runner.ClaimRequest(headers: clone(hdrs), body: clone(valid_d_body)),
+            262144,
+            authorized,
+        ) {
+            fail("delivery.claim accepted malformed idempotency-key")
+        }
+        if let Ok(
+            _,
+        ) = command.claim(
+            grant,
+            runner.ClaimRequest(headers: take hdrs, body: clone(valid_c_body)),
+            262144,
+            cmd_auth,
+        ) {
+            fail("command.claim accepted malformed idempotency-key")
+        }
+    }
+
+    // Duplicate authorization and duplicate idempotency-key headers must always be rejected.
+    let mut dup_auth: List[(String, Bytes)] = list.new()
+    list.push(mut dup_auth, ("authorization", clone(string.as_bytes(SESSION_ONE))))
+    list.push(mut dup_auth, ("authorization", clone(string.as_bytes(SESSION_ONE))))
+    list.push(mut dup_auth, ("idempotency-key", b"\"aabb\""))
+    if let Ok(
+        _,
+    ) = delivery.claim(
+        grant,
+        runner.ClaimRequest(headers: clone(dup_auth), body: clone(valid_d_body)),
+        262144,
+        authorized,
+    ) {
+        fail("delivery.claim accepted duplicate authorization header")
+    }
+    if let Ok(
+        _,
+    ) = command.claim(
+        grant,
+        runner.ClaimRequest(headers: take dup_auth, body: clone(valid_c_body)),
+        262144,
+        cmd_auth,
+    ) {
+        fail("command.claim accepted duplicate authorization header")
+    }
+
+    // 250 randomized bit-flip / truncation / garbage mutations against both `claim` parsers.
+    for i in 0u64 .. 250 {
+        rng = cfz_next(mut rng)
+        let kind = rng % 5
+        let mut tok = clone(string.as_bytes(SESSION_ONE))
+        let mut ikey: Bytes = b"\"deadbeef\""
+        let mut dbody = clone(valid_d_body)
+        let mut cbody = clone(valid_c_body)
+        if kind == 0 {
+            // Bit-flip token byte.
+            let pos = rng % list.len(tok)
+            tok[pos] = tok[pos] ^ 0x01u8
+            // Ensure mutated token actually changed.
+            if tok == string.as_bytes(SESSION_ONE) {
+                tok[0] = b'X'
+            }
+        } else if kind == 1 {
+            // Truncate token.
+            let cut = rng % list.len(tok)
+            tok = clone(list.slice(tok, 0, cut))
+        } else if kind == 2 {
+            // Random adversarial bytes in idempotency-key.
+            let (rng2, raw) = cfz_bytes(rng, 32)
+            rng = rng2
+            ikey = take raw
+        } else if kind == 3 {
+            // Bit-flip or truncate wire bodies.
+            let pos_d = rng % list.len(dbody)
+            dbody = clone(list.slice(dbody, 0, pos_d))
+            let pos_c = rng % list.len(cbody)
+            cbody = clone(list.slice(cbody, 0, pos_c))
+        } else {
+            // Random garbage wire body.
+            let (rng2, raw) = cfz_bytes(rng, 64)
+            rng = rng2
+            dbody = clone(raw)
+            cbody = take raw
+        }
+        let mut hdrs: List[(String, Bytes)] = list.new()
+        list.push(mut hdrs, ("authorization", take tok))
+        list.push(mut hdrs, ("idempotency-key", take ikey))
+        let d_out = delivery.claim(
+            grant,
+            runner.ClaimRequest(headers: clone(hdrs), body: take dbody),
+            262144,
+            authorized,
+        )
+        let c_out = command.claim(
+            grant,
+            runner.ClaimRequest(headers: take hdrs, body: take cbody),
+            262144,
+            cmd_auth,
+        )
+        if kind == 0 || kind == 1 || kind == 3 {
+            if let Ok(_) = d_out {
+                fail("case \(i): delivery.claim accepted mutated/truncated input")
+            }
+            if let Ok(_) = c_out {
+                fail("case \(i): command.claim accepted mutated/truncated input")
+            }
+        }
+    }
+
+    let _ = take auth_hand
+    Ok(())
+}

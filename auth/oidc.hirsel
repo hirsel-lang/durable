@@ -113,20 +113,24 @@ fn oidc_request(take challenge: Challenge, seed: ChallengeSeed) -> Result[OidcRe
 
 type Extra {
     nonce: Option[String],
-    azp: Option[String]
+    azp: Option[String],
+    names: std.set.Set[String]
 }
 
 fn extras(s: String, mut c: std.json.Cursor) -> Result[Extra, std.json.Error] {
     std.json.record_of(
         s,
         mut c,
-        Extra(nonce: None, azp: None),
+        Extra(nonce: None, azp: None, names: std.set.new()),
         fn(
             k: String,
             text: String,
             mut v: std.json.Cursor,
             mut out: Extra,
         ) -> Result[(), std.json.Error] {
+            if !std.set.insert(mut out.names, clone(k)) {
+                return Error(Syntax(0))
+            }
             if k == "nonce" {
                 let mut decoded = string.new()
                 std.json.read_string(mut decoded, text, mut v)?

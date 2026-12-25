@@ -195,7 +195,9 @@ pub fn check_csrf(req: std.http.Request, policy: OriginPolicy) -> Result[(), Err
             None => trusted,
             Some("same-origin") => trusted || origin == Absent || origin == NullOrigin,
             Some("none") => trusted,
-            Some(_) => origin == Extra,
+            Some("same-site") => origin == Extra,
+            Some("cross-site") => origin == Extra,
+            Some(_) => false,
         },
     )
 }
@@ -233,10 +235,17 @@ pub fn check_stream_csrf(req: std.http.Request, policy: OriginPolicy) -> Result[
 /// cross-origin requests are refused).
 pub fn check_login_csrf(req: std.http.Request, policy: OriginPolicy) -> Result[(), Error] {
     let (origin, site) = request_evidence(req, policy)?
-    if site == Some("same-site") || site == Some("cross-site") {
-        return accepts(origin == Extra)
-    }
-    accepts(origin == Primary || origin == Extra)
+    let trusted = origin == Primary || origin == Extra
+    accepts(
+        match site {
+            None => trusted,
+            Some("same-origin") => trusted,
+            Some("none") => trusted,
+            Some("same-site") => origin == Extra,
+            Some("cross-site") => origin == Extra,
+            Some(_) => false,
+        },
+    )
 }
 
 pub fn check_request(req: std.http.Request, origin: BrowserOrigin) -> Result[(), Error] {
@@ -288,7 +297,10 @@ pub fn validate_return_to(raw: String, policy: ReturnToPolicy) -> Result[String,
     let uri = std.uri.parse(target) ?=> |_| Rejected
     let mut i = 0u64
     while i < uri.path.end {
-        if raw_target[i] == b'%' && i + 2 < uri.path.end {
+        if raw_target[i] == b'%' {
+            if i + 2 >= uri.path.end {
+                return Error(Rejected)
+            }
             let Some(hi) = int.ascii_digit(raw_target[i + 1], 16) else {
                 return Error(Rejected)
             }
@@ -323,6 +335,9 @@ pub fn validate_return_to(raw: String, policy: ReturnToPolicy) -> Result[String,
     let mut name = string.from(string.slice(target, host.start, host.end))
     string.make_ascii_lower(mut name)
     for base in policy.allowed_wildcard_bases {
+        if base == "" {
+            continue
+        }
         if let Some(prefix) = std.string.strip_suffix(name, base) {
             if let Some(label) = std.string.strip_suffix(prefix, ".") {
                 if label != "" && !std.string.contains(label, ".") {

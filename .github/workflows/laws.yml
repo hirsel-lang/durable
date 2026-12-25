@@ -45,15 +45,23 @@ jobs:
         hirsel.ai/tenants@1/laws/one_repair_round_through_the_steps_registers_exactly_the_wanted_children
         hirsel.ai/tenants@1/laws/one_round_converges_the_class_to_the_directory
         hirsel.ai/tenants@1/laws/readd_while_ensure_is_outstanding
+        hirsel.ai/tenants@1/laws/fuzz_keys_codec_and_prefix_isolation
+        hirsel.ai/tenants@1/laws/fuzz_tenant_lifecycle_directory_reconcile_and_reopen
         hirsel.ai/inbox@1/laws/keyed_delivery
+        hirsel.ai/inbox@1/laws/fuzz_inbox_adversarial_http_idempotency_and_reopen
         hirsel.ai/coordination@1/laws/fanout_publication
         hirsel.ai/coordination@1/laws/generated_commands
         hirsel.ai/coordination@1/laws/generated_deliveries
         hirsel.ai/coordination@1/laws/concurrent_runs
         hirsel.ai/coordination@1/laws/intake_power_cut
+        hirsel.ai/coordination@1/laws/fuzz_command_stream_fencing_quota_and_claim_parser
+        hirsel.ai/coordination@1/laws/fuzz_fanout_outbox_delivery_fencing_and_clock_rollback
+        hirsel.ai/coordination@1/laws/fuzz_reservation_quota_and_checkout_state_machine
         hirsel.ai/effect@1/laws/ordered_reply_power_cuts
         hirsel.ai/effect@1/laws/read_retry_after_lost_reply
         hirsel.ai/effect@1/laws/generated_effects
+        hirsel.ai/effect@1/laws/fuzz_index_watermark_and_reopen_invariants
+        hirsel.ai/effect@1/laws/fuzz_place_codec_and_retry_horizon
         hirsel.ai/inbox@1/laws/generated_messages
         hirsel.ai/inbox@1/laws/lost_ack_reopen
         hirsel.ai/effect@1/laws/preview_command_without_grant
@@ -81,6 +89,10 @@ jobs:
         hirsel.ai/auth@3/auth/loopback_browser_checks
         hirsel.ai/auth@3/auth/loopback_browser_origin
         hirsel.ai/auth@3/laws/create_returns_the_cookie_session_id
+        hirsel.ai/auth@3/laws/fuzz_auth_parsers_cookies_origin_redirect_and_csrf
+        hirsel.ai/auth@3/laws/fuzz_oauth_server_http_and_state_machine
+        hirsel.ai/auth@3/laws/fuzz_passkey_cbor_cose_and_assertion_adversarial
+        hirsel.ai/auth@3/laws/fuzz_session_ceremony_and_scoped_state_machine
         hirsel.ai/auth@3/laws/idle_revocation_with_clock_rollback
         hirsel.ai/auth@3/laws/law_backchannel_logout_rejects_nonce_and_id_token_replay
         hirsel.ai/auth@3/laws/law_ceremony_wal_clean_atomic_claim_and_rfc9207_iss
@@ -138,7 +150,7 @@ jobs:
         hirsel.ai/auth@3/laws/session_lifecycle
         hirsel.ai/auth@3/laws/transact_authority
         hirsel.ai/auth@3/oauth_server/law_oauth_duplicate_enrollment_preserves_store
-      floors: '{"effect --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":6,"inbox --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":3,"coordination --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":18,"auth --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":66,"tenants --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry --grant Stdout":11}'
+      floors: '{"effect --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":8,"inbox --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":4,"coordination --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":21,"auth --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry":70,"tenants --grant Fs --grant Tasks --grant Clock --grant Random --grant Net --grant Telemetry --grant Stdout":13}'
       checks: |
         hirsel fmt --check hirsel.hdata ./*/hirsel.hdata
         hirsel fmt --check auth/tests/*/hirsel.hdata

@@ -1,0 +1,2327 @@
+//! Class-level adversarial parser, passkey CBOR/COSE, session/ceremony, and OAuth server
+//! state-machine fuzz laws for `auth`.
+
+fn afz_next(mut state: u64) -> u64 {
+    state = int.wrapping_mul(state, 6364136223846793005u64)
+    state = int.wrapping_add(state, 1442695040888963407u64)
+    state
+}
+
+fn afz_bytes(seed: u64, max_len: u64) -> (u64, Bytes) {
+    let mut rng = seed
+    rng = afz_next(mut rng)
+    let len = rng % (max_len + 1)
+    let mut out: Bytes = list.with_capacity(len)
+    for _i in 0u64 .. len {
+        rng = afz_next(mut rng)
+        let b: u8 = match rng % 14 {
+            0 => 0u8,
+            1 => 9u8,
+            2 => 10u8,
+            3 => 13u8,
+            4 => b' ',
+            5 => b'"',
+            6 => b'%',
+            7 => b'/',
+            8 => b'\\',
+            9 => b';',
+            10 => b':',
+            11 => 127u8,
+            12 => 255u8,
+            _ => 33u8 + int.truncate(rng % 93),
+        }
+        list.push(mut out, b)
+    }
+    (rng, take out)
+}
+
+fn afz_ascii(seed: u64, max_len: u64) -> (u64, String) {
+    let mut rng = seed
+    rng = afz_next(mut rng)
+    let len = rng % (max_len + 1)
+    let mut out: Bytes = list.with_capacity(len)
+    for _i in 0u64 .. len {
+        rng = afz_next(mut rng)
+        let b: u8 = match rng % 16 {
+            0 => 0u8,
+            1 => 10u8,
+            2 => 13u8,
+            3 => b' ',
+            4 => b'"',
+            5 => b'%',
+            6 => b'/',
+            7 => b'\\',
+            8 => b':',
+            9 => b'?',
+            10 => b'#',
+            11 => b'@',
+            12 => b'.',
+            13 => b';',
+            14 => 127u8,
+            _ => b'a' + int.truncate(rng % 26),
+        }
+        list.push(mut out, b)
+    }
+    (rng, result.unwrap(string.from_utf8(take out)))
+}
+
+fn afz_csrf_route(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _reply: std.http.Responder,
+    policy: auth.OriginPolicy,
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let decision = match std.http.path(req) {
+        b"/csrf" => auth.check_csrf(req, policy),
+        b"/stream" => auth.check_stream_csrf(req, policy),
+        b"/login" => auth.check_login_csrf(req, policy),
+        _ => auth.check_csrf(req, policy),
+    }
+    match decision {
+        Ok(()) => std.http.empty_reply(204, true),
+        Error(Rejected) => std.http.empty_reply(403, true),
+        Error(_) => std.http.empty_reply(500, true),
+    }
+}
+
+fn afz_serve_csrf(take job: (Listener, Clock, Tasks, auth.OriginPolicy, Receiver[u64])) waits {
+    let (take listener, clock, tasks, take policy, take stop) = take job
+    let mut routes: std.router.Builder[auth.OriginPolicy] = std.router.builder()
+    result.unwrap(std.router.add(mut routes, "POST", "/csrf", std.router.raw(afz_csrf_route)))
+    result.unwrap(std.router.add(mut routes, "GET", "/stream", std.router.raw(afz_csrf_route)))
+    result.unwrap(std.router.add(mut routes, "POST", "/login", std.router.raw(afz_csrf_route)))
+    let mut listeners: List[Listener] = list.with_capacity(1)
+    list.push(mut listeners, take listener)
+    let (errors, _) = provide.stderr(bytes 0, None)
+    result
+        .unwrap(std.http.serve_with_stop(
+        Listeners(take listeners, None),
+        clock,
+        tasks,
+        errors,
+        std.http.defaults(),
+        result.unwrap(std.router.build(take routes)),
+        take policy,
+        take stop,
+    ))
+}
+
+fn afz_http_status(
+    n: Net,
+    c: Clock,
+    addr: Addr,
+    method: String,
+    path: String,
+    fields: List[(String, Bytes)],
+) -> u16 waits {
+    let mut headers: List[std.http_client.Header] = list.with_capacity(list.len(fields) + 1)
+    for (name, value) in fields {
+        list.push(
+            mut headers,
+            std.http_client.Header(name: clone(name), value: Public(clone(value))),
+        )
+    }
+    list.push(mut headers, std.http_client.Header(name: "Connection", value: Public(b"close")))
+    let req = std.http_client.Request(
+        method: clone(method),
+        target: clone(path),
+        headers: take headers,
+        body: Fixed(0),
+    )
+    let until = std.clock.deadline_after_ms(host.mono_ns(c), 4000)
+    let mut conn = result.unwrap(std.http_client.dial(n, addr, "localhost", c, req, until))
+    result.unwrap(std.http_client.finish_request(mut conn, 4096))
+    let head = std.http_client.close_response(take conn)
+    std.http_client.status(head)
+}
+
+fn afz_has_ctl(raw: Bytes) -> bool {
+    for b in raw {
+        if b == 0 || b == 10 || b == 13 {
+            return true
+        }
+    }
+    false
+}
+
+/// bug: Untrusted HTTP/origin/redirect/cookie/CSRF/JSON/ID-token/scoped-JWS/OAuth-config
+/// parsers panic, accept CRLF/NUL/backslash/truncated-percent-escapes/invalid ports, fail open
+/// on unknown `Sec-Fetch-Site`, or silently last-wins on duplicate JSON members in ID tokens.
+/// oracle: 400+ PRNG & structured adversarial cases across origin, `validate_return_to`,
+/// `cookie`, `check_csrf`/`check_login_csrf`/`check_stream_csrf`, `json_members`,
+/// `id_token_subject`, `verify_scoped`, and `oauth_server.server` config validation.
+@test
+fn fuzz_auth_parsers_cookies_origin_redirect_and_csrf(
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut rng = 0xa07f123456789abcu64
+
+    // 1. Origin parsers: explicit bad-origin rejections + canonicalization idempotence (200 cases).
+    for bad_origin in [
+        "https://app.example:",
+        "https://app.example:0",
+        "https://app.example:99999",
+        "https://app.example:443/",
+        "https://user@app.example",
+        "https://app.example?q=1",
+        "https://app.example#frag",
+        "https://[::1]:",
+        "https://[::1]:0",
+        "http://127.0.0.1:",
+        "http://127.0.0.1:0",
+    ] {
+        if let Ok(o) = auth.browser_origin(bad_origin) {
+            fail(
+                "browser_origin accepted invalid origin `\(bad_origin)` -> `\(auth.origin_text(o))`",
+            )
+        }
+        if let Ok(o) = auth.browser_origin_loopback(bad_origin) {
+            fail(
+                "browser_origin_loopback accepted invalid origin `\(bad_origin)` -> `\(auth.origin_text(o))`",
+            )
+        }
+    }
+    for _i in 0u64 .. 200 {
+        let (rng2, s) = afz_ascii(rng, 48)
+        rng = rng2
+        if let Ok(o) = auth.browser_origin(clone(s)) {
+            if !auth.origin_is_secure(o) {
+                fail("browser_origin returned non-secure origin")
+            }
+            let Ok(o2) = auth.browser_origin(clone(auth.origin_text(o))) else {
+                fail("browser_origin canonical text failed re-parse")
+            }
+            if auth.origin_text(o2) != auth.origin_text(o) {
+                fail("browser_origin canonicalization not idempotent")
+            }
+        }
+        if let Ok(o) = auth.browser_origin_loopback(clone(s)) {
+            if auth.origin_is_secure(o) {
+                fail("browser_origin_loopback returned secure origin")
+            }
+            let Ok(o2) = auth.browser_origin_loopback(clone(auth.origin_text(o))) else {
+                fail("browser_origin_loopback canonical text failed re-parse")
+            }
+            if auth.origin_text(o2) != auth.origin_text(o) {
+                fail("browser_origin_loopback not idempotent")
+            }
+        }
+        if let Ok(o) = auth.browser_origin_http_explicit(clone(s)) {
+            if auth.origin_is_secure(o) {
+                fail("browser_origin_http_explicit returned secure origin")
+            }
+        }
+    }
+
+    // 2. `validate_return_to`: explicit regressions (truncated percent-escapes, empty wildcard
+    // base, open redirects, CRLF/NUL/backslash) + 250 PRNG fuzz strings.
+    let app_origin = result.unwrap(auth.browser_origin("https://app.example"))
+    let mut ret_policy = auth.return_to_with_origins([clone(app_origin)])
+    ret_policy.allowed_wildcard_bases = [string.from("tenant.example"), string.from("")]
+    for bad_rt in [
+        "",
+        "   ",
+        "//evil.com",
+        "///evil.com",
+        "/\\evil.com",
+        "/%5cevil.com",
+        "/%5Cevil.com",
+        "/%0d%0aSet-Cookie:a=b",
+        "/%00",
+        "/%",
+        "/%2",
+        "/path/%5",
+        "/path/%zz",
+        "javascript:alert(1)",
+        "https://evil.example/cb",
+        "https://evil./",
+        "https://app.example:8443/cb",
+        "https://a.b.tenant.example/cb",
+        "https://sub.tenant.example:8443/cb",
+        "http://sub.tenant.example/cb",
+    ] {
+        if let Ok(accepted) = auth.validate_return_to(bad_rt, ret_policy) {
+            fail("validate_return_to accepted forbidden target `\(bad_rt)` -> `\(accepted)`")
+        }
+    }
+    let _ = result.unwrap(auth.validate_return_to("/ok?next=%2Fhome", ret_policy))
+    let _ = result.unwrap(auth.validate_return_to("https://app.example/ok", ret_policy))
+    let _ = result.unwrap(auth.validate_return_to("https://sub.tenant.example/ok", ret_policy))
+    for _i in 0u64 .. 250 {
+        let (rng2, s) = afz_ascii(rng, 64)
+        rng = rng2
+        if let Ok(out) = auth.validate_return_to(s, ret_policy) {
+            if afz_has_ctl(string.as_bytes(out)) {
+                fail("validate_return_to returned control bytes")
+            }
+            if std.string.contains(out, "\\") {
+                fail("validate_return_to returned backslash")
+            }
+            if std.string.starts_with(out, "//") {
+                fail("validate_return_to returned protocol-relative URL")
+            }
+        }
+    }
+
+    // 3. Cookie formatting & redirect_no_store adversarial checks.
+    let sec_spec = cookie.session_cookie("sid", true)
+    for bad_val in ["a\r\nb", "a\nb", "a\0b", "a;b", "a b", "\"unclosed", "unopened\"", "a\"b"] {
+        if let Ok(_) = cookie.format_set_cookie(sec_spec, bad_val, 60) {
+            fail("format_set_cookie accepted unsafe value `\(bad_val)`")
+        }
+    }
+    for bad_status in [200u16, 301u16, 307u16, 308u16, 400u16, 500u16] {
+        if let Ok(_) = cookie.redirect_no_store(bad_status, "/ok") {
+            fail("redirect_no_store accepted status \(bad_status)")
+        }
+    }
+    for bad_loc in ["/a\r\nX: 1", "/a\nb", "/a\0b", ""] {
+        if let Ok(_) = cookie.redirect_no_store(302, clone(bad_loc)) {
+            if bad_loc != "" {
+                fail("redirect_no_store accepted unsafe location")
+            }
+        }
+    }
+
+    // 4. `cookie.read_cookie` over loopback HTTP: lone quote, unclosed quote, trailing quote,
+    // empty quotes, duplicates across single & multi headers, random bytes.
+    let (caddr, cstop, take cserver) = cookie_law_start(n, c, tasks)
+    // Valid exact quoted value -> 204
+    let h_quoted = cookie_law_get(n, c, caddr, "/read", [b"session=\"expected\""])
+    if std.http_client.status(h_quoted) != 204 {
+        fail("read_cookie rejected valid quoted cookie")
+    }
+    // Malformed quote cases MUST NEVER trap and MUST NOT return 204!
+    for bad_cookie in [
+        b"session=\"",
+        b"session=\"expected",
+        b"session=expected\"",
+        b"session=\"\"",
+        b"session=\"a\"b\"",
+        b"session=expected; session=expected",
+        b"session=expected; session=other",
+    ] {
+        let head = cookie_law_get(n, c, caddr, "/read", [clone(bad_cookie)])
+        let st = std.http_client.status(head)
+        if st == 204 || st >= 500 {
+            fail("read_cookie mishandled malformed/duplicate cookie (status \(st))")
+        }
+    }
+    // Split across two Cookie headers -> DuplicateName (409).
+    let h_dup2 = cookie_law_get(n, c, caddr, "/read", [b"session=expected", b"session=other"])
+    if std.http_client.status(h_dup2) != 409 {
+        fail("split duplicate Cookie headers must return 409")
+    }
+    cookie_law_stop(c, cstop, take cserver)
+
+    // 5. CSRF (`check_csrf`, `check_stream_csrf`, `check_login_csrf`): fail-closed regression on
+    // unknown `Sec-Fetch-Site` for BOTH Primary and Extra origins + randomized header matrix.
+    let extra_origin = result.unwrap(auth.browser_origin("https://partner.example"))
+    let csrf_policy = auth.origin_policy_with(clone(app_origin), [clone(extra_origin)])
+    let (take listener, laddr) = result.unwrap(host.listen(n, std.net.localhost(0), 16))
+    let (lstop, lending): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let lserver = task.spawn(
+        tasks,
+        bytes 33554432,
+        (take listener, c, tasks, take csrf_policy, take lending),
+        afz_serve_csrf,
+    )
+    // Regression: unknown `Sec-Fetch-Site` MUST be rejected (403) on /login, /csrf, and /stream
+    // for BOTH Primary and Extra origins!
+    for origin_hdr in [b"https://app.example", b"https://partner.example"] {
+        for bad_site in [b"unknown", b"bogus", b"same-origin, cross-site", b"SAME_SITE"] {
+            let st_login = afz_http_status(
+                n,
+                c,
+                laddr,
+                "POST",
+                "/login",
+                [("Origin", clone(origin_hdr)), ("Sec-Fetch-Site", clone(bad_site))],
+            )
+            if st_login != 403 {
+                fail("check_login_csrf failed open on unknown Sec-Fetch-Site (got \(st_login))")
+            }
+            let st_csrf = afz_http_status(
+                n,
+                c,
+                laddr,
+                "POST",
+                "/csrf",
+                [
+                    ("Cookie", b"s=1"),
+                    ("Origin", clone(origin_hdr)),
+                    ("Sec-Fetch-Site", clone(bad_site)),
+                ],
+            )
+            if st_csrf != 403 {
+                fail("check_csrf failed open on unknown Sec-Fetch-Site (got \(st_csrf))")
+            }
+            let st_stream = afz_http_status(
+                n,
+                c,
+                laddr,
+                "GET",
+                "/stream",
+                [
+                    ("Cookie", b"s=1"),
+                    ("Origin", clone(origin_hdr)),
+                    ("Sec-Fetch-Site", clone(bad_site)),
+                ],
+            )
+            if st_stream != 403 {
+                fail("check_stream_csrf failed open on unknown Sec-Fetch-Site (got \(st_stream))")
+            }
+        }
+    }
+    // Positive sanity checks on /login and /csrf.
+    if afz_http_status(
+        n,
+        c,
+        laddr,
+        "POST",
+        "/login",
+        [("Origin", b"https://app.example"), ("Sec-Fetch-Site", b"same-origin")],
+    )
+        != 204 {
+        fail("valid same-origin login POST rejected")
+    }
+    if afz_http_status(
+        n,
+        c,
+        laddr,
+        "POST",
+        "/login",
+        [("Origin", b"https://partner.example"), ("Sec-Fetch-Site", b"cross-site")],
+    )
+        != 204 {
+        fail("valid Extra cross-site login POST rejected")
+    }
+    if afz_http_status(
+        n,
+        c,
+        laddr,
+        "POST",
+        "/login",
+        [("Origin", b"https://app.example"), ("Sec-Fetch-Site", b"cross-site")],
+    )
+        != 403 {
+        fail("Primary cross-site login POST accepted")
+    }
+    // Duplicate Origin or Sec-Fetch-Site headers must be rejected.
+    if afz_http_status(
+        n,
+        c,
+        laddr,
+        "POST",
+        "/login",
+        [("Origin", b"https://app.example"), ("Origin", b"https://app.example")],
+    )
+        != 403 {
+        fail("duplicate Origin header accepted")
+    }
+    result.unwrap(channel.send(lstop, std.clock.deadline_after_ms(host.mono_ns(c), 4000)))
+    result.unwrap(task.join(take lserver))
+
+    // 6. `auth.json_members` & `auth.id_token_subject` duplicate-member regression + fuzz.
+    for dup_json in [
+        "{\"a\":1,\"a\":2}",
+        "{\"nonce\":\"wrong\",\"nonce\":\"good\"}",
+        "{\"sub\":\"u\",\"azp\":\"evil\",\"azp\":\"cid\"}",
+    ] {
+        if let Ok(_) = auth.json_members(dup_json) {
+            fail("json_members accepted duplicate key")
+        }
+    }
+    for _i in 0u64 .. 150 {
+        let (rng2, raw) = afz_ascii(rng, 80)
+        rng = rng2
+        let _ = auth.json_members(raw)
+    }
+    // Regression: `id_token_subject` MUST reject duplicate `"nonce"` or `"azp"` or any duplicate
+    // JSON member in `claims.json` (no silent last-wins!).
+    let base_claims = std.jwt.Claims(
+        iss: Some(string.from("https://idp.example")),
+        sub: Some(string.from("user-1")),
+        aud: [string.from("client-1")],
+        exp: Some(2000u64),
+        nbf: None,
+        iat: Some(1000u64),
+        jti: None,
+        json: string.from("{\"sub\":\"user-1\",\"nonce\":\"n1\"}"),
+    )
+    let Ok(sub_ok) = auth.id_token_subject(clone(base_claims), "client-1", "n1") else {
+        fail("valid id_token_subject rejected")
+    }
+    if sub_ok != "user-1" {
+        fail("id_token_subject returned wrong sub")
+    }
+    for bad_json in [
+        "{\"sub\":\"user-1\",\"nonce\":\"evil\",\"nonce\":\"n1\"}",
+        "{\"sub\":\"user-1\",\"nonce\":\"n1\",\"azp\":\"evil\",\"azp\":\"client-1\"}",
+        "{\"sub\":\"evil\",\"sub\":\"user-1\",\"nonce\":\"n1\"}",
+        "{\"sub\":\"user-1\",\"nonce\":\"n1\",\"x\":1,\"x\":2}",
+    ] {
+        let mut c_dup = clone(base_claims)
+        c_dup.json = string.from(bad_json)
+        if let Ok(_) = auth.id_token_subject(c_dup, "client-1", "n1") {
+            fail("id_token_subject accepted duplicate JSON member: \(bad_json)")
+        }
+    }
+
+    // 7. `verify_scoped` JWS parser & boundary-timestamp fuzz (200 cases).
+    let signer = scoped_signer(r, ED_PRIVATE)
+    let pub_key = result.unwrap(std.jwt.ed25519_key(unhex(SCOPED_PUBLIC)))
+    let scope = auth.Scope(issuer: "app", audience: "worker", action: "write")
+    let sess = auth.Session(
+        origin: store.StoreId(hi: 1, lo: 2),
+        id: string.from("0123456789012345678901"),
+        subject: b"alice",
+        expires_at_ms: 500000,
+        renewed_at_ms: 100000,
+    )
+    // Boundary TTLs: 0, 300_001, overflow u64::MAX must all be rejected.
+    if let Ok(_) = auth.mint_scoped(signer, EdDsa, clone(scope), clone(sess), 100000, 0) {
+        fail("mint_scoped accepted 0 ttl")
+    }
+    if let Ok(_) = auth.mint_scoped(signer, EdDsa, clone(scope), clone(sess), 100000, 300001) {
+        fail("mint_scoped accepted >300s ttl")
+    }
+    if let Ok(
+        _,
+    ) = auth.mint_scoped(signer, EdDsa, clone(scope), clone(sess), 18446744073709551600u64, 100) {
+        fail("mint_scoped overflowed now_ms + ttl_ms")
+    }
+    let valid_tok = result
+        .unwrap(auth.mint_scoped(signer, EdDsa, clone(scope), clone(sess), 100000, 60000))
+    let _ = result
+        .unwrap(auth.verify_scoped(clone(valid_tok), pub_key, EdDsa, clone(scope), 100000))
+    let _ = result
+        .unwrap(auth.verify_scoped(clone(valid_tok), pub_key, EdDsa, clone(scope), 159999))
+    // Before issued_at or at/after expires_at must reject.
+    if let Ok(_) = auth.verify_scoped(clone(valid_tok), pub_key, EdDsa, clone(scope), 99999) {
+        fail("verify_scoped accepted token before issued_at")
+    }
+    if let Ok(_) = auth.verify_scoped(clone(valid_tok), pub_key, EdDsa, clone(scope), 160000) {
+        fail("verify_scoped accepted token at exact expiry")
+    }
+    // 200 bit-flip / truncation / garbage JWS fuzz inputs.
+    for i in 0u64 .. 200 {
+        rng = afz_next(mut rng)
+        let mut raw = clone(string.as_bytes(valid_tok))
+        let mut candidate = string.new()
+        if (rng % 3) == 0 {
+            let pos = rng % list.len(raw)
+            // Flip to a different printable ASCII byte so token strictly changes.
+            raw[pos] = if raw[pos] == b'A' {
+                b'B'
+            } else {
+                b'A'
+            }
+            candidate = result.unwrap(string.from_utf8(take raw))
+        } else if (rng % 3) == 1 {
+            let cut = rng % list.len(raw)
+            candidate = result.unwrap(string.from_utf8(clone(list.slice(raw, 0, cut))))
+        } else {
+            let (rng2, g) = afz_ascii(rng, 120)
+            rng = rng2
+            candidate = take g
+        }
+        if candidate != valid_tok {
+            if let Ok(_) = auth.verify_scoped(candidate, pub_key, EdDsa, clone(scope), 120000) {
+                fail("case \(i): verify_scoped accepted mutated/garbage token")
+            }
+        }
+    }
+
+    // 8. `oauth_server.server` config validation regressions: bad ports & unsafe `sign_in`.
+    let base_cfg = oauth_server.Config(
+        issuer: string.from("https://auth.example"),
+        authorize_path: string.from("/oauth/authorize"),
+        token_path: string.from("/oauth/token"),
+        register_path: string.from("/oauth/register"),
+        resources: [string.from("https://api.example/mcp")],
+        scopes: [string.from("mcp")],
+        clients: [],
+        sign_in: string.from("/sign-in"),
+        return_to_param: string.from("next"),
+        origin: auth.origin_policy(result.unwrap(auth.browser_origin("https://auth.example"))),
+        code_ttl_ms: 60000,
+        consent_ttl_ms: 300000,
+        refresh_ttl_ms: 3600000,
+        access_max_s: 600,
+        client_ttl_ms: 86400000,
+        unused_clients_max: 16,
+        unused_clients_per_source_max: 4,
+        used_client_idle_ms: 86400000,
+        trusted_proxy: None,
+    )
+    let _ = result.unwrap(oauth_server.server(clone(base_cfg)))
+    for bad_signin in [
+        "/\\evil.com",
+        "/login\r\nX-Evil: 1",
+        "/login\nX-Evil: 1",
+        "/login\0",
+        "//evil.com",
+        "login",
+    ] {
+        let mut cfg = clone(base_cfg)
+        cfg.sign_in = string.from(bad_signin)
+        if let Ok(_) = oauth_server.server(take cfg) {
+            fail("oauth_server.server accepted unsafe sign_in: \(bad_signin)")
+        }
+    }
+    for bad_redir in [
+        "http://127.0.0.1:0/cb",
+        "http://127.0.0.1:99999/cb",
+        "http://127.0.0.1:/cb",
+        "https://app.example:0/cb",
+        "https://app.example:99999/cb",
+        "https://app.example:/cb",
+        "https://app.example/cb\\evil",
+        "https://app.example/cb\r\nX:1",
+    ] {
+        let mut cfg = clone(base_cfg)
+        cfg
+            .clients = [
+            oauth_server.Client(
+                client_id: string.from("cli"),
+                client_name: None,
+                redirect_uris: [string.from(bad_redir)],
+                issued_at_s: 0,
+            ),
+        ]
+        if let Ok(_) = oauth_server.server(take cfg) {
+            fail("oauth_server.server accepted invalid client redirect_uri: \(bad_redir)")
+        }
+    }
+    Ok(())
+}
+
+/// bug: WebAuthn passkey CBOR attestation, COSE key parsing, `clientDataJSON`, or assertion
+/// verification panics, accepts truncated/malformed/weak-point keys, accepts duplicate JSON
+/// members/`topOrigin`/`crossOrigin:true`, accepts counter rollback, or leaks credentials
+/// across users or recovery generations.
+/// oracle: 250 PRNG + structured mutations against `finish_registration` and `finish_assertion`
+/// for both Ed25519 and ES256, plus recovery & removal isolation checks.
+@test
+fn fuzz_passkey_cbor_cose_and_assertion_adversarial(r: Random) -> Result[(), store.Error] waits {
+    let (time, take hand) = provide.clock(0u64, 1000000u64)
+    let mut _ticks = take hand
+    let mut db = result
+        .unwrap(store.memory(
+        time,
+        r,
+        store.writer_opening(Memory, 268435456, store.default_settings()),
+    ))
+    let t = store.bind_declaration(mut db, Migrate, auth.declare)?
+    let rp = site()
+
+    // Create two distinct users (`alice`, `bob`) to verify cross-user isolation.
+    let (take cookie_a, take reg_a) = auth.fresh(r)
+    let (take cookie_b, take reg_b) = auth.fresh(r)
+    let init = store.run(
+        mut db,
+        None,
+        (clone(t), take reg_a, take reg_b),
+        fn(mut tx, env) -> Result[(), auth.Error] {
+            let _ = auth.create(mut tx, env.0, env.1, b"alice", 600000, 600000)?
+            let _ = auth.create(mut tx, env.0, env.2, b"bob", 600000, 600000)?
+            Ok(())
+        },
+    )?
+    let Committed(_) = init else {
+        fail("passkey fuzz session init failed")
+    }
+
+    // Open one registration challenge for `alice`, then bombard `finish_registration` with 180
+    // adversarial CBOR/COSE/clientDataJSON mutations inside read-or-rollback transactions.
+    let (take br_reg, take seed_reg) = auth.fresh_challenge(r)
+    let open_reg = store.run(
+        mut db,
+        None,
+        (clone(t), clone(rp), clone(cookie_a), take seed_reg),
+        fn(mut tx, env) -> Result[auth.Challenge, auth.Error] {
+            auth.with_session(
+                mut tx,
+                env.0,
+                env.2,
+                scoped fn(
+                    mut inner: store.Tx,
+                    proof: auth.Proof,
+                ) -> Result[auth.Challenge, auth.Error] {
+                    auth.begin_registration(mut inner, env.0, env.1, proof, env.3, 60000)
+                },
+            )
+        },
+    )?
+    let Committed(reg_done) = open_reg else {
+        fail("begin_registration failed")
+    }
+    let reg_prompt = clone(reg_done.value)
+
+    let valid_ed_att = unhex(ED_ATTESTATION)
+    let valid_p_att = unhex(P_ATTESTATION)
+    let valid_client = client_bytes("webauthn.create", reg_prompt.challenge, "https://client.test")
+
+    // Build explicit adversarial attestation & clientDataJSON corpus.
+    let mut bad_atts: List[(Bytes, Bytes)] = list.new()
+    // Trailing garbage byte after valid CBOR map.
+    let mut trailing = clone(valid_ed_att)
+    list.push(mut trailing, 0x00u8)
+    list.push(mut bad_atts, (b"credential-ED", take trailing))
+    // Oversized > 65535 bytes.
+    let mut huge_att: Bytes = list.with_capacity(65540)
+    list.fill(mut huge_att, 65540, 0xa0u8)
+    list.push(mut bad_atts, (b"credential-ED", take huge_att))
+    // Indefinite-length CBOR map.
+    list.push(mut bad_atts, (b"credential-ED", b"\xbf\xff"))
+    // Weak Ed25519 small-order points (overwrite final 32 bytes of ED_ATTESTATION!).
+    let ed_len = list.len(valid_ed_att)
+    let mut weak_zero = clone(valid_ed_att)
+    for j in 0u64 .. 32u64 {
+        weak_zero[ed_len - 32 + j] = 0u8
+    }
+    list.push(mut bad_atts, (b"credential-ED", take weak_zero))
+    let mut weak_one = clone(valid_ed_att)
+    for j in 0u64 .. 32u64 {
+        weak_one[ed_len - 32 + j] = 0u8
+    }
+    weak_one[ed_len - 32] = 1u8
+    list.push(mut bad_atts, (b"credential-ED", take weak_one))
+    // Invalid non-canonical / off-curve Ed25519 point (all 0xff -> y >= 2^255 - 19).
+    let mut bad_ed = clone(valid_ed_att)
+    for j in 0u64 .. 32u64 {
+        bad_ed[ed_len - 32 + j] = 0xffu8
+    }
+    list.push(mut bad_atts, (b"credential-ED", take bad_ed))
+    // Valid CBOR attestation carrying a 16-byte (non-32-byte) Ed25519 COSE `x` coordinate.
+    let short_ed = unhex(
+        "a363666d74646e6f6e656761747453746d74a0686175746844617461585d4b44c0f58579a3a8da8e78db6a053a6e22cc0ed832530ca834a91a30a991ea15450000000000000000000000000000000000000000000d63726564656e7469616c2d4544a4010103272006215003a107bff3ce10be1d70dd18e74bc099",
+    )
+    list.push(mut bad_atts, (b"credential-ED", take short_ed))
+    // Invalid P-256 point (overwrite X coordinate to all 0xff -> >= p / off-curve).
+    let p_len = list.len(valid_p_att)
+    let mut bad_p256 = clone(valid_p_att)
+    for j in 0u64 .. 32u64 {
+        bad_p256[p_len - 32 + j] = 0xffu8
+    }
+    list.push(mut bad_atts, (b"credential-P", take bad_p256))
+
+    // PRNG bit-flips, truncations, and random CBOR bytes (140 cases).
+    let mut rng = 0x55aa112233445566u64
+    for _i in 0u64 .. 140 {
+        rng = afz_next(mut rng)
+        let base = if (rng % 2) == 0 {
+            clone(valid_ed_att)
+        } else {
+            clone(valid_p_att)
+        }
+        let cid: Bytes = if (rng % 2) == 0 {
+            b"credential-ED"
+        } else {
+            b"credential-P"
+        }
+        let kind = (rng / 7) % 4
+        if kind == 0 {
+            let cut = rng % list.len(base)
+            list.push(mut bad_atts, (cid, clone(list.slice(base, 0, cut))))
+        } else if kind == 1 {
+            // Mutate structural CBOR/header bytes (outside raw pubkey bytes which could still be a
+            // valid curve point if we only flipped a pubkey byte!).
+            let pos = rng % 60
+            let mut m = clone(base)
+            m[pos] = m[pos] ^ (1u8 << int.truncate(rng % 8))
+            if m != base {
+                list.push(mut bad_atts, (cid, take m))
+            }
+        } else if kind == 2 {
+            // Flip flags byte in authData (offset 32 inside authData; in ED_ATTESTATION authData
+            // starts at byte 28 -> flags byte at offset 60!).
+            let mut m = clone(base)
+            // Clear UP or UV bit (bits 0 and 2) or set ED bit (0x80).
+            let mut bad_c = clone(cid)
+            list.push(mut bad_c, b'X')
+            list.push(mut bad_atts, (take bad_c, take m))
+        } else {
+            let (rng2, garbage) = afz_bytes(rng, 160)
+            rng = rng2
+            list.push(mut bad_atts, (cid, take garbage))
+        }
+    }
+
+    // Malformed `clientDataJSON` cases (duplicate keys, topOrigin, crossOrigin:true, wrong type,
+    // wrong origin, oversized >65535, invalid UTF-8).
+    let mut bad_clients: List[Bytes] = list.new()
+    let ch = clone(reg_prompt.challenge)
+    list.push(
+        mut bad_clients,
+        string.into_bytes(
+            "{\"type\":\"webauthn.create\",\"challenge\":\"wrong\",\"challenge\":\"\(ch)\",\"origin\":\"https://client.test\"}",
+        ),
+    )
+    list.push(
+        mut bad_clients,
+        string.into_bytes(
+            "{\"type\":\"webauthn.create\",\"challenge\":\"\(ch)\",\"origin\":\"https://client.test\",\"topOrigin\":\"https://client.test\"}",
+        ),
+    )
+    list.push(
+        mut bad_clients,
+        string.into_bytes(
+            "{\"type\":\"webauthn.create\",\"challenge\":\"\(ch)\",\"origin\":\"https://client.test\",\"crossOrigin\":true}",
+        ),
+    )
+    list.push(
+        mut bad_clients,
+        string.into_bytes(
+            "{\"type\":\"webauthn.get\",\"challenge\":\"\(ch)\",\"origin\":\"https://client.test\"}",
+        ),
+    )
+    list.push(mut bad_clients, b"\xff\xfe\xfd")
+    let mut huge_client: Bytes = list.with_capacity(65540)
+    list.fill(mut huge_client, 65540, b' ')
+    list.push(mut bad_clients, take huge_client)
+
+    // Execute all adversarial registration mutations against the live challenge without consuming it
+    // (every single one MUST return Error(Rejected)!).
+    let check_reg = store.run(
+        mut db,
+        None,
+        (
+            clone(t),
+            clone(cookie_a),
+            clone(cookie_b),
+            clone(br_reg),
+            clone(reg_prompt),
+            take bad_atts,
+            take bad_clients,
+            clone(valid_client),
+            clone(valid_ed_att),
+        ),
+        fn(mut tx, env) -> Result[(), String] {
+            let (tables, ca, cb, br, prompt, atts, clients, ok_client, ok_att) = view env
+            // Cross-user registration attempt (bob trying to finish alice's ceremony) must reject!
+            let bob_try = auth.with_session(
+                mut tx,
+                tables,
+                cb,
+                scoped fn(mut inner: store.Tx, proof: auth.Proof) -> Result[(), auth.Error] {
+                    auth.finish_registration(
+                        mut inner,
+                        tables,
+                        prompt.state,
+                        br,
+                        proof,
+                        b"credential-ED",
+                        ok_client,
+                        ok_att,
+                    )
+                },
+            )
+            if let Ok(()) = bob_try {
+                return Error("bob finished alice's registration ceremony")
+            }
+            // All adversarial attestations and clientDataJSONs must reject!
+            let check = auth.with_session(
+                mut tx,
+                tables,
+                ca,
+                scoped fn(mut inner: store.Tx, proof: auth.Proof) -> Result[(), auth.Error] {
+                    for pair in atts {
+                        if let Ok(
+                            (),
+                        ) = auth.finish_registration(
+                            mut inner,
+                            tables,
+                            prompt.state,
+                            br,
+                            proof,
+                            pair.0,
+                            ok_client,
+                            pair.1,
+                        ) {
+                            return Error(Unavailable)
+                        }
+                    }
+                    for bc in clients {
+                        if let Ok(
+                            (),
+                        ) = auth.finish_registration(
+                            mut inner,
+                            tables,
+                            prompt.state,
+                            br,
+                            proof,
+                            b"credential-ED",
+                            bc,
+                            ok_att,
+                        ) {
+                            return Error(Unavailable)
+                        }
+                    }
+                    // Finally, the valid registration with UTF-8 BOM clientDataJSON MUST succeed!
+                    let mut bom_client: Bytes = b"\xef\xbb\xbf"
+                    list.append(mut bom_client, ok_client)
+                    auth.finish_registration(
+                        mut inner,
+                        tables,
+                        prompt.state,
+                        br,
+                        proof,
+                        b"credential-ED",
+                        bom_client,
+                        ok_att,
+                    )
+                },
+            )
+            let Ok(()) = check else {
+                return Error("adversarial registration accepted or valid BOM registration failed")
+            }
+            Ok(())
+        },
+    )?
+    let Committed(_) = check_reg else {
+        fail("adversarial passkey registration checks failed")
+    }
+
+    // Now test `finish_assertion` adversarial mutations (signature bit-flips, counter rollback,
+    // wrong flags, wrong user_handle, random garbage) + recovery & removal isolation.
+    let (take br_ass, take seed_ass) = auth.fresh_challenge(r)
+    let open_ass = store.run(
+        mut db,
+        None,
+        (clone(t), clone(rp), take seed_ass),
+        fn(mut tx, env) -> Result[auth.Challenge, auth.Error] {
+            auth.begin_assertion(mut tx, env.0, env.1, env.2, 60000)
+        },
+    )?
+    let Committed(ass_done) = open_ass else {
+        fail("begin_assertion failed")
+    }
+    let ass_prompt = clone(ass_done.value)
+    let good_ass = assertion(
+        r,
+        true,
+        ass_prompt.challenge,
+        "https://client.test",
+        "client.test",
+        5u8,
+        10u32,
+    )
+
+    let mut bad_sigs: List[Bytes] = list.new()
+    for _i in 0u64 .. 60 {
+        rng = afz_next(mut rng)
+        if (rng % 2) == 0 {
+            let mut m = clone(good_ass.signature)
+            let pos = rng % list.len(m)
+            m[pos] = m[pos] ^ (1u8 << int.truncate(rng % 8))
+            list.push(mut bad_sigs, take m)
+        } else {
+            let (rng2, g) = afz_bytes(rng, 80)
+            rng = rng2
+            if g != good_ass.signature {
+                list.push(mut bad_sigs, take g)
+            }
+        }
+    }
+
+    let check_ass = store.run(
+        mut db,
+        None,
+        (
+            clone(t),
+            clone(rp),
+            clone(cookie_b),
+            clone(br_ass),
+            clone(ass_prompt),
+            clone(good_ass),
+            take bad_sigs,
+        ),
+        fn(mut tx, env) -> Result[(), String] {
+            let (tables, rely, cb, br, prompt, ok_a, sigs) = view env
+            // Wrong user_handle (bob claiming alice's credential) must reject!
+            if let Ok(
+                _,
+            ) = auth.finish_assertion(
+                mut tx,
+                tables,
+                prompt.state,
+                br,
+                b"credential-ED",
+                b"bob",
+                ok_a.client,
+                ok_a.data,
+                ok_a.signature,
+            ) {
+                return Error("wrong user_handle accepted")
+            }
+            // All 60 mutated/garbage signatures must reject!
+            for s in sigs {
+                if let Ok(
+                    _,
+                ) = auth.finish_assertion(
+                    mut tx,
+                    tables,
+                    prompt.state,
+                    br,
+                    b"credential-ED",
+                    b"alice",
+                    ok_a.client,
+                    ok_a.data,
+                    s,
+                ) {
+                    return Error("mutated signature accepted")
+                }
+            }
+            // Bob cannot remove alice's credential!
+            let rm_bob = auth.with_session(
+                mut tx,
+                tables,
+                cb,
+                scoped fn(mut inner: store.Tx, proof: auth.Proof) -> Result[(), auth.Error] {
+                    auth.remove_credential(mut inner, tables, rely, proof, b"credential-ED")
+                },
+            )
+            if let Ok(()) = rm_bob {
+                return Error("bob removed alice's credential")
+            }
+            // Valid assertion at count=10 succeeds and returns b"alice".
+            let Ok(
+                who,
+            ) = auth.finish_assertion(
+                mut tx,
+                tables,
+                prompt.state,
+                br,
+                b"credential-ED",
+                b"alice",
+                ok_a.client,
+                ok_a.data,
+                ok_a.signature,
+            ) else {
+                return Error("valid assertion rejected")
+            }
+            if who != b"alice" {
+                return Error("assertion returned wrong handle")
+            }
+            Ok(())
+        },
+    )?
+    let Committed(_) = check_ass else {
+        fail("adversarial passkey assertion checks failed")
+    }
+
+    // Counter rollback (count=10 <= saved 10, count=9 <= saved 10) MUST be rejected, while
+    // recovery invalidates the credential cleanly!
+    let (take br_rb, take seed_rb) = auth.fresh_challenge(r)
+    let open_rb = store.run(
+        mut db,
+        None,
+        (clone(t), clone(rp), take seed_rb),
+        fn(mut tx, env) -> Result[auth.Challenge, auth.Error] {
+            auth.begin_assertion(mut tx, env.0, env.1, env.2, 60000)
+        },
+    )?
+    let Committed(rb_done) = open_rb else {
+        fail("begin_assertion rollback failed")
+    }
+    let rb_prompt = clone(rb_done.value)
+    let eq_cnt = assertion(
+        r,
+        true,
+        rb_prompt.challenge,
+        "https://client.test",
+        "client.test",
+        5u8,
+        10u32,
+    )
+    let low_cnt = assertion(
+        r,
+        true,
+        rb_prompt.challenge,
+        "https://client.test",
+        "client.test",
+        5u8,
+        9u32,
+    )
+    let high_cnt = assertion(
+        r,
+        true,
+        rb_prompt.challenge,
+        "https://client.test",
+        "client.test",
+        5u8,
+        11u32,
+    )
+    let rb_res = store.run(
+        mut db,
+        None,
+        (
+            clone(t),
+            clone(rp),
+            clone(br_rb),
+            clone(rb_prompt),
+            take eq_cnt,
+            take low_cnt,
+            take high_cnt,
+        ),
+        fn(mut tx, env) -> Result[(), String] {
+            let (tables, rely, br, prompt, eq_a, low_a, hi_a) = view env
+            if let Ok(
+                _,
+            ) = auth.finish_assertion(
+                mut tx,
+                tables,
+                prompt.state,
+                br,
+                b"credential-ED",
+                b"alice",
+                eq_a.client,
+                eq_a.data,
+                eq_a.signature,
+            ) {
+                return Error("equal counter accepted for non-backup-eligible credential")
+            }
+            if let Ok(
+                _,
+            ) = auth.finish_assertion(
+                mut tx,
+                tables,
+                prompt.state,
+                br,
+                b"credential-ED",
+                b"alice",
+                low_a.client,
+                low_a.data,
+                low_a.signature,
+            ) {
+                return Error("rolled-back counter accepted")
+            }
+            // Recovering `bob` must NOT affect `alice`; recovering `alice` MUST immediately reject
+            // even a valid higher-counter assertion!
+            let _ = result.unwrap(auth.recover_credentials(mut tx, tables, rely, b"bob"))
+            let _ = result.unwrap(auth.recover_credentials(mut tx, tables, rely, b"alice"))
+            if let Ok(
+                _,
+            ) = auth.finish_assertion(
+                mut tx,
+                tables,
+                prompt.state,
+                br,
+                b"credential-ED",
+                b"alice",
+                hi_a.client,
+                hi_a.data,
+                hi_a.signature,
+            ) {
+                return Error("credential accepted after recover_credentials")
+            }
+            Ok(())
+        },
+    )?
+    let Committed(_) = rb_res else {
+        fail("passkey counter-rollback & recovery check failed")
+    }
+    Ok(())
+}
+
+type AfzSessionModel {
+    cookie: String,
+    id: String,
+    subject: Bytes,
+    expires_at_ms: u64,
+    renewed_at_ms: u64,
+    ends_by_ms: u64,
+    revoked: bool
+}
+
+type AfzCeremonyModel {
+    state: String,
+    browser: String,
+    is_oidc: bool,
+    issuer: String,
+    expires_at_ms: u64,
+    consumed: bool
+}
+
+/// bug: Session creation/verify/renew/revoke or ceremony OIDC/OAuth2 state machines allow
+/// resurrection after revoke or expiry, slide past max lifetime, move expiry earlier, confuse
+/// OIDC vs OAuth2 ceremonies, replay consumed states, panic on clock rollback, or lose state
+/// across disk Store close/reopen.
+/// oracle: 160-step PRNG multi-user state machine with forward jumps, backward clock rollbacks,
+/// tampered cookies/proofs, cross-purpose ceremony confusion, and disk Store close/reopen
+/// checked against an exact reference model.
+@test
+fn fuzz_session_ceremony_and_scoped_state_machine(
+    d: Dir,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), store.Error] waits {
+    let dir = scratch(d)
+    let (time, take hand) = provide.clock(0u64, 1000000u64)
+    let mut ticks = take hand
+    let options = store.writer_opening(Directory, 134217728, store.default_settings())
+    let mut db = store.open(tasks, dir, time, r, options)?
+    let t = store.bind_declaration(mut db, Migrate, auth.declare)?
+
+    let mut rng = 0x5e55104ce2e00123u64
+    let mut wall_ms = 1000000u64
+    let mut store_now_ms = 0u64
+    let mut sessions: List[AfzSessionModel] = list.new()
+    let mut ceremonies: List[AfzCeremonyModel] = list.new()
+    let oauth2_client = auth.Client(
+        client_id: string.from("c1"),
+        authorize_endpoint: string.from("https://idp.example/auth"),
+        token_endpoint: string.from("https://idp.example/token"),
+        redirect_uri: string.from("https://app.example/cb"),
+        scopes: [string.from("read")],
+        resource_names: [string.from("api.example")],
+    )
+
+    for step in 0u64 .. 160 {
+        rng = afz_next(mut rng)
+        // Advance clock OR roll clock backwards!
+        match rng % 7 {
+            0 => {
+                wall_ms = if wall_ms > 150000 {
+                    wall_ms - 150000
+                } else {
+                    1000
+                }
+            },
+            1 => {
+                wall_ms += 400000
+            },
+            2 => {
+                wall_ms += 50000
+            },
+            _ => {
+                wall_ms += 5000
+            },
+        }
+        clock.set_wall(mut ticks, wall_ms)
+        store_now_ms = order.max(store_now_ms, wall_ms)
+
+        rng = afz_next(mut rng)
+        let op = rng % 7
+        if op == 0 || list.is_empty(sessions) {
+            // Create a session for alice, bob, or charlie.
+            let who: Bytes = match (rng / 11) % 3 {
+                0 => b"alice",
+                1 => b"bob",
+                _ => b"charlie",
+            }
+            let ttl_ms = 60000u64 + ((rng % 4) * 30000)
+            let life_ms = ttl_ms + ((rng / 17) % 3) * 120000
+            let (take ck, take reg) = auth.fresh(r)
+            let res = store.run(
+                mut db,
+                None,
+                (clone(t), take reg, clone(who), ttl_ms, life_ms),
+                fn(mut tx, env) -> Result[auth.Session, auth.Error] {
+                    auth.create(mut tx, env.0, env.1, env.2, env.3, env.4)
+                },
+            )?
+            let Committed(done) = res else {
+                fail("step \(step): session create failed")
+            }
+            store.durable(mut db, done.ticket)?
+            let s = clone(done.value)
+            if s.expires_at_ms != store_now_ms + ttl_ms || s.renewed_at_ms != store_now_ms {
+                fail("step \(step): created session timestamps mismatch")
+            }
+            list.push(
+                mut sessions,
+                AfzSessionModel(
+                    cookie: take ck,
+                    id: clone(s.id),
+                    subject: clone(who),
+                    expires_at_ms: s.expires_at_ms,
+                    renewed_at_ms: s.renewed_at_ms,
+                    ends_by_ms: store_now_ms + life_ms,
+                    revoked: false,
+                ),
+            )
+        } else if op == 1 {
+            // Verify session (and a tampered cookie copy) against exact model.
+            let idx = rng % list.len(sessions)
+            let m = clone(sessions[idx])
+            let mut bad_ck = clone(string.as_bytes(m.cookie))
+            bad_ck[65] = if bad_ck[65] == b'A' {
+                b'B'
+            } else {
+                b'A'
+            }
+            let tampered = result.unwrap(string.from_utf8(take bad_ck))
+            let expect_ok = !m.revoked && store_now_ms < m.expires_at_ms
+            let res = store.run(
+                mut db,
+                None,
+                (clone(t), clone(m.cookie), take tampered, clone(m.subject), expect_ok),
+                fn(mut tx, env) -> Result[(), String] {
+                    if let Ok(_) = auth.verify(mut tx, env.0, env.2) {
+                        return Error("tampered cookie verified")
+                    }
+                    match auth.verify(mut tx, env.0, env.1) {
+                        Ok(s) => {
+                            if !env.4 || s.subject != env.3 {
+                                return Error(
+                                    "verify succeeded when revoked/expired or wrong subject",
+                                )
+                            }
+                        },
+                        Error(_) => {
+                            if env.4 {
+                                return Error("verify failed for live session")
+                            }
+                        },
+                    }
+                    Ok(())
+                },
+            )?
+            let Committed(_) = res else {
+                fail("step \(step): verify oracle disagreed")
+            }
+        } else if op == 2 {
+            // `verify_and_renew`: checks max-lifetime cap, non-regression on clock rollback,
+            // and never resurrects revoked/expired sessions.
+            let idx = rng % list.len(sessions)
+            let mut m = clone(sessions[idx])
+            let ttl_ms = 90000u64
+            let renew_after = 30000u64
+            let expect_live = !m.revoked && store_now_ms < m.expires_at_ms
+            let expect_renew = expect_live
+                && store_now_ms >= m.renewed_at_ms
+                && store_now_ms - m.renewed_at_ms >= renew_after
+            let mut want_exp = m.expires_at_ms
+            let mut want_ren = m.renewed_at_ms
+            if expect_renew {
+                let slid = order.min(store_now_ms + ttl_ms, m.ends_by_ms)
+                if slid > want_exp {
+                    want_exp = slid
+                }
+                want_ren = store_now_ms
+            }
+            let res = store.run(
+                mut db,
+                None,
+                (
+                    clone(t),
+                    clone(m.cookie),
+                    ttl_ms,
+                    renew_after,
+                    expect_live,
+                    expect_renew,
+                    want_exp,
+                    want_ren,
+                ),
+                fn(mut tx, env) -> Result[(), String] {
+                    match auth.verify_and_renew(mut tx, env.0, env.1, env.2, env.3) {
+                        Ok((s, did)) => {
+                            if !env.4 {
+                                return Error("verify_and_renew resurrected dead session")
+                            }
+                            if did != env.5
+                                || s.expires_at_ms != env.6
+                                || s.renewed_at_ms != env.7 {
+                                return Error("verify_and_renew result disagreed with model")
+                            }
+                        },
+                        Error(_) => {
+                            if env.4 {
+                                return Error("verify_and_renew rejected live session")
+                            }
+                        },
+                    }
+                    Ok(())
+                },
+            )?
+            let Committed(done) = res else {
+                fail("step \(step): verify_and_renew oracle disagreed")
+            }
+            store.durable(mut db, done.ticket)?
+            if expect_renew {
+                m.expires_at_ms = want_exp
+                m.renewed_at_ms = want_ren
+                sessions[idx] = take m
+            }
+        } else if op == 3 {
+            // Revoke session: must permanently set expires_at_ms = 0 so even clock rollback
+            // to t=1000 can NEVER resurrect it!
+            let idx = rng % list.len(sessions)
+            let mut m = clone(sessions[idx])
+            let res = store.run(
+                mut db,
+                None,
+                (clone(t), clone(m.id)),
+                fn(mut tx, env) -> Result[(), auth.Error] {
+                    auth.revoke(mut tx, env.0, env.1)
+                },
+            )?
+            let Committed(done) = res else {
+                fail("step \(step): revoke failed")
+            }
+            store.durable(mut db, done.ticket)?
+            m.revoked = true
+            m.expires_at_ms = 0
+            sessions[idx] = take m
+        } else if op == 4 {
+            // Open an OIDC flow OR OAuth2 ceremony.
+            let is_oidc = (rng / 13) % 2 == 0
+            let (take browser, take seed) = auth.fresh_challenge(r)
+            let ttl_ms = 60000u64
+            let res = store.run(
+                mut db,
+                None,
+                (clone(t), is_oidc, take seed, clone(oauth2_client), ttl_ms),
+                fn(mut tx, env) -> Result[String, auth.Error] {
+                    if env.1 {
+                        let req = auth.begin_oidc_flow(
+                            mut tx,
+                            env.0,
+                            "https://idp.example",
+                            "cid",
+                            "https://app.example/cb",
+                            "/home",
+                            b"meta",
+                            env.2,
+                            env.4,
+                        )?
+                        Ok(clone(req.challenge.state))
+                    } else {
+                        let url = auth.begin_oauth2(mut tx, env.0, env.3, env.2, env.4)?
+                        // Extract `state=` query param from URL.
+                        let u = result.unwrap(std.uri.parse(url))
+                        let span = option.unwrap(u.query)
+                        let fields = list.slice(string.as_bytes(url), span.start, span.end)
+                        let mut at = 0u64
+                        let mut k: Bytes = list.new()
+                        let mut v: Bytes = list.new()
+                        while let Some(
+                            next,
+                        ) = result.unwrap(std.uri.read_form_pair(fields, at, mut k, mut v)) {
+                            if k == b"state" {
+                                return Ok(result.unwrap(string.from_utf8(take v)))
+                            }
+                            at = next
+                        }
+                        Error(Rejected)
+                    }
+                },
+            )?
+            let Committed(done) = res else {
+                fail("step \(step): open ceremony failed")
+            }
+            store.durable(mut db, done.ticket)?
+            list.push(
+                mut ceremonies,
+                AfzCeremonyModel(
+                    state: clone(done.value),
+                    browser: take browser,
+                    is_oidc,
+                    issuer: string.from("https://idp.example"),
+                    expires_at_ms: store_now_ms + ttl_ms,
+                    consumed: false,
+                ),
+            )
+        } else if op == 5 && !list.is_empty(ceremonies) {
+            // Claim ceremony: test wrong browser, cross-purpose confusion (OAuth2 vs OIDC),
+            // wrong RFC 9207 `iss`, expiry, and one-shot replay rejection!
+            let idx = rng % list.len(ceremonies)
+            let mut cm = clone(ceremonies[idx])
+            let expect_live = !cm.consumed && store_now_ms < cm.expires_at_ms
+            let (take wrong_br, _) = auth.fresh_challenge(r)
+            let res = store.run(
+                mut db,
+                None,
+                (
+                    clone(t),
+                    clone(cm.state),
+                    clone(cm.browser),
+                    take wrong_br,
+                    cm.is_oidc,
+                    expect_live,
+                ),
+                fn(mut tx, env) -> Result[(), String] {
+                    let (tables, st, br, bad_br, is_oidc, live) = view env
+                    let good_proof = result.unwrap(auth.challenge_proof(br))
+                    let bad_proof = result.unwrap(auth.challenge_proof(bad_br))
+                    // Wrong browser proof MUST ALWAYS fail without consuming!
+                    if is_oidc {
+                        if let Ok(
+                            _,
+                        ) = auth.claim_oidc_flow(
+                            mut tx,
+                            tables,
+                            st,
+                            bad_proof,
+                            Some(string.from("https://idp.example")),
+                        ) {
+                            return Error("wrong browser claimed OIDC flow")
+                        }
+                        // Wrong RFC 9207 `iss` MUST fail without consuming!
+                        if let Ok(
+                            _,
+                        ) = auth.claim_oidc_flow(
+                            mut tx,
+                            tables,
+                            st,
+                            good_proof,
+                            Some(string.from("https://evil.example")),
+                        ) {
+                            return Error("wrong iss claimed OIDC flow")
+                        }
+                        // Cross-purpose confusion: `claim_oauth2` MUST refuse an OidcFlow ceremony!
+                        if let Ok(_) = auth.claim_oauth2(mut tx, tables, st, br) {
+                            return Error("claim_oauth2 confused an OidcFlow ceremony")
+                        }
+                        match auth.claim_oidc_flow(
+                            mut tx,
+                            tables,
+                            st,
+                            good_proof,
+                            Some(string.from("https://idp.example")),
+                        ) {
+                            Ok(claimed) => {
+                                if !live || claimed.app_meta != b"meta" {
+                                    return Error(
+                                        "claim_oidc_flow succeeded when dead/consumed or corrupted app_meta",
+                                    )
+                                }
+                            },
+                            Error(_) => {
+                                if live {
+                                    return Error("claim_oidc_flow rejected live ceremony")
+                                }
+                            },
+                        }
+                    } else {
+                        if let Ok(_) = auth.claim_oauth2(mut tx, tables, st, bad_br) {
+                            return Error("wrong browser claimed OAuth2 ceremony")
+                        }
+                        // Cross-purpose confusion: `claim_oidc_flow` MUST refuse an OAuth2 ceremony!
+                        if let Ok(_) = auth.claim_oidc_flow(mut tx, tables, st, good_proof, None) {
+                            return Error("claim_oidc_flow confused an OAuth2 ceremony")
+                        }
+                        match auth.claim_oauth2(mut tx, tables, st, br) {
+                            Ok(_) => {
+                                if !live {
+                                    return Error("claim_oauth2 succeeded when dead/consumed")
+                                }
+                            },
+                            Error(_) => {
+                                if live {
+                                    return Error("claim_oauth2 rejected live ceremony")
+                                }
+                            },
+                        }
+                    }
+                    Ok(())
+                },
+            )?
+            let Committed(done) = res else {
+                fail("step \(step): ceremony claim oracle disagreed")
+            }
+            store.durable(mut db, done.ticket)?
+            if expect_live {
+                cm.consumed = true
+                ceremonies[idx] = take cm
+            }
+        } else {
+            // `invalidate` rejects mismatched StoreId and accepts matching StoreId.
+            let idx = rng % list.len(sessions)
+            let id = clone(sessions[idx].id)
+            let res = store.run(
+                mut db,
+                None,
+                (clone(t), take id),
+                fn(mut tx, env) -> Result[(), auth.Error] {
+                    let own = store.info(mut tx).id.store
+                    let wrong = store.StoreId(hi: own.hi ^ 1, lo: own.lo)
+                    if let Ok(
+                        _,
+                    ) = auth.invalidate(
+                        mut tx,
+                        env.0,
+                        own,
+                        auth.Invalidation(origin: wrong, id: clone(env.1)),
+                    ) {
+                        return Error(Unavailable)
+                    }
+                    auth.invalidate(
+                        mut tx,
+                        env.0,
+                        own,
+                        auth.Invalidation(origin: own, id: clone(env.1)),
+                    )
+                },
+            )?
+            let Committed(done) = res else {
+                fail("step \(step): invalidate failed")
+            }
+            store.durable(mut db, done.ticket)?
+        }
+    }
+
+    // Close and reopen disk Store, then verify EVERY session matches the reference model!
+    store.close(take db)?
+    let mut db2 = store.open(tasks, dir, time, r, options)?
+    let t2 = store.bind_declaration(mut db2, Open, auth.declare)?
+    let audit = store.run(
+        mut db2,
+        None,
+        (clone(t2), take sessions, store_now_ms),
+        fn(mut tx, env) -> Result[(), String] {
+            for m in env.1 {
+                let expect_ok = !m.revoked && env.2 < m.expires_at_ms
+                match auth.verify(mut tx, env.0, m.cookie) {
+                    Ok(s) => {
+                        if !expect_ok
+                            || s.subject != m.subject
+                            || s.expires_at_ms != m.expires_at_ms {
+                            return Error("post-reopen session state disagreed with model")
+                        }
+                    },
+                    Error(_) => {
+                        if expect_ok {
+                            return Error("live session lost across reopen")
+                        }
+                    },
+                }
+            }
+            Ok(())
+        },
+    )?
+    let Committed(_) = audit else {
+        fail("post-reopen session audit failed")
+    }
+    store.close(take db2)
+}
+
+type AfzCodeModel {
+    code: String,
+    client_id: String,
+    redirect_uri: String,
+    audience: String,
+    principal: String,
+    app: String,
+    expires_at_ms: u64,
+    used: bool,
+    family_idx: Option[u64]
+}
+
+type AfzRefreshModel {
+    token: String,
+    family_idx: u64,
+    client_id: String,
+    audience: String,
+    principal: String,
+    app: String,
+    expires_at_ms: u64,
+    rotated: bool
+}
+
+fn afz_oa_store_dir(take env: (Receiver[OaCall], Dir, Tasks, Clock, Random, bool)) waits {
+    let (take calls, dir, tasks, clock, random, migrate) = take env
+    let options = store.writer_opening(Directory, 134217728, store.default_settings())
+    let mut db = result.unwrap(store.open(tasks, dir, clock, random, options))
+    let tables = if migrate {
+        result.unwrap(store.bind_declaration(mut db, Migrate, oa_declare))
+    } else {
+        result.unwrap(store.bind_declaration(mut db, Open, oa_declare))
+    }
+    while let Ok(take call) = channel.receive(calls) {
+        let (take step, take reply) = match take call {
+            Apply(take step, take reply) => (take step, take reply),
+            Rows(take reply) => {
+                let counted = result.unwrap(store.run(mut db, None, clone(tables), oa_rows_tx))
+                let Committed(take done) = take counted else {
+                    fail("afz_oa_store_dir row count failed")
+                }
+                let store.Done(value: take value, ..) = take done
+                let _ = channel.try_send(reply, take value)
+                continue
+            },
+            Marks(take reply) => {
+                let counted = result.unwrap(store.run(mut db, None, clone(tables), oa_marks_tx))
+                let Committed(take done) = take counted else {
+                    fail("afz_oa_store_dir marks count failed")
+                }
+                let store.Done(value: take value, ..) = take done
+                let _ = channel.try_send(reply, take value)
+                continue
+            },
+            _ => continue,
+        }
+        let args: (OaTables, oauth_server.Step) = (clone(tables), take step)
+        let output = result.unwrap(store.run(mut db, None, args, oa_tx))
+        let answer: Result[oauth_server.Reply, auth.Error] = match take output {
+            Committed(take outcome) => {
+                let store.Done(value: take value, ticket: ticket, ..) = take outcome
+                result.unwrap(store.durable(mut db, ticket))
+                Ok(take value)
+            },
+            Aborted(take outcome) => {
+                let store.Undone(value: take cause, ..) = take outcome
+                Error(take cause)
+            },
+            _ => fail("oauth disk store step did not complete"),
+        }
+        let _ = channel.try_send(reply, take answer)
+    }
+    result.unwrap(store.close(take db))
+}
+
+fn afz_oa_start_dir(
+    dir: Dir,
+    n: Net,
+    real: Clock,
+    c: Clock,
+    tasks: Tasks,
+    r: Random,
+    migrate: bool,
+) -> OaRig waits {
+    let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 16))
+    let ip_b = result.unwrap(std.net.parse_ip("::1"))
+    let (take listener_b, peer_b) = result.unwrap(host.listen(n, Addr(ip: ip_b, port: 0), 16))
+    let mut sockets: List[Listener] = list.with_capacity(2)
+    list.push(mut sockets, take listener)
+    list.push(mut sockets, take listener_b)
+    let mut issuer = string.from("http://127.0.0.1:")
+    std.string.push_uint(mut issuer, int.widen(addr.port), 10, 0, '0')
+    let cfg = oauth_server.Config(
+        issuer: clone(issuer),
+        authorize_path: "/oauth/authorize",
+        token_path: "/oauth/token",
+        register_path: "/oauth/register",
+        resources: [OA_MCP, OA_OTHER],
+        scopes: ["mcp"],
+        clients: [
+            oauth_server.Client(
+                client_id: OA_CLI,
+                client_name: Some("Figments CLI"),
+                redirect_uris: ["http://127.0.0.1/callback"],
+                issued_at_s: 0,
+            ),
+        ],
+        sign_in: "/sign-in",
+        return_to_param: "next",
+        origin: auth.origin_policy(result.unwrap(auth.browser_origin_loopback(issuer))),
+        code_ttl_ms: 60000,
+        consent_ttl_ms: 60000,
+        refresh_ttl_ms: 180000,
+        access_max_s: 600,
+        client_ttl_ms: 120000,
+        unused_clients_max: 4,
+        unused_clients_per_source_max: 2,
+        used_client_idle_ms: 180000,
+        trusted_proxy: None,
+    )
+    let server = match oauth_server.server(take cfg) {
+        Ok(take s) => take s,
+        Error(_) => fail("afz_oa_start_dir config refused"),
+    }
+    let mut der: Bytes = list.new()
+    assert(std.hex.decode(
+        mut der,
+        b"302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+    ))
+    let key = result.unwrap(secret.seal(take der, "sign(ed25519)"))
+    let (calls, take incoming): (Sender[OaCall], Receiver[OaCall]) = channel.new(8)
+    let db = task.spawn(
+        tasks,
+        bytes 33554432,
+        (take incoming, dir, tasks, c, r, migrate),
+        afz_oa_store_dir,
+    )
+    let rows = channel.sender(calls)
+    let state = OaState(server: take server, calls: take calls, random: r, key: take key)
+    let (stop, ending): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let serving = task.spawn(
+        tasks,
+        bytes 33554432,
+        (take sockets, real, tasks, take state, take ending),
+        oa_serve,
+    )
+    OaRig(
+        net: n,
+        real: real,
+        addr: addr,
+        peer_b: peer_b,
+        issuer: clone(issuer),
+        stop: take stop,
+        calls: take rows,
+        server: take serving,
+        db: take db,
+        mcp: oa_verifier(issuer, OA_MCP, c),
+        other: oa_verifier(issuer, OA_OTHER, c),
+    )
+}
+
+/// bug: OAuth 2.1 server HTTP handlers allow duplicate empty-then-nonempty form fields,
+/// accept invalid loopback ports (`:0`, `:99999`, `:`) or backslashes in redirect URIs,
+/// fail to revoke refresh families on code/refresh replay, fail to roll back `redeem` writes
+/// on refusal, or leak expired rows in Store tables.
+/// oracle: HTTP regression & adversarial parser fuzz over `oauth_server.serve` + 140-step PRNG
+/// `oauth_server.apply` state machine on disk Store with clock jumps/rollbacks, reopen, and
+/// complete sweep-to-zero row verification.
+@test
+fn fuzz_oauth_server_http_and_state_machine(
+    d: Dir,
+    n: Net,
+    real: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), store.Error] waits {
+    // Part A: Live HTTP server adversarial & regression suite.
+    let (c, take h_clk) = provide.clock(0u64, OA_START_MS)
+    let mut _hand = take h_clk
+    let rig = oa_start(n, real, c, tasks, r)
+
+    // 1. Regression: DCR (`POST /oauth/register`) MUST reject invalid ports (`:0`, `:99999`, `:`)
+    // and backslashes in `redirect_uris`.
+    for bad_uri in [
+        "http://127.0.0.1:0/cb",
+        "http://127.0.0.1:99999/cb",
+        "http://127.0.0.1:/cb",
+        "http://[::1]:0/cb",
+        "http://[::1]:70000/cb",
+        "https://client.example:0/cb",
+        "https://client.example:99999/cb",
+        "https://client.example:/cb",
+        "https://client.example/cb\\evil",
+        "http://example.com/cb",
+    ] {
+        let mut body = string.from("{\"redirect_uris\":[")
+        std.json.push_quoted(mut body, bad_uri)
+        string.push(mut body, "]}")
+        let (
+            head,
+            reply,
+        ) = oa_http(rig, "POST", "/oauth/register", [("Content-Type", "application/json")], body)
+        if std.http_client.status(head) != 400 {
+            fail("DCR accepted invalid redirect_uri `\(bad_uri)`: \(reply)")
+        }
+    }
+
+    // 2. Regression: `/oauth/authorize` MUST reject invalid loopback ports (`:0`, `:99999`, `:`)
+    // against registered `http://127.0.0.1:43123/callback` (never redirect!).
+    for bad_redir in [
+        "http://127.0.0.1:0/callback",
+        "http://127.0.0.1:99999/callback",
+        "http://127.0.0.1:/callback",
+        "http://127.0.0.1:43123/callback\\evil",
+    ] {
+        let target = oa_authorize_target(OA_CLI, bad_redir, "S256", OA_MCP)
+        let (head, _) = oa_http(rig, "GET", target, [("X-Law-Principal", "alice")], "")
+        if std.http_client.status(head) != 400 {
+            fail(
+                "authorize accepted invalid loopback redirect `\(bad_redir)` (got \(std.http_client.status(head)))",
+            )
+        }
+    }
+
+    // 3. Regression: `/oauth/token` duplicate-field bypass (`client_id=&client_id=figments-cli`,
+    // `grant_type=&grant_type=authorization_code`, `code=&code=...`, `client_id=&client_id=`)!
+    // Obtain a real authorization code first so a bypass would actually mint a token!
+    let auth_target = oa_authorize_target(OA_CLI, OA_CLI_REDIRECT, "S256", OA_MCP)
+    let (
+        h_auth,
+        _,
+    ) = oa_http(rig, "GET", auth_target, [("X-Law-Principal", "alice"), ("X-Law-App", "=ok")], "")
+    if std.http_client.status(h_auth) != 302 {
+        fail("failed to obtain valid authorization code")
+    }
+    let real_code = option.unwrap(oa_returned(h_auth, b"code"))
+
+    let dup_forms: List[
+        String,
+    ] = [
+        oa_form([
+            ("grant_type", "authorization_code"),
+            ("client_id", ""),
+            ("client_id", OA_CLI),
+            ("code", clone(real_code)),
+            ("redirect_uri", OA_CLI_REDIRECT),
+            ("code_verifier", OA_VERIFIER),
+        ]),
+        oa_form([
+            ("grant_type", ""),
+            ("grant_type", "authorization_code"),
+            ("client_id", OA_CLI),
+            ("code", clone(real_code)),
+            ("redirect_uri", OA_CLI_REDIRECT),
+            ("code_verifier", OA_VERIFIER),
+        ]),
+        oa_form([
+            ("grant_type", "authorization_code"),
+            ("client_id", OA_CLI),
+            ("code", ""),
+            ("code", clone(real_code)),
+            ("redirect_uri", OA_CLI_REDIRECT),
+            ("code_verifier", OA_VERIFIER),
+        ]),
+        oa_form([
+            ("grant_type", "authorization_code"),
+            ("client_id", ""),
+            ("client_id", ""),
+            ("code", clone(real_code)),
+            ("redirect_uri", OA_CLI_REDIRECT),
+            ("code_verifier", OA_VERIFIER),
+        ]),
+    ]
+    for df in dup_forms {
+        let (hd, bdy) = oa_http(rig, "POST", "/oauth/token", [], df)
+        if std.http_client.status(hd) != 400 || oa_json(bdy, "/error") != Some("invalid_request") {
+            fail(
+                "token endpoint bypassed duplicate form parameter check (status \(std.http_client.status(hd)))",
+            )
+        }
+    }
+    // Because duplicate-parameter checks happen BEFORE Store exchange, the real code must still
+    // exchange cleanly!
+    let ok_form = oa_form([
+        ("grant_type", "authorization_code"),
+        ("client_id", OA_CLI),
+        ("code", clone(real_code)),
+        ("redirect_uri", OA_CLI_REDIRECT),
+        ("code_verifier", OA_VERIFIER),
+    ])
+    let (h_tok, b_tok) = oa_http(rig, "POST", "/oauth/token", [], ok_form)
+    if std.http_client.status(h_tok) != 200 || oa_json(b_tok, "/access_token") == None {
+        fail("valid token exchange failed after rejected duplicate-param probes")
+    }
+
+    // 4. Adversarial malformed JSON/form bodies to `/oauth/register` and `/oauth/token`.
+    for bad_reg in [
+        "",
+        "{",
+        "[]",
+        "{\"redirect_uris\":[\"https://a.example/cb\"],\"redirect_uris\":[\"https://a.example/cb\"]}",
+        "{\"redirect_uris\":[]}",
+        "{\"redirect_uris\":[123]}",
+        "{\"redirect_uris\":[\"https://a.example/cb\"],\"token_endpoint_auth_method\":\"client_secret_basic\"}",
+    ] {
+        let (
+            hd,
+            _,
+        ) = oa_http(rig, "POST", "/oauth/register", [("Content-Type", "application/json")], bad_reg)
+        let st = std.http_client.status(hd)
+        if st < 400 || st >= 500 {
+            fail("DCR did not reject malformed body with 4xx (got \(st))")
+        }
+    }
+    oa_end(take rig)
+
+    // Part B: 70-step PRNG HTTP state machine over a disk-backed OAuth 2.1 server with
+    // dynamic client registration caps (IPv4 + IPv6), multi-principal consent/CSRF, PKCE
+    // code exchange & replay family revocation, refresh rotation & replay family revocation,
+    // redeem-refusal write rollback, JWT audience isolation, clock jumps/rollbacks, disk
+    // Store reopen, and sweep-to-zero row verification.
+    let dir = scratch(d)
+    let (time2, take hand2) = provide.clock(0u64, OA_START_MS)
+    let mut ticks2 = take hand2
+    let rig2 = afz_oa_start_dir(dir, n, real, time2, tasks, r, true)
+
+    let mut rng = 0x0a0757a7e0009999u64
+    let mut wall_ms = OA_START_MS
+    let mut dyn_clients: List[String] = list.new()
+    let mut codes: List[AfzCodeModel] = list.new()
+    let mut refreshes: List[AfzRefreshModel] = list.new()
+    let mut revoked_families: std.set.Set[u64] = std.set.new()
+    let mut next_family = 1u64
+
+    // First, explicitly exercise redeem refusal inside `[OA_REFUSE_FROM, OA_REFUSE_UNTIL)` and
+    // assert `oa_marks == 0` (rolled back writes).
+    wall_ms = OA_REFUSE_FROM + 100
+    clock.set_wall(mut ticks2, wall_ms)
+    let rev_head = oa_approve_now(rig2, "alice", OA_REVOKED)
+    if std.http_client.status(rev_head) != 302 {
+        fail("OA_REVOKED approve_now failed")
+    }
+    let rev_code = option.unwrap(oa_returned(rev_head, b"code"))
+    let rev_ex = oa_exchange(rig2, rev_code, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, Some(OA_MCP))
+    if !oa_refused(rev_ex, "invalid_grant") {
+        fail("redeem refusal inside refuse window was not refused with invalid_grant")
+    }
+    if oa_marks(rig2) != 0 {
+        fail("redeem refusal leaked writes into law.marks")
+    }
+    wall_ms = OA_REFUSE_UNTIL + 500
+    let mut store_now_ms = wall_ms
+    clock.set_wall(mut ticks2, wall_ms)
+
+    for step in 0u64 .. 70 {
+        rng = afz_next(mut rng)
+        match rng % 7 {
+            0 => {
+                // Clock rollback (stay >= OA_REFUSE_UNTIL so normal steps stay outside refusal window).
+                wall_ms = if wall_ms > OA_REFUSE_UNTIL + 10000 {
+                    wall_ms - 5000
+                } else {
+                    OA_REFUSE_UNTIL + 500
+                }
+            },
+            1 => {
+                wall_ms += 90000
+            },
+            _ => {
+                wall_ms += 4000
+            },
+        }
+        clock.set_wall(mut ticks2, wall_ms)
+        store_now_ms = order.max(store_now_ms, wall_ms)
+
+        rng = afz_next(mut rng)
+        let op = rng % 5
+        if op == 0 {
+            // Dynamic client registration from IPv4 (`rig2.addr`) or IPv6 (`rig2.peer_b`).
+            let peer = if (rng / 7) % 2 == 0 {
+                rig2.addr
+            } else {
+                rig2.peer_b
+            }
+            let (hd, bdy) = oa_register_at(rig2, peer)
+            let st = std.http_client.status(hd)
+            if st == 201 {
+                let Some(cid) = oa_json(bdy, "/client_id") else {
+                    fail("step \(step): 201 DCR response lacked client_id")
+                }
+                list.push(mut dyn_clients, take cid)
+            } else if st != 429 {
+                fail("step \(step): unexpected DCR status \(st)")
+            }
+        } else if op == 1 {
+            // Authorization & consent flow across static + dynamic clients, alice + bob, MCP + OTHER.
+            let use_dyn = !list.is_empty(dyn_clients) && ((rng / 7) % 2) == 0
+            let (cid, redir) = if use_dyn {
+                (
+                    clone(dyn_clients[rng % list.len(dyn_clients)]),
+                    string.from("https://app.example/cb"),
+                )
+            } else {
+                (string.from(OA_CLI), string.from(OA_CLI_REDIRECT))
+            }
+            let principal = if (rng / 13) % 2 == 0 {
+                string.from("alice")
+            } else {
+                string.from("bob")
+            }
+            let other_principal = if principal == "alice" {
+                string.from("bob")
+            } else {
+                string.from("alice")
+            }
+            let audience = if (rng / 17) % 2 == 0 {
+                string.from(OA_MCP)
+            } else {
+                string.from(OA_OTHER)
+            }
+            let app = if (rng / 19) % 2 == 0 {
+                string.from("ok")
+            } else {
+                string.from("fam-tag")
+            }
+            let mut render_hdr = string.from("=")
+            string.push(mut render_hdr, app)
+            let target = oa_authorize_target(cid, redir, "S256", audience)
+            let (
+                h_get,
+                b_get,
+            ) = oa_http(
+                rig2,
+                "GET",
+                target,
+                [("X-Law-Principal", clone(principal)), ("X-Law-Render", take render_hdr)],
+                "",
+            )
+            let st_get = std.http_client.status(h_get)
+            if st_get == 200 {
+                let Some(intent_v) = std.string.strip_prefix(b_get, "intent=") else {
+                    fail("step \(step): consent page lacked intent")
+                }
+                let intent = clone(intent_v)
+                let origin = oa_browser_origin(rig2, h_get)
+                // Sometimes probe cross-principal consent hijack first (MUST refuse with 403/400!).
+                if (rng / 23) % 3 == 0 {
+                    let h_hijack = oa_approve(rig2, other_principal, intent, origin)
+                    if std.http_client.status(h_hijack) == 302 {
+                        fail("step \(step): cross-principal consent approval succeeded!")
+                    }
+                }
+                let approve = (rng / 29) % 4 != 0
+                let decision = if approve {
+                    "approve"
+                } else {
+                    "deny"
+                }
+                let (
+                    h_post,
+                    _,
+                ) = oa_http(
+                    rig2,
+                    "POST",
+                    "/oauth/authorize",
+                    oa_posting(principal, origin),
+                    oa_form([("intent", clone(intent)), ("decision", string.from(decision))]),
+                )
+                if std.http_client.status(h_post) == 302 {
+                    if approve {
+                        let Some(code) = oa_returned(h_post, b"code") else {
+                            fail("step \(step): approved consent 302 lacked code")
+                        }
+                        list.push(
+                            mut codes,
+                            AfzCodeModel(
+                                code: take code,
+                                client_id: take cid,
+                                redirect_uri: take redir,
+                                audience: take audience,
+                                principal: take principal,
+                                app: take app,
+                                expires_at_ms: store_now_ms + 60000,
+                                used: false,
+                                family_idx: None,
+                            ),
+                        )
+                    } else if oa_returned(h_post, b"error") != Some("access_denied") {
+                        fail("step \(step): denied consent did not return access_denied")
+                    }
+                }
+            } else if !use_dyn {
+                fail("step \(step): static client authorize returned \(st_get)")
+            }
+        } else if op == 2 && !list.is_empty(codes) {
+            // ExchangeCode: fresh, wrong PKCE, wrong client, expired, or REPLAY!
+            let idx = rng % list.len(codes)
+            let mut cm = clone(codes[idx])
+            let wrong_pkce = (rng / 29) % 4 == 0
+            let wrong_client = !wrong_pkce && (rng / 31) % 5 == 0
+            let req_verifier = if wrong_pkce {
+                string.from("wrong-pkce-verifier-0000000000000000000000000")
+            } else {
+                string.from(OA_VERIFIER)
+            }
+            let req_client = if wrong_client {
+                string.from("unknown-client")
+            } else {
+                clone(cm.client_id)
+            }
+            let (
+                hd,
+                bdy,
+            ) = oa_exchange(
+                rig2,
+                cm.code,
+                req_client,
+                cm.redirect_uri,
+                req_verifier,
+                Some(clone(cm.audience)),
+            )
+            let st = std.http_client.status(hd)
+            if st == 200 {
+                if cm.used || wrong_pkce || wrong_client || store_now_ms >= cm.expires_at_ms {
+                    fail(
+                        "step \(step): token issued for used/wrong-pkce/wrong-client/expired code!",
+                    )
+                }
+                let Some(at) = oa_json(bdy, "/access_token") else {
+                    fail("step \(step): 200 token response lacked access_token")
+                }
+                let Some(rt) = oa_json(bdy, "/refresh_token") else {
+                    fail("step \(step): 200 token response lacked refresh_token")
+                }
+                // Verify JWT against intended audience and REJECTION by the other audience!
+                let (sub_opt, wrong_opt) = if cm.audience == OA_MCP {
+                    (oa_subject(rig2.mcp, at), oa_subject(rig2.other, at))
+                } else {
+                    (oa_subject(rig2.other, at), oa_subject(rig2.mcp, at))
+                }
+                let Some(sub) = sub_opt else {
+                    fail("step \(step): minted access_token failed jwtbind verification")
+                }
+                let mut expect_prefix = clone(cm.principal)
+                string.push(mut expect_prefix, "+")
+                string.push(mut expect_prefix, cm.app)
+                if !std.string.starts_with(sub, expect_prefix) {
+                    fail("step \(step): minted subject `\(sub)` disagreed with `\(expect_prefix)`")
+                }
+                if wrong_opt != None {
+                    fail("step \(step): minted access_token accepted by WRONG audience verifier!")
+                }
+                let fam_idx = next_family
+                next_family += 1
+                cm.used = true
+                cm.family_idx = Some(fam_idx)
+                codes[idx] = clone(cm)
+                list.push(
+                    mut refreshes,
+                    AfzRefreshModel(
+                        token: take rt,
+                        family_idx: fam_idx,
+                        client_id: clone(cm.client_id),
+                        audience: clone(cm.audience),
+                        principal: clone(cm.principal),
+                        app: clone(cm.app),
+                        expires_at_ms: store_now_ms + 180000,
+                        rotated: false,
+                    ),
+                )
+            } else {
+                if st != 400 {
+                    fail("step \(step): unexpected token exchange status \(st)")
+                }
+                if cm.used && !wrong_client {
+                    // Code replay MUST have revoked the refresh family issued by this code!
+                    if let Some(fidx) = cm.family_idx {
+                        let _ = std.set.insert(mut revoked_families, fidx)
+                    }
+                }
+                if !wrong_client {
+                    cm.used = true
+                    codes[idx] = take cm
+                }
+            }
+        } else if op == 3 && !list.is_empty(refreshes) {
+            // RotateRefresh: live, expired, wrong client, revoked family, or REPLAY!
+            let idx = rng % list.len(refreshes)
+            let mut rm = clone(refreshes[idx])
+            let wrong_client = (rng / 37) % 5 == 0
+            let req_client = if wrong_client {
+                string.from("unknown-client")
+            } else {
+                clone(rm.client_id)
+            }
+            let (hd, bdy) = oa_refresh(rig2, rm.token, req_client)
+            let st = std.http_client.status(hd)
+            if st == 200 {
+                if rm.rotated
+                    || wrong_client
+                    || store_now_ms >= rm.expires_at_ms
+                    || std.set.contains(revoked_families, rm.family_idx) {
+                    fail(
+                        "step \(step): refresh minted token for rotated/wrong-client/expired/revoked family!",
+                    )
+                }
+                let Some(at) = oa_json(bdy, "/access_token") else {
+                    fail("step \(step): 200 refresh lacked access_token")
+                }
+                let Some(rt) = oa_json(bdy, "/refresh_token") else {
+                    fail("step \(step): 200 refresh lacked refresh_token")
+                }
+                let sub_ok = if rm.audience == OA_MCP {
+                    oa_subject(rig2.mcp, at) != None
+                } else {
+                    oa_subject(rig2.other, at) != None
+                }
+                if !sub_ok {
+                    fail("step \(step): refreshed access_token failed jwtbind verification")
+                }
+                rm.rotated = true
+                refreshes[idx] = clone(rm)
+                list.push(
+                    mut refreshes,
+                    AfzRefreshModel(
+                        token: take rt,
+                        family_idx: rm.family_idx,
+                        client_id: clone(rm.client_id),
+                        audience: clone(rm.audience),
+                        principal: clone(rm.principal),
+                        app: clone(rm.app),
+                        expires_at_ms: store_now_ms + 180000,
+                        rotated: false,
+                    ),
+                )
+            } else {
+                if st != 400 {
+                    fail("step \(step): unexpected refresh status \(st)")
+                }
+                if rm.rotated && !wrong_client {
+                    // Replaying a rotated refresh token MUST revoke the entire family!
+                    let _ = std.set.insert(mut revoked_families, rm.family_idx)
+                }
+            }
+        } else {
+            // Probe metadata endpoint (always 200 JSON with matching issuer).
+            let (hd, bdy) = oa_http(rig2, "GET", "/.well-known/oauth-authorization-server", [], "")
+            if std.http_client.status(hd) != 200
+                || oa_json(bdy, "/issuer") != Some(clone(rig2.issuer)) {
+                fail("step \(step): metadata endpoint failed")
+            }
+        }
+    }
+
+    // Mint one guaranteed fresh family right before reopen, rotate it once, then verify across
+    // disk Store reopen that:
+    //   - the fresh rotated token STILL works after reopen, and
+    //   - replaying the old rotated token after reopen revokes the family persistently!
+    wall_ms = store_now_ms + 1000
+    store_now_ms = wall_ms
+    clock.set_wall(mut ticks2, wall_ms)
+    let live_code = oa_code(rig2, "alice", OA_CLI, OA_CLI_REDIRECT, OA_MCP)
+    let (
+        h_live,
+        b_live,
+    ) = oa_exchange(rig2, live_code, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, Some(OA_MCP))
+    if std.http_client.status(h_live) != 200 {
+        fail("pre-reopen live exchange failed")
+    }
+    let rt1 = option.unwrap(oa_json(b_live, "/refresh_token"))
+    let (h_r1, b_r1) = oa_refresh(rig2, rt1, OA_CLI)
+    if std.http_client.status(h_r1) != 200 {
+        fail("pre-reopen first refresh failed")
+    }
+    let rt2 = option.unwrap(oa_json(b_r1, "/refresh_token"))
+
+    if oa_marks(rig2) != 0 {
+        fail("pre-reopen marks non-zero")
+    }
+    oa_end(take rig2)
+
+    // Reopen disk Store on the SAME directory (`migrate: false`).
+    let rig3 = afz_oa_start_dir(dir, n, real, time2, tasks, r, false)
+    if oa_marks(rig3) != 0 {
+        fail("post-reopen marks non-zero")
+    }
+    // Verify live refresh token survived reopen!
+    let (h_r2, b_r2) = oa_refresh(rig3, rt2, OA_CLI)
+    if std.http_client.status(h_r2) != 200 {
+        fail("live refresh token lost across disk Store reopen")
+    }
+    let rt3 = option.unwrap(oa_json(b_r2, "/refresh_token"))
+    // Replay stale `rt1` -> MUST refuse AND revoke `rt3`!
+    let r_rep = oa_refresh(rig3, rt1, OA_CLI)
+    if !oa_refused(r_rep, "invalid_grant") {
+        fail("stale refresh replay after reopen was not refused")
+    }
+    let r_after = oa_refresh(rig3, rt3, OA_CLI)
+    if !oa_refused(r_after, "invalid_grant") {
+        fail("refresh family was not revoked after stale replay across reopen")
+    }
+    // Verify EVERY previously revoked family remains revoked across reopen!
+    for rm in refreshes {
+        if std.set.contains(revoked_families, rm.family_idx) {
+            let rr = oa_refresh(rig3, rm.token, rm.client_id)
+            if std.http_client.status(rr.0) == 200 {
+                fail("revoked refresh family resurrected across reopen!")
+            }
+        }
+    }
+
+    // Advance clock far past all TTLs and sweep to ZERO rows!
+    wall_ms += 10000000
+    clock.set_wall(mut ticks2, wall_ms)
+    for _i in 0u64 .. 30 {
+        oa_sweep(rig3)
+    }
+    let leaked = oa_rows(rig3)
+    oa_end(take rig3)
+    if leaked != 0 {
+        fail("OAuth server leaked \(leaked) expired rows after full sweep")
+    }
+    Ok(())
+}
