@@ -29,13 +29,7 @@ pub fn running(
     dir: directory.Directory,
     old: places.Template,
 ) -> Result[List[Bytes], directory.Error] {
-    let mut out: List[Bytes] = list.new()
-    for (id, saved) in directory.entries(tx, dir)? {
-        if saved.template == Some(clone(old)) {
-            list.push(mut out, clone(id))
-        }
-    }
-    Ok(take out)
+    directory.on_template(tx, dir, old)
 }
 
 /// Reads one page of the children of the directory's class, after the key `after`, and
@@ -44,15 +38,22 @@ pub fn running(
 pub fn page(
     grant: effects.Grant,
     take directory: String,
-    running: List[Bytes],
+    take running: List[Bytes],
     after: Option[Bytes],
 ) -> Result[Page, places.Refused] waits {
     let Some(class) = map.get(grant.classes, directory) else {
         return Error(Denied)
     }
-    let mut wanted: Map[Bytes, ()] = map.new()
-    for id in running {
-        map.insert(mut wanted, clone(id), ())
+    let mut wanted = take running
+    if !std.list.is_sorted(wanted) {
+        std.list.sort_bytes(mut wanted)
+    }
+    let mut wanted_at = 0u64
+    if let Some(cursor) = view after {
+        wanted_at = match std.list.binary_search(wanted, cursor) {
+            Ok(i) => i + 1,
+            Error(i) => i,
+        }
     }
     let generation = places.generation(class)
     let listed = places.list(class, generation, after, PAGE)?
@@ -64,11 +65,18 @@ pub fn page(
     }
     // Bind the activation to this observation, before scheduling. Replaying a
     // pending move must never inspect again and silently adopt a later activation.
-    let mut children: List[Candidate] = list.new()
+    let mut children: List[Candidate] = list.with_capacity(order.min(n, list.len(wanted)))
     for take child in take listed {
-        if option.is_none(map.get(wanted, child.key)) {
+        while wanted_at < list.len(wanted) && order.compare(wanted[wanted_at], child.key) == Less {
+            wanted_at += 1
+        }
+        if wanted_at == list.len(wanted) {
+            break
+        }
+        if wanted[wanted_at] != child.key {
             continue
         }
+        wanted_at += 1
         let guard = places.inspect(class, generation, child.key, Some(clone(child.reach.place)))?
         if guard.place != child.reach.place {
             return Error(Conflict)
@@ -93,7 +101,7 @@ pub fn step(
     let mut refused: List[(Bytes, places.MoveRefused)] = list.new()
     for candidate in children {
         let child = view candidate.child
-        let id = clone(child.key)
+        let id = view child.key
         let Some(saved) = directory.row(tx, dir, id)? else {
             continue
         }
@@ -102,10 +110,10 @@ pub fn step(
         }
         if reach.place != child.reach.place
             || !lifecycle.wanted(saved.entry)
-            || saved.template == Some(clone(template)) {
+            || directory.matches_template(saved, template) {
             continue
         }
-        if let Some(held) = saved.unmoved {
+        if let Some(held) = view saved.unmoved {
             if held.template == template {
                 list.push(mut refused, (clone(id), clone(held.refused)))
                 continue

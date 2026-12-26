@@ -212,6 +212,28 @@ pub fn entries(tx: store.Tx, dir: Directory) -> Result[List[(Bytes, Row)], Error
     Ok(take out)
 }
 
+pkg fn matches_template(saved: Row, template: places.Template) -> bool {
+    match view saved.template {
+        Some(current) => current == template,
+        None => false,
+    }
+}
+
+pkg fn on_template(
+    tx: store.Tx,
+    dir: Directory,
+    template: places.Template,
+) -> Result[List[Bytes], Error] {
+    let mut out: List[Bytes] = list.new()
+    let mut rows = store.range(tx, dir.rows, Unbounded, Unbounded) ?=> Store
+    while let Some((take id, saved)) = store.next_in(tx, mut rows) ?=> Store {
+        if matches_template(saved, template) {
+            list.push(mut out, take id)
+        }
+    }
+    Ok(take out)
+}
+
 pub fn alias(mut tx: store.Tx, dir: Directory, slug: String, id: Bytes) -> Result[(), Error] {
     if let Some(held) = store.fetch(tx, dir.slugs, slug) ?=> Store {
         if held != id {

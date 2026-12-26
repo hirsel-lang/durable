@@ -119,8 +119,12 @@ pub type ConfigError: send =
 
 /// A checked Config with its metadata document.
 pub opaque type Server: shareable + send {
+    data: Arc[ServerData]
+}
+
+type ServerData: shareable + send {
     cfg: Config,
-    origin: String,
+    client_index: Map[String, u64],
     metadata_path: String,
     metadata: String
 }
@@ -742,12 +746,19 @@ pub fn server(take cfg: Config) -> Result[Server, ConfigError] {
             return Error(BadScope)
         }
     }
-    for i in 0u64 .. list.len(cfg.clients) {
-        if !client_ok(cfg.clients[i]) {
+    let mut client_index: Map[String, u64] = map.new()
+    let n = list.len(cfg.clients)
+    if n > 1 {
+        map.reserve(mut client_index, n)
+    }
+    for i in 0u64 .. n {
+        let client = view cfg.clients[i]
+        if !client_ok(client) {
             return Error(BadClient)
         }
-        for j in 0u64 .. i {
-            if cfg.clients[j].client_id == cfg.clients[i].client_id {
+        if n > 1 {
+            map.insert(mut client_index, clone(client.client_id), i)
+            if map.len(client_index) != i + 1 {
                 return Error(BadClient)
             }
         }
@@ -799,21 +810,24 @@ pub fn server(take cfg: Config) -> Result[Server, ConfigError] {
     }
     string.push(mut doc, ",\"authorization_response_iss_parameter_supported\":true}")
     Ok(Server(
-        cfg: take resolved,
-        origin: take origin,
-        metadata_path: take well_known,
-        metadata: take doc,
+        data: arc
+            .new(ServerData(
+            cfg: take resolved,
+            client_index: take client_index,
+            metadata_path: take well_known,
+            metadata: take doc,
+        )),
     ))
 }
 
 /// The path `mount` serves the metadata at: RFC 8414 §3.1's well-known prefix before the
 /// issuer's path.
 pub fn metadata_path(s: Server) -> View[String] in s {
-    view s.metadata_path
+    view s.data.metadata_path
 }
 
 pub fn issuer(s: Server) -> View[String] in s {
-    view s.cfg.issuer
+    view s.data.cfg.issuer
 }
 
 fn bounded[S: send](
@@ -841,14 +855,14 @@ pub fn mount[S: send](
         S,
     ) -> Result[std.http.Outcome, std.http.HandlerError] waits,
 ) -> Result[(), std.router.AddError] {
-    std.router.add(mut routes, "GET", s.metadata_path, std.router.raw(handler))?
-    std.router.add(mut routes, "OPTIONS", s.metadata_path, std.router.raw(handler))?
-    std.router.add(mut routes, "GET", s.cfg.authorize_path, std.router.raw(handler))?
-    std.router.add(mut routes, "POST", s.cfg.authorize_path, bounded(handler))?
-    std.router.add(mut routes, "POST", s.cfg.token_path, bounded(handler))?
-    std.router.add(mut routes, "OPTIONS", s.cfg.token_path, std.router.raw(handler))?
-    std.router.add(mut routes, "POST", s.cfg.register_path, bounded(handler))?
-    std.router.add(mut routes, "OPTIONS", s.cfg.register_path, std.router.raw(handler))?
+    std.router.add(mut routes, "GET", s.data.metadata_path, std.router.raw(handler))?
+    std.router.add(mut routes, "OPTIONS", s.data.metadata_path, std.router.raw(handler))?
+    std.router.add(mut routes, "GET", s.data.cfg.authorize_path, std.router.raw(handler))?
+    std.router.add(mut routes, "POST", s.data.cfg.authorize_path, bounded(handler))?
+    std.router.add(mut routes, "POST", s.data.cfg.token_path, bounded(handler))?
+    std.router.add(mut routes, "OPTIONS", s.data.cfg.token_path, std.router.raw(handler))?
+    std.router.add(mut routes, "POST", s.data.cfg.register_path, bounded(handler))?
+    std.router.add(mut routes, "OPTIONS", s.data.cfg.register_path, std.router.raw(handler))?
     Ok(())
 }
 
@@ -928,7 +942,7 @@ fn deliver(
     if let Some(text) = view state {
         std.uri.write_form_pair(mut w, mut query, b"state", string.as_bytes(text))
     }
-    std.uri.write_form_pair(mut w, mut query, b"iss", string.as_bytes(s.cfg.issuer))
+    std.uri.write_form_pair(mut w, mut query, b"iss", string.as_bytes(s.data.cfg.issuer))
     let Ok(u) = std.uri.parse(redirect) else {
         return error_page(400, "invalid redirect_uri")
     }
@@ -971,59 +985,101 @@ fn query_field(req: std.http.Request, name: String) -> Result[Option[String], ()
     Ok(Some(take value))
 }
 
-type Fields = List[(String, String)]
+type Field = Missing | Present(String) | Repeated
+
+type Fields {
+    intent: Field,
+    decision: Field,
+    grant_type: Field,
+    client_id: Field,
+    resource: Field,
+    scope: Field,
+    code: Field,
+    redirect_uri: Field,
+    code_verifier: Field,
+    refresh_token: Field,
+}
+
+fn record(mut field: Field, take value: String) {
+    if let Missing = field {
+        field = Present(take value)
+    } else {
+        field = Repeated
+    }
+}
 
 fn read_form(mut body: std.http.Responder) -> Result[Fields, u16] waits {
     let mut data: Bytes = list.new()
     if let Error(e) = std.http.read_body(mut body, mut data) {
         return Error(e.status)
     }
-    let mut out: Fields = list.new()
+    parse_form(data)
+}
+
+fn parse_form(data: Bytes) -> Result[Fields, u16] {
+    let mut out = Fields(
+        intent: Missing,
+        decision: Missing,
+        grant_type: Missing,
+        client_id: Missing,
+        resource: Missing,
+        scope: Missing,
+        code: Missing,
+        redirect_uri: Missing,
+        code_verifier: Missing,
+        refresh_token: Missing,
+    )
     let mut at = 0u64
     let mut key: Bytes = list.new()
     let mut value: Bytes = list.new()
     while let Some(next) = std.uri.read_form_pair(data, at, mut key, mut value) ?=> |_| 400u16 {
-        let k = string.from_utf8(clone(key)) ?=> |_| 400u16
-        let v = string.from_utf8(clone(value)) ?=> |_| 400u16
-        list.push(mut out, (take k, take v))
+        let Some(k) = string.view_utf8(key) else {
+            return Error(400)
+        }
+        let v = string.from_utf8(replace(mut value, list.new())) ?=> |_| 400u16
+        match k {
+            "intent" => record(mut out.intent, take v),
+            "decision" => record(mut out.decision, take v),
+            "grant_type" => record(mut out.grant_type, take v),
+            "client_id" => record(mut out.client_id, take v),
+            "resource" => record(mut out.resource, take v),
+            "scope" => record(mut out.scope, take v),
+            "code" => record(mut out.code, take v),
+            "redirect_uri" => record(mut out.redirect_uri, take v),
+            "code_verifier" => record(mut out.code_verifier, take v),
+            "refresh_token" => record(mut out.refresh_token, take v),
+            _ => {},
+        }
         at = next
     }
     Ok(take out)
 }
 
-fn field(fields: Fields, name: String) -> Result[Option[String], ()] {
-    let mut seen = false
-    let mut found: Option[String] = None
-    for (k, v) in fields {
-        if k == name {
-            if seen {
-                return Error(())
-            }
-            seen = true
-            if v != "" {
-                found = Some(clone(v))
-            }
-        }
+fn field(mut slot: Field) -> Result[Option[String], ()] {
+    match replace(mut slot, Missing) {
+        Missing => Ok(None),
+        Repeated => Error(()),
+        Present(take text) => if text == "" {
+            Ok(None)
+        } else {
+            Ok(Some(take text))
+        },
     }
-    Ok(take found)
 }
 
-fn is_static(s: Server, id: String) -> bool {
-    for c in s.cfg.clients {
-        if c.client_id == id {
-            return true
+fn static_index(s: Server, id: String) -> Option[u64] {
+    let clients = view s.data.cfg.clients
+    if list.len(clients) == 1 {
+        return if clients[0].client_id == id {
+            Some(0)
+        } else {
+            None
         }
     }
-    false
-}
-
-fn static_client(s: Server, id: String) -> Option[Client] {
-    for c in s.cfg.clients {
-        if c.client_id == id {
-            return Some(clone(c))
-        }
+    match map.get(s.data.client_index, id) {
+        Some(i) => Some(i),
+        None => None,
     }
-    None
 }
 
 /// Serves the route `mount` registered for this request. `session` names the signed-in
@@ -1043,25 +1099,25 @@ pub fn serve(
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let method = std.http.method(req)
     let path = std.http.path(req)
-    if path == string.as_bytes(s.metadata_path) {
+    if path == string.as_bytes(s.data.metadata_path) {
         if method == b"OPTIONS" {
             return preflight()
         }
-        return json_reply(200, clone(s.metadata))
+        return json_reply(200, clone(s.data.metadata))
     }
-    if path == string.as_bytes(s.cfg.authorize_path) {
+    if path == string.as_bytes(s.data.cfg.authorize_path) {
         if method == b"GET" {
             return authorize(req, s, random, session, consent, run)
         }
         return decide_post(req, mut body, s, random, session, run)
     }
-    if path == string.as_bytes(s.cfg.token_path) {
+    if path == string.as_bytes(s.data.cfg.token_path) {
         if method == b"OPTIONS" {
             return preflight()
         }
         return token_endpoint(mut body, s, random, signer, run)
     }
-    if path == string.as_bytes(s.cfg.register_path) {
+    if path == string.as_bytes(s.data.cfg.register_path) {
         if method == b"OPTIONS" {
             return preflight()
         }
@@ -1084,8 +1140,8 @@ fn authorize(
     let Ok(Some(client_id)) = query_field(req, "client_id") else {
         return error_page(400, "missing or repeated client_id")
     }
-    let client = match static_client(s, client_id) {
-        Some(c) => c,
+    let client = match static_index(s, client_id) {
+        Some(i) => clone(s.data.cfg.clients[i]),
         None => match run(FindClient(clone(client_id))) {
             Ok(ClientFound(Some(c))) => c,
             Ok(_) => return error_page(400, "unknown client"),
@@ -1135,7 +1191,7 @@ fn authorize(
         return deliver_error(s, redirect, "invalid_target", state)
     }
     let scope = match query_field(req, "scope") {
-        Ok(Some(text)) => if scope_allowed(text, s.cfg.scopes) {
+        Ok(Some(text)) => if scope_allowed(text, s.data.cfg.scopes) {
             Some(text)
         } else {
             return deliver_error(s, redirect, "invalid_scope", state)
@@ -1154,7 +1210,7 @@ fn authorize(
     let (intent, id, digest) = fresh(random)
     let ask = ConsentAsk(
         intent: clone(intent),
-        client: clone(client),
+        client: take client,
         principal: clone(principal),
         audience: clone(audience),
         scope: clone(scope),
@@ -1187,7 +1243,7 @@ fn authorize(
         principal: clone(principal),
         request: take request,
         app: clone(app),
-        ttl_ms: s.cfg.consent_ttl_ms,
+        ttl_ms: s.data.cfg.consent_ttl_ms,
     ))) {
         Ok(ConsentOpened) => {},
         _ => return unavailable(),
@@ -1206,10 +1262,15 @@ fn authorize(
 }
 
 fn configured_resource(s: Server, asked: String) -> Option[String] {
+    for r in s.data.cfg.resources {
+        if r == asked {
+            return Some(clone(r))
+        }
+    }
     let Some(canonical) = canonical_resource(asked) else {
         return None
     }
-    for r in s.cfg.resources {
+    for r in s.data.cfg.resources {
         if r == canonical {
             return Some(clone(r))
         }
@@ -1218,8 +1279,8 @@ fn configured_resource(s: Server, asked: String) -> Option[String] {
 }
 
 fn sign_in(req: std.http.Request, s: Server) -> Result[std.http.Outcome, std.http.HandlerError] {
-    let mut url = clone(s.cfg.sign_in)
-    let joiner = if std.string.contains(s.cfg.sign_in, "?") {
+    let mut url = clone(s.data.cfg.sign_in)
+    let joiner = if std.string.contains(s.data.cfg.sign_in, "?") {
         "&"
     } else {
         "?"
@@ -1230,7 +1291,7 @@ fn sign_in(req: std.http.Request, s: Server) -> Result[std.http.Outcome, std.htt
     std.uri.write_form_pair(
         mut w,
         mut pair,
-        string.as_bytes(s.cfg.return_to_param),
+        string.as_bytes(s.data.cfg.return_to_param),
         std.http.target(req),
     )
     let Ok(text) = string.from_utf8(take pair) else {
@@ -1254,17 +1315,17 @@ fn decide_post(
     session: scoped fn(std.http.Request) -> Result[Option[String], auth.Error] waits,
     run: scoped fn(take Step) -> Result[Reply, auth.Error] waits,
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
-    if let Error(_) = auth.check_login_csrf(req, s.cfg.origin) {
+    if let Error(_) = auth.check_login_csrf(req, s.data.cfg.origin) {
         return error_page(403, "cross-site consent refused")
     }
-    let fields = match read_form(mut body) {
+    let mut fields = match read_form(mut body) {
         Ok(f) => f,
         Error(status) => return error_page(status, "unreadable consent form"),
     }
     let (
         Ok(Some(intent)),
         Ok(Some(choice)),
-    ) = (field(fields, "intent"), field(fields, "decision")) else {
+    ) = (field(mut fields.intent), field(mut fields.decision)) else {
         return error_page(400, "missing consent fields")
     }
     let approve = if choice == "approve" {
@@ -1302,7 +1363,7 @@ fn decide(
         approve: approve,
         code_id: take code_id,
         code_digest: take code_digest,
-        code_ttl_ms: s.cfg.code_ttl_ms,
+        code_ttl_ms: s.data.cfg.code_ttl_ms,
     )))
     match decided {
         Ok(ConsentDecided(Some(d))) => if d.approved {
@@ -1324,7 +1385,7 @@ fn token_endpoint(
     signer: std.jwt.Signer,
     run: scoped fn(take Step) -> Result[Reply, auth.Error] waits,
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
-    let fields = match read_form(mut body) {
+    let mut fields = match read_form(mut body) {
         Ok(f) => f,
         Error(_) => return token_error(InvalidRequest),
     }
@@ -1334,10 +1395,10 @@ fn token_endpoint(
         Ok(asked_resource),
         Ok(scope),
     ) = (
-        field(fields, "grant_type"),
-        field(fields, "client_id"),
-        field(fields, "resource"),
-        field(fields, "scope"),
+        field(mut fields.grant_type),
+        field(mut fields.client_id),
+        field(mut fields.resource),
+        field(mut fields.scope),
     ) else {
         return token_error(InvalidRequest)
     }
@@ -1359,9 +1420,9 @@ fn token_endpoint(
                 Ok(Some(redirect)),
                 Ok(Some(verifier)),
             ) = (
-                field(fields, "code"),
-                field(fields, "redirect_uri"),
-                field(fields, "code_verifier"),
+                field(mut fields.code),
+                field(mut fields.redirect_uri),
+                field(mut fields.code_verifier),
             ) else {
                 return token_error(InvalidRequest)
             }
@@ -1375,18 +1436,18 @@ fn token_endpoint(
                 id: take id,
                 digest: take digest,
                 client_id: clone(client_id),
-                registered: !is_static(s, client_id),
+                registered: option.is_none(static_index(s, client_id)),
                 redirect_uri: clone(redirect),
                 challenge: s256(verifier),
                 audience: clone(audience),
                 refresh_id: clone(refresh_id),
                 refresh_digest: clone(refresh_digest),
-                refresh_ttl_ms: s.cfg.refresh_ttl_ms,
-                used_client_idle_ms: s.cfg.used_client_idle_ms,
-                access_max_s: s.cfg.access_max_s,
+                refresh_ttl_ms: s.data.cfg.refresh_ttl_ms,
+                used_client_idle_ms: s.data.cfg.used_client_idle_ms,
+                access_max_s: s.data.cfg.access_max_s,
             ))
         } else if g == "refresh_token" {
-            let Ok(Some(presented)) = field(fields, "refresh_token") else {
+            let Ok(Some(presented)) = field(mut fields.refresh_token) else {
                 return token_error(InvalidRequest)
             }
             let Some((id, digest)) = split_credential(presented) else {
@@ -1400,9 +1461,9 @@ fn token_endpoint(
                 scope: clone(scope),
                 next_id: clone(refresh_id),
                 next_digest: clone(refresh_digest),
-                refresh_ttl_ms: s.cfg.refresh_ttl_ms,
-                used_client_idle_ms: s.cfg.used_client_idle_ms,
-                access_max_s: s.cfg.access_max_s,
+                refresh_ttl_ms: s.data.cfg.refresh_ttl_ms,
+                used_client_idle_ms: s.data.cfg.used_client_idle_ms,
+                access_max_s: s.data.cfg.access_max_s,
             ))
         } else {
             return token_error(UnsupportedGrantType)
@@ -1427,7 +1488,7 @@ fn issue(
     refresh: String,
 ) -> Result[std.http.Outcome, std.http.HandlerError] {
     let mut claims = string.from("{\"iss\":")
-    std.json.push_quoted(mut claims, s.cfg.issuer)
+    std.json.push_quoted(mut claims, s.data.cfg.issuer)
     push_member(mut claims, "sub", staged.subject)
     push_member(mut claims, "aud", staged.audience)
     push_member(mut claims, "client_id", staged.client_id)
@@ -1540,7 +1601,7 @@ fn ip_source_key(ip: Ip) -> String {
 fn source_key(req: std.http.Request, s: Server) -> Option[String] {
     match std.http.transport_peer(req) {
         IpPeer(peer_ip) => {
-            let ip = match view s.cfg.trusted_proxy {
+            let ip = match view s.data.cfg.trusted_proxy {
                 Some(proxy) => if peer_trusted(peer_ip, proxy.peers) {
                     attested_ip(req, proxy.header)?
                 } else {
@@ -1630,9 +1691,9 @@ fn register(
     let issued = match run(EnrollClient(Enrollment(
         client: clone(client),
         source: take source,
-        ttl_ms: s.cfg.client_ttl_ms,
-        unused_max: s.cfg.unused_clients_max,
-        per_source_max: s.cfg.unused_clients_per_source_max,
+        ttl_ms: s.data.cfg.client_ttl_ms,
+        unused_max: s.data.cfg.unused_clients_max,
+        per_source_max: s.data.cfg.unused_clients_per_source_max,
     ))) {
         Ok(ClientEnrolled(at)) => at,
         Ok(RegistrationFull) => {
@@ -2209,6 +2270,9 @@ fn sweep(mut tx: store.Tx, t: Tables, now: u64) -> Result[(), store.Error] {
     let high = match int.checked_add(now, 1) {
         Some(after) => store.Excluded(Due(at_ms: after, kind: DUE_CONSENT, id: "")),
         None => store.Unbounded,
+    }
+    if store.count(tx, t.due, store.Unbounded, high)? == 0 {
+        return Ok(())
     }
     let mut ended: List[Due] = list.new()
     {
