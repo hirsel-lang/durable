@@ -585,13 +585,14 @@ pub fn adopt[A, R, E](mut tx: store.Tx, s: Sender[A, R, E], former: Bytes) -> Re
         return Ok(0)
     }
     let mut changed = 0u64
+    let previous = Some(clone(former))
     for before in q.settled .. q.tail {
         let ticket = Ticket(stream: clone(s.stream), number: before + 1)
         let Some(take found) = store.fetch(tx, s.tables.waiting, ticket) ?=> Store else {
             return Error(Store(NotFound))
         }
         let mut item = take found
-        if item.request.pin.spec != s.pin.spec || item.callback != Some(clone(former)) {
+        if item.request.pin.spec != s.pin.spec || item.callback != previous {
             continue
         }
         // Both pins are 32 bytes, so the reservation still holds.
@@ -664,19 +665,23 @@ pub fn status[A, R, E](
         return Ok(Unknown)
     }
     if ticket.number <= q.settled {
-        for record in q.history {
-            if record.number == ticket.number {
-                if record.spec != contract.spec {
-                    return Error(Conflict)
-                }
-                let outcome = std.codec.decode(contract.result, record.result) ?=> |_| Invalid
-                return match take outcome {
-                    Ok(take r) => Ok(Confirmed(take r)),
-                    Error(take e) => Ok(Refused(take e))
-                }
-            }
+        let Ok(at) = list.binary_search_by(
+            q.history,
+            scoped fn(record: Record) -> Order {
+                order.compare(record.number, ticket.number)
+            },
+        ) else {
+            return Ok(Retired)
         }
-        return Ok(Retired)
+        let record = view q.history[at]
+        if record.spec != contract.spec {
+            return Error(Conflict)
+        }
+        let outcome = std.codec.decode(contract.result, record.result) ?=> |_| Invalid
+        return match take outcome {
+            Ok(take r) => Ok(Confirmed(take r)),
+            Error(take e) => Ok(Refused(take e))
+        }
     }
     let Some(item) = store.fetch(tx, t.waiting, ticket) ?=> Store else {
         return Error(Store(NotFound))

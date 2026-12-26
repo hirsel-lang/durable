@@ -13,6 +13,7 @@ pub fn plan(rows: List[(Bytes, lifecycle.Entry)], children: List[places.Child]) 
     for child in children {
         map.insert(mut listed, clone(child.key), clone(child.reach.place))
     }
+    let unique = map.len(listed) == list.len(children)
     let mut missing: List[(Bytes, u32, Option[places.PlaceKey])] = list.new()
     for (id, entry) in rows {
         if lifecycle.wanted(entry) {
@@ -34,10 +35,16 @@ pub fn plan(rows: List[(Bytes, lifecycle.Entry)], children: List[places.Child]) 
             list.compare_bytes(a.0, b.0)
         },
     )
-    let mut unwanted: List[(Bytes, places.PlaceKey)] = list.new()
-    for child in children {
-        if let Some(_) = map.get(listed, child.key) {
-            list.push(mut unwanted, (clone(child.key), clone(child.reach.place)))
+    let mut unwanted: List[(Bytes, places.PlaceKey)] = list.with_capacity(map.len(listed))
+    if unique {
+        for take (take key, take place) in take listed {
+            list.push(mut unwanted, (take key, take place))
+        }
+    } else {
+        for child in children {
+            if map.contains(listed, child.key) {
+                list.push(mut unwanted, (clone(child.key), clone(child.reach.place)))
+            }
         }
     }
     std.list.sort(
@@ -46,13 +53,15 @@ pub fn plan(rows: List[(Bytes, lifecycle.Entry)], children: List[places.Child]) 
             list.compare_bytes(a.0, b.0)
         },
     )
-    std.list.dedup(mut unwanted)
-    let mut out: List[Drift] = list.with_capacity(list.len(missing) + list.len(unwanted))
-    for m in missing {
-        list.push(mut out, Missing(clone(m.0), m.1, clone(m.2)))
+    if !unique {
+        std.list.dedup(mut unwanted)
     }
-    for (key, expected) in unwanted {
-        list.push(mut out, Unwanted(clone(key), clone(expected)))
+    let mut out: List[Drift] = list.with_capacity(list.len(missing) + list.len(unwanted))
+    for take (take id, epoch, take observed) in take missing {
+        list.push(mut out, Missing(take id, epoch, take observed))
+    }
+    for take (take key, take expected) in take unwanted {
+        list.push(mut out, Unwanted(take key, take expected))
     }
     take out
 }

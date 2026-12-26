@@ -65,12 +65,18 @@ fn remember(mut q: Sending, item: Item, raw: Bytes) -> Result[(), store.Error] {
     q.blocked = None
     let record = Record(number: q.settled, spec: clone(item.request.pin.spec), result: clone(raw))
     let needed = size(record) ?=> |_| Limit(Value)
-    while list.len(q.history) > 0
-        && (
-            list.len(q.history) >= q.policy.history || needed > q.policy.history_bytes - q.retained
-        ) {
-        let retired = list.remove(mut q.history, 0)
-        q.retained -= size(retired) ?=> |_| Limit(Value)
+    let n = list.len(q.history)
+    let mut retired = 0u64
+    while retired < n
+        && (n - retired >= q.policy.history || needed > q.policy.history_bytes - q.retained) {
+        q.retained -= size(q.history[retired]) ?=> |_| Limit(Value)
+        retired += 1
+    }
+    if retired > 0 {
+        for i in retired .. n {
+            list.swap(mut q.history, i - retired, i)
+        }
+        list.truncate(mut q.history, n - retired)
     }
     if q.policy.history > 0 && needed <= q.policy.history_bytes {
         list.push(mut q.history, take record)

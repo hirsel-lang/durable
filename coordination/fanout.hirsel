@@ -74,7 +74,7 @@ pub fn stage(
         },
     )
     let mut distinct: List[Target] = list.new()
-    for item in sorted {
+    for take item in take sorted {
         let n = list.len(distinct)
         if list.len(item.id) == 0 {
             return Error(Invalid)
@@ -87,7 +87,7 @@ pub fn stage(
             if n >= max_targets {
                 return Error(Invalid)
             }
-            list.push(mut distinct, clone(item))
+            list.push(mut distinct, take item)
         }
     }
     let frozen = Message(

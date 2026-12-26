@@ -61,62 +61,122 @@ fn apply[V](
     Ok(())
 }
 
-fn after[V](
+fn generation_rows[V](
     tx: store.Tx,
     fold: Fold[V],
     generation: u32,
-    last: Option[Bytes],
-) -> Result[Option[(Bytes, Option[V])], store.Error] {
-    let lower: store.Bound[(String, u32, Bytes)] = match last {
+    resume: Option[Bytes],
+) -> Result[store.TxRows[(String, u32, Bytes), Option[V]], store.Error] in tx {
+    let lower: store.Bound[(String, u32, Bytes)] = match resume {
         None => Included(image_key(fold.namespace, generation, b"")),
         Some(k) => Excluded(image_key(fold.namespace, generation, k)),
     }
-    let mut cursor = store.range(tx, fold.tables.images, lower, Unbounded)?
-    if let Some(((ns, gen, take k), take value)) = store.next_in(tx, mut cursor)? {
-        if gen == generation && ns == fold.namespace {
-            return Ok(Some((take k, take value)))
-        }
+    let upper: store.Bound[(String, u32, Bytes)] = match int.checked_add(generation, 1u32) {
+        Some(next) => Excluded(image_key(fold.namespace, next, b"")),
+        None => Excluded(("\(fold.namespace)\x00", 0u32, b"")),
     }
-    Ok(None)
+    store.range(tx, fold.tables.images, lower, upper)
 }
 
-// Inputs are ordered oldest first. On equal keys the later input wins.
-fn next_mention[V](
+type Head[V] = Option[(Bytes, Option[V])]
+
+fn advance[V](
+    tx: store.Tx,
+    mut cursor: store.TxRows[(String, u32, Bytes), Option[V]],
+) -> Result[Head[V], store.Error] {
+    match store.next_in(tx, mut cursor)? {
+        Some(((_, _, take key), take value)) => Ok(Some((take key, take value))),
+        None => Ok(None),
+    }
+}
+
+// Each scoped cursor lives in its own frame. Only owned heads enter the list.
+fn walk[V](
     tx: store.Tx,
     fold: Fold[V],
     inputs: List[u32],
-    last: Option[Bytes],
-) -> Result[Option[(Bytes, Option[V])], store.Error] {
-    let mut result: Option[(Bytes, Option[V])] = None
-    for generation in inputs {
-        if let Some((take key, take value)) = after(tx, fold, generation, last)? {
-            let keep = match result {
-                None => true,
-                Some(prior) => order.compare(key, prior.0) != Greater,
-            }
-            if keep {
-                result = Some((take key, take value))
+    resume: Option[Bytes],
+    mut heads: List[Head[V]],
+    step: scoped fn(mut List[Head[V]], u64, Bytes) -> Result[(), store.Error],
+    visit: scoped fn(Bytes, take Option[V]) -> Result[bool, store.Error],
+) -> Result[bool, store.Error] {
+    let slot = list.len(heads)
+    if slot < list.len(inputs) {
+        let mut cursor = generation_rows(tx, fold, inputs[slot], resume)?
+        list.push(mut heads, advance(tx, mut cursor)?)
+        return walk(
+            tx,
+            fold,
+            inputs,
+            resume,
+            mut heads,
+            scoped fn(mut rows: List[Head[V]], winner: u64, key: Bytes) -> Result[(), store.Error] {
+                if slot <= winner {
+                    let consumed = match rows[slot] {
+                        None => slot == winner,
+                        Some(row) => row.0 == key,
+                    }
+                    if consumed {
+                        rows[slot] = advance(tx, mut cursor)?
+                    }
+                }
+                step(mut rows, winner, key)
+            },
+            visit,
+        )
+    }
+    loop {
+        // Inputs are oldest first. On equal keys the later input wins.
+        let mut winner = 0u64
+        for i in 1u64 .. slot {
+            if let Some(row) = view heads[i] {
+                let newer = match heads[winner] {
+                    None => true,
+                    Some(prior) => list.compare_bytes(row.0, prior.0) != Greater,
+                }
+                if newer {
+                    winner = i
+                }
             }
         }
+        let Some((take key, take value)) = list.set(mut heads, winner, None) else {
+            return Ok(false)
+        }
+        if !visit(key, take value)? {
+            return Ok(true)
+        }
+        step(mut heads, winner, key)?
     }
-    Ok(take result)
 }
 
-fn row_size[V: codec](
-    name: String,
-    generation: u32,
-    key: Bytes,
-    value: Option[V],
-) -> Result[u64, store.Error] {
-    let mut encoded: Bytes = list.new()
-    std.codec.encode_key(
-        (std.codec.key_of() : std.codec.Key[(String, u32, Bytes)]),
-        mut encoded,
-        image_key(name, generation, key),
+fn scan[V](
+    tx: store.Tx,
+    fold: Fold[V],
+    inputs: List[u32],
+    resume: Option[Bytes],
+    visit: scoped fn(Bytes, take Option[V]) -> Result[bool, store.Error],
+) -> Result[bool, store.Error] {
+    if list.is_empty(inputs) {
+        return Ok(false)
+    }
+    let mut heads: List[Head[V]] = list.with_capacity(list.len(inputs))
+    walk(
+        tx,
+        fold,
+        inputs,
+        resume,
+        mut heads,
+        fn(mut _rows: List[Head[V]], _winner: u64, _key: Bytes) -> Result[(), store.Error] {
+            Ok(())
+        },
+        visit,
     )
-    std.codec.encode((std.codec.of() : std.codec.Codec[Option[V]]), mut encoded, value)
-        ?=> |_| Limit(Value)
-    Ok(list.len(encoded))
+}
+
+fn row_size[V: codec](key: (String, u32, Bytes), value: Option[V]) -> Result[u64, store.Error] {
+    let k = std.codec.encoded_key_len(std.codec.key_of(), key)
+    let v = std.codec.encoded_len(std.codec.of(), value) ?=> |_| Limit(Value)
+    Ok(k + v)
 }
 
 fn merge[V: codec](
@@ -128,28 +188,38 @@ fn merge[V: codec](
     if limits.rows == 0 {
         return Error(Limit(Transaction))
     }
-    let mut last: Option[Bytes] = clone(task.resume)
+    let mut page: List[((String, u32, Bytes), Option[V])] = list.new()
     let mut left = limits.byte_limit
-    for i in 0u64 .. limits.rows {
-        let Some((take key, take value)) = next_mention(tx, fold, task.inputs, last)? else {
-            return Ok(None)
-        }
-        let size = row_size(fold.namespace, task.into, key, value)?
-        if size > left {
-            if i == 0 {
-                return Error(Limit(Value))
+    let mut last: Option[Bytes] = None
+    let mut count = 0u64
+    let more = scan(
+        tx,
+        fold,
+        task.inputs,
+        task.resume,
+        scoped fn(key: Bytes, take value: Option[V]) -> Result[bool, store.Error] {
+            let target = image_key(fold.namespace, task.into, key)
+            let size = row_size(target, value)?
+            if size > left {
+                if count == 0 {
+                    return Error(Limit(Value))
+                }
+                return Ok(false)
             }
-            break
-        }
-        left -= size
-        let present = match value {
-            Some(_) => true,
-            None => false
-        }
-        if task.masks || present {
-            store.put(mut tx, fold.tables.images, image_key(fold.namespace, task.into, key), value)?
-        }
-        last = Some(take key)
+            left -= size
+            count += 1
+            if task.masks || option.is_some(value) {
+                list.push(mut page, (take target, take value))
+            }
+            last = Some(clone(key))
+            Ok(count < limits.rows)
+        },
+    )?
+    for (key, value) in page {
+        store.put(mut tx, fold.tables.images, key, value)?
+    }
+    if !more {
+        return Ok(None)
     }
     Ok(take last)
 }
@@ -163,26 +233,32 @@ fn drop_rows[V: codec](
     if limits.rows == 0 {
         return Error(Limit(Transaction))
     }
+    let mut keys: List[(String, u32, Bytes)] = list.new()
     let mut left = limits.byte_limit
-    for i in 0u64 .. limits.rows {
-        let Some((take key, take value)) = after(tx, fold, generation, None)? else {
-            return Ok(false)
-        }
-        let size = row_size(fold.namespace, generation, key, value)?
-        if size > left {
-            if i == 0 {
-                return Error(Limit(Value))
+    let more = {
+        let mut more = true
+        let mut cursor = generation_rows(tx, fold, generation, None)?
+        for i in 0u64 .. limits.rows {
+            let Some((take key, take value)) = store.next_in(tx, mut cursor)? else {
+                more = false
+                break
             }
-            return Ok(true)
+            let size = row_size(key, value)?
+            if size > left {
+                if i == 0 {
+                    return Error(Limit(Value))
+                }
+                break
+            }
+            left -= size
+            list.push(mut keys, take key)
         }
-        left -= size
-        let _ = store.delete(
-            mut tx,
-            fold.tables.images,
-            image_key(fold.namespace, generation, key),
-        )?
+        more
     }
-    Ok(true)
+    for key in keys {
+        let _ = store.delete(mut tx, fold.tables.images, key)?
+    }
+    Ok(more)
 }
 
 pub fn register[V: codec](
@@ -240,16 +316,18 @@ pub fn read[V](tx: store.Tx, sources: List[Source[V]]) -> Result[Read[V], store.
             namespace: string.from(source.name),
             tables: (clone(source.tables) : Tables[V]),
         )
-        let mut last: Option[Bytes] = None
-        loop {
-            let Some((take key, take value)) = next_mention(tx, fold, inputs, last)? else {
-                break
-            }
-            last = Some(clone(key))
-            if let Some(take v) = take value {
-                map.insert(mut rows, take key, take v)
-            }
-        }
+        let _ = scan(
+            tx,
+            fold,
+            inputs,
+            None,
+            scoped fn(key: Bytes, take value: Option[V]) -> Result[bool, store.Error] {
+                if let Some(take v) = take value {
+                    map.insert(mut rows, clone(key), take v)
+                }
+                Ok(true)
+            },
+        )?
         list.push(
             mut images,
             Image(
