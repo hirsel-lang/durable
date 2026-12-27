@@ -434,7 +434,21 @@ fn exchange(
         ) if request.writer == receipt.writer
             && request.key == receipt.key
             && (receipt.version > request.version || receipt == request) => clone(proof),
-        _ => NoProof,
+        (Participant(_), NoProof)
+            | (Participant(_), Phase(_))
+            | (Participant(_), Delivered(_))
+            | (Participant(_), Refused(_, _))
+            | (Participant(_), Published(_))
+            | (Notify(_), NoProof)
+            | (Notify(_), Phase(_))
+            | (Notify(_), Delivered(_))
+            | (Notify(_), Refused(_, _))
+            | (Notify(_), Published(_))
+            | (Publish(_), NoProof)
+            | (Publish(_), Phase(_))
+            | (Publish(_), Delivered(_))
+            | (Publish(_), Refused(_, _)) => NoProof,
+        (Publish(_), Published(_)) => NoProof,
     }
 }
 
