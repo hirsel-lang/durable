@@ -735,3 +735,47 @@ pub fn retry(
     store.put(mut tx, t.streams, ticket.stream, q) ?=> Store
     Ok(())
 }
+
+pub fn drive_cut[H](
+    context: runner.TriggerContext,
+    link: cut.Link,
+    job: Job,
+    fold: StaticFn[fn(mut store.Tx, H, Completion) -> Result[Applied, store.Error]],
+) -> Result[(), Error] waits {
+    drive_with(
+        context,
+        scoped fn(req: Request, lookup: bool, _key: Bytes) -> Answer waits {
+            let Ok(
+                Answer(reply),
+            ) = cut.exchange(link, req.route.stream.destination, Command(clone(req), lookup)) else {
+                return Rejected(Unavailable)
+            }
+            if reply.request != req {
+                return Rejected(Changed)
+            }
+            clone(reply.answer)
+        },
+        job,
+        fold,
+    )
+}
+
+pub fn accept_cut[H, A, R, E](
+    mut tx: store.Tx,
+    t: Tables,
+    caller: runner.Caller,
+    binding: Binding[H, A, R, E],
+    h: H,
+    message: cut.Message,
+) -> Result[cut.Message, Error] {
+    let Command(req, query) = view message else {
+        return Error(Invalid)
+    }
+    let prior = lookup_from(mut tx, t, caller.issuer, caller.subject, req)?
+    let answer = if query {
+        take prior
+    } else {
+        apply_request(mut tx, t, binding, h, req, take prior)?
+    }
+    Ok(Answer(Reply(request: clone(req), answer: take answer)))
+}

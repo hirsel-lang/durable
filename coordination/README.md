@@ -1,5 +1,23 @@
 # Ordered commands
 
+## MultiCut transport
+
+This package depends on Runner and supports cross-Place MultiCut waves through
+the `cut` module. A cut-aware link must use `cut.send` and `cut.receive` on an
+ordered `runner.CutChannel`. Application frames carry `runner.Epoched[Bytes]`.
+Markers use `runner.CutMarker` and share the same channel, so a receiver can
+record the pre-cut in-flight prefix before it delivers post-cut messages.
+`cut.serve` and `cut.complete` commit the Runner decision before invoking the
+application callback. Duplicate markers and duplicate data therefore replay
+the durable receiver result without executing the application again, while a
+reordered or untrusted peer is refused.
+
+The existing `command` HTTP endpoints and `outbox.stage` API remain the
+non-cut transport. They do not claim MultiCut participation. Use `command.drive_cut`
+or `delivery.run_cut_worker` with a `cut.Link` when a command or publication
+must cross a cut. A link must identify the same peer in both the member's
+ordered inbound and outbound channel lists.
+
 Use `command` when every operation matters. A stream is one producer, channel
 and destination Place. Operations on that stream share a sequence. Use
 `outbox` to replace the latest value of a key and `fanout` for independent

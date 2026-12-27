@@ -1,0 +1,184 @@
+pub type Message: codec + send =
+    Command(command.Request, bool)
+    | Publication(delivery.Publication, bool)
+    | Answer(command.Reply)
+    | Receipt(delivery.Publication, delivery.Proof)
+
+pub type Frame: codec + send = Data(Bytes) | Marker(runner.CutMarker)
+
+pub type Call: send {
+    to: Bytes,
+    message: Message,
+    reply: Sender[Message]
+}
+
+pub type Link: send {
+    calls: Sender[Call],
+    clock: Clock,
+    timeout_ms: u64
+}
+
+pkg fn exchange(
+    link: Link,
+    destination: String,
+    take message: Message,
+) -> Result[Message, places.CallError] waits {
+    let (reply, answers): (Sender[Message], Receiver[Message]) = channel.new(1)
+    let until = std.clock.deadline_after_ms(host.mono_ns(link.clock), link.timeout_ms)
+    let call = Call(
+        to: clone(string.as_bytes(destination)),
+        message: take message,
+        reply: take reply,
+    )
+    channel.try_send(link.calls, take call) ?=> |_| Unavailable
+    Ok(channel.receive_until(answers, At(link.clock, until)) ?=> |_| Unavailable)
+}
+
+fn ordered(channels: List[runner.CutChannel], peer: Bytes) -> bool {
+    for ch in channels {
+        if ch.peer == peer {
+            return runner.cut_transport_ordered(ch.transport)
+        }
+    }
+    false
+}
+
+fn routed(message: Message, from: Bytes, to: Bytes) -> bool {
+    match message {
+        Command(
+            req,
+            _,
+        ) => req.route.stream.producer == from
+            && string.as_bytes(req.route.stream.destination) == to,
+        Answer(
+            reply,
+        ) => reply.request.route.stream.producer == to
+            && string.as_bytes(reply.request.route.stream.destination) == from,
+        Publication(item, _) => item.writer == from,
+        Receipt(item, _) => item.writer == to,
+    }
+}
+
+pub fn send(
+    member: runner.CutMember,
+    to: Bytes,
+    message: Message,
+) -> Result[Frame, places.CallError] waits {
+    if !ordered(member.outbound, to) || !routed(message, member.key, to) {
+        return Error(Malformed)
+    }
+    let body = delivery.encode_key(message) ?=> |_| TooLarge
+    let stamped = runner.cut_member_send(member, take body)?
+    Ok(Data(runner.epoched_encode_wire(stamped.cut_epoch, stamped.body, member.recording)?))
+}
+
+pub fn receive(
+    mut member: runner.CutMember,
+    from: Bytes,
+    take frame: Frame,
+    emit: scoped fn(Bytes, take runner.CutMarker) -> () waits,
+    deliver: scoped fn(mut store.Db, Message) -> Result[(), store.Error] waits,
+) -> Result[Option[runner.ShardCut], places.CallError] waits {
+    if !ordered(member.inbound, from) {
+        return Error(Malformed)
+    }
+    match take frame {
+        Marker(take marker) => {
+            if marker.from != from {
+                return Error(Malformed)
+            }
+            runner.cut_member_on_marker(mut member, take marker, emit)
+        },
+        Data(take raw) => {
+            let stamped: runner.Epoched[Bytes] = runner.epoched_decode_wire(raw)?
+            let message: Message = std.codec.decode(std.codec.of(), stamped.body) ?=> |_| Malformed
+            if !routed(message, from, member.key) {
+                return Error(Malformed)
+            }
+            runner.cut_member_on_epoched(
+                mut member,
+                from,
+                take stamped,
+                emit,
+                scoped fn(
+                    mut db: store.Db,
+                    _from: Bytes,
+                    _body: Bytes,
+                ) -> Result[(), store.Error] waits {
+                    deliver(mut db, message)
+                },
+            )
+        },
+    }
+}
+
+pub fn serve(
+    mut member: runner.CutMember,
+    caller: runner.Caller,
+    take frame: Frame,
+    emit: scoped fn(Bytes, take runner.CutMarker) -> () waits,
+    accept: scoped[view] fn(mut store.Tx, runner.Caller, Message) -> Result[Message, store.Error],
+) -> Result[Option[Frame], places.CallError] waits {
+    let mut response: Option[Message] = None
+    let _ = receive(
+        mut member,
+        caller.subject,
+        take frame,
+        emit,
+        scoped fn(mut db: store.Db, msg: Message) -> Result[(), store.Error] waits {
+            let committed = store.run_scoped(
+                mut db,
+                None,
+                scoped fn(mut tx: store.Tx) -> Result[Message, store.Error] {
+                    accept(mut tx, caller, msg)
+                },
+            )?
+            let Committed(store.Done(value: take reply, ticket, ..)) = take committed else {
+                return Error(MigrationFault)
+            }
+            store.durable(mut db, ticket)?
+            response = Some(take reply)
+            Ok(())
+        },
+    )?
+    match view response {
+        None => Ok(None),
+        Some(msg) => Ok(Some(send(member, caller.subject, msg)?)),
+    }
+}
+
+pub fn complete(
+    mut member: runner.CutMember,
+    call: Call,
+    take frame: Frame,
+    emit: scoped fn(Bytes, take runner.CutMarker) -> () waits,
+) -> Result[Option[runner.ShardCut], places.CallError] waits {
+    receive(
+        mut member,
+        call.to,
+        take frame,
+        emit,
+        scoped fn(mut _db: store.Db, msg: Message) -> Result[(), store.Error] waits {
+            let matches = match view call.message {
+                Command(req, _) => {
+                    let Answer(reply) = view msg else {
+                        return Error(MigrationFault)
+                    }
+                    req == reply.request
+                },
+                Publication(item, _) => {
+                    let Receipt(sent, _) = view msg else {
+                        return Error(MigrationFault)
+                    }
+                    item == sent
+                },
+                Answer(_) | Receipt(_, _) => false,
+            }
+            if !matches {
+                return Error(MigrationFault)
+            }
+            channel.try_send(call.reply, clone(msg)) ?=> |_| Io(Closed)
+            Ok(())
+        },
+    )
+}

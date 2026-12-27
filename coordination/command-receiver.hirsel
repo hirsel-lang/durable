@@ -68,14 +68,24 @@ pub fn lookup(
     proof: inbox.Verified,
     req: Request,
 ) -> Result[Answer, Error] {
+    lookup_from(mut tx, t, inbox.issuer(proof), inbox.subject(proof), req)
+}
+
+fn lookup_from(
+    mut tx: store.Tx,
+    t: Tables,
+    issuer: u8,
+    subject: Bytes,
+    req: Request,
+) -> Result[Answer, Error] {
     let Some(saved) = store.fetch(tx, t.inboxes, req.route.stream) ?=> Store else {
         return Error(Invalid)
     }
     if !local(mut tx, saved.route.receiver)
         || saved.route != req.route
         || req.number == 0
-        || inbox.issuer(proof) != saved.route.issuer
-        || inbox.subject(proof) != saved.route.stream.producer {
+        || issuer != saved.route.issuer
+        || subject != saved.route.stream.producer {
         return Error(Invalid)
     }
     let (last, same) = match saved.latest {
@@ -102,11 +112,22 @@ pub fn receive[H, A, R, E](
     req: Request,
 ) -> Result[Answer, Error] {
     let prior = lookup(mut tx, t, proof, req)?
+    apply_request(mut tx, t, binding, h, req, take prior)
+}
+
+fn apply_request[H, A, R, E](
+    mut tx: store.Tx,
+    t: Tables,
+    binding: Binding[H, A, R, E],
+    h: H,
+    req: Request,
+    take prior: Answer,
+) -> Result[Answer, Error] {
     match prior {
         Rejected(Changed) => return Error(Conflict),
         Rejected(Gap) => return Error(Conflict),
         Absent => (),
-        _ => return Ok(take prior),
+        Done(_) | Rejected(_) => return Ok(take prior),
     }
     if !answers(binding, req.pin) {
         return Ok(Rejected(Unsupported))

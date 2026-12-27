@@ -1,0 +1,413 @@
+type CutSink {
+    local: Local,
+    publications: outbox.Tables,
+    member: runner.CutMemberTables
+}
+
+fn cut_sink(mut d: store.Declare) -> Result[CutSink, store.Error] {
+    Ok(CutSink(
+        local: local_schema(mut d)?,
+        publications: outbox.declare_tables(mut d)?,
+        member: runner.declare_cut_member_tables(mut d)?,
+    ))
+}
+
+fn peers(peer: Bytes) -> List[runner.CutChannel] {
+    let mut channels: List[runner.CutChannel] = list.new()
+    list.push(mut channels, runner.cut_ordered(clone(peer)))
+    take channels
+}
+
+fn open_ledger(take db: store.Db, c: Clock, h: CutSink) -> runner.CutMember waits {
+    result
+        .unwrap(runner.cut_member_open(
+        b"ledger",
+        take db,
+        c,
+        clone(h.member),
+        peers(b"checkout"),
+        peers(b"checkout"),
+        false,
+    ))
+}
+
+fn cut_memory(c: Clock, r: Random) -> store.Db waits {
+    result
+        .unwrap(store.memory(
+        c,
+        r,
+        store.writer_opening(Memory, 67108864, store.default_settings()),
+    ))
+}
+
+fn source_member(c: Clock, r: Random) -> runner.CutMember waits {
+    let mut db = cut_memory(c, r)
+    let tables = result
+        .unwrap(store.bind_declaration(mut db, Migrate, runner.declare_cut_member_tables))
+    result
+        .unwrap(runner.cut_member_open(
+        b"checkout",
+        take db,
+        c,
+        take tables,
+        peers(b"ledger"),
+        peers(b"ledger"),
+        false,
+    ))
+}
+
+fn enable_ledger(mut db: store.Db, h: CutSink, source: runner.CutMember) -> command.Route waits {
+    let mut route = tally_route(store.identity(db))
+    route.writer = store.identity(source.db)
+    let done = store.run_scoped(
+        mut db,
+        None,
+        scoped fn(mut tx: store.Tx) -> Result[(), command.Error] {
+            command.open_receiver(mut tx, h.local.commands, route, 1)
+        },
+    )
+    faults.committed(mut db, take done)
+    take route
+}
+
+fn no_marker(_to: Bytes, take _marker: runner.CutMarker) waits {
+    fail("duplicate cut propagation")
+}
+
+fn ledger_receive(
+    mut ledger: runner.CutMember,
+    h: CutSink,
+    take frame: cut.Frame,
+) -> Result[Option[cut.Frame], places.CallError] waits {
+    cut.serve(
+        mut ledger,
+        store.Caller(issuer: 9, subject: b"checkout"),
+        take frame,
+        no_marker,
+        scoped fn(
+            mut tx: store.Tx,
+            caller: runner.Caller,
+            msg: cut.Message,
+        ) -> Result[cut.Message, store.Error] {
+            match msg {
+                Command(
+                    _,
+                    _,
+                ) => Ok(
+                    command.accept_cut(
+                        mut tx,
+                        h.local.commands,
+                        caller,
+                        tally_binding(),
+                        h.local,
+                        msg,
+                    )
+                        ?=> |_| MigrationFault,
+                ),
+                Publication(
+                    _,
+                    _,
+                ) => Ok(
+                    outbox.accept_cut(mut tx, h.publications, caller, msg) ?=> |_| MigrationFault,
+                ),
+                Answer(_) | Receipt(_, _) => Error(MigrationFault),
+            }
+        },
+    )
+}
+
+fn cut_data(frame: cut.Frame) -> runner.Epoched[Bytes] {
+    let Data(bytes_in) = view frame else {
+        fail("expected stamped data")
+    }
+    result.unwrap(runner.epoched_decode_wire(bytes_in))
+}
+
+fn cut_apply(mut ledger: runner.CutMember, h: CutSink, frame: cut.Frame) -> cut.Message waits {
+    let answer = option.unwrap(result.unwrap(ledger_receive(mut ledger, h, clone(frame))))
+    result.unwrap(std.codec.decode(std.codec.of(), cut_data(answer).body))
+}
+
+fn cut_digit(route: command.Route, number: u64) -> cut.Message {
+    Command(tally_request(route, command.pin(tally_binding()), number, number), false)
+}
+
+fn send_ledger(source: runner.CutMember, msg: cut.Message) -> cut.Frame waits {
+    result.unwrap(cut.send(source, b"ledger", msg))
+}
+
+@test
+fn multicut_power_loss(c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Error] waits {
+    let source = source_member(c, r)
+    let (dir, disk) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 262144, bytes 33554432)
+    let mut db = store.open(tasks, dir, c, r, faults.settings())?
+    let h = store.bind_declaration(mut db, Migrate, cut_sink)?
+    let route = enable_ledger(mut db, h, source)
+    let mut ledger = open_ledger(take db, c, h)
+    let req = runner.CutRequest(
+        epoch: option.unwrap(runner.active_cut_epoch([1u8; 16], 1)),
+        roster_digest: [2u8; 32],
+        deadline_ms: 5000,
+    )
+    let mut marks: List[runner.CutMarker] = list.new()
+    let SlotPending = runner.cut_slot_answer(
+        mut ledger,
+        SlotCut(clone(req)),
+        scoped fn(to: Bytes, take m: runner.CutMarker) -> () waits {
+            assert(to == b"checkout")
+            list.push(mut marks, take m)
+        },
+    ) else {
+        fail("no open cut")
+    }
+    assert(list.len(marks) == 1 && marks[0].epoch == req.epoch)
+    let first = send_ledger(source, cut_digit(route, 1))
+    let second = send_ledger(source, cut_digit(route, 2))
+    let Error(Failed) = ledger_receive(mut ledger, h, clone(second)) else {
+        fail("out of order command executed")
+    }
+    let saved = cut_apply(mut ledger, h, first)
+    let newer = send_ledger(source, Publication(gate(2, false), false))
+    let older = send_ledger(source, Publication(gate(1, true), false))
+    let _ = cut_apply(mut ledger, h, newer)
+    assert(tally_total(ledger.db, h.local) == Some(1u64))
+    drop(take ledger)
+    drop(take dir)
+    let image = faults.end_disk(take disk, PowerCut, 719)
+    let (root, mount) = std.sim.fs.mount(tasks, c, take image, 262144, bytes 33554432)
+    let mut reopened = store.open(tasks, root, c, r, faults.settings())?
+    let next = store.bind_declaration(mut reopened, Open, cut_sink)?
+    let mut back = open_ledger(take reopened, c, next)
+    let SlotAbandoned = runner.cut_slot_answer(mut back, SlotCut(clone(req)), no_marker) else {
+        fail("crashed wave was accepted")
+    }
+    let stale: cut.Frame = Marker(runner.CutMarker(
+        from: b"checkout",
+        epoch: req.epoch,
+        roster_digest: req.roster_digest,
+    ))
+    assert(option.is_none(result.unwrap(ledger_receive(mut back, next, take stale))))
+    assert(option.is_none(option.unwrap(runner.cut_member_row(back)?).open))
+    assert(encoded(saved) == encoded(cut_apply(mut back, next, first)))
+    let Receipt(_, Published(current)) = cut_apply(mut back, next, older) else {
+        fail("publication lost")
+    }
+    assert(current == gate(2, false))
+    let _ = cut_apply(mut back, next, second)
+    let _ = cut_apply(mut back, next, second)
+    assert(tally_total(back.db, next.local) == Some(12u64))
+    drop(take back)
+    drop(take root)
+    let _ = result.unwrap(task.join(take mount))
+    Ok(())
+}
+
+fn wave_id(
+    key: Bytes,
+    at: places.ForkAt,
+    _mode: places.CutMode,
+) -> Result[places.CutId, places.ForkRefused] waits {
+    let Version(v) = at else {
+        return Error(Unsupported)
+    }
+    Ok(places.CutId(
+        store_hi: list.len(key),
+        store_lo: v,
+        branch: 0,
+        boundary: places.CutBoundary(
+            source_kind: 2,
+            base_ordinal: 1,
+            base_digest: v,
+            unit: v,
+            epoch: 1,
+            unit_digest: v,
+            frame_end: v,
+        ),
+        root: std.sha256.hash(key),
+    ))
+}
+
+fn stage_wave(mut db: store.Db, producer: Producer, version: u64) -> delivery.Row waits {
+    let staged = store.run_scoped(
+        mut db,
+        None,
+        scoped fn(mut tx: store.Tx) -> Result[u64, delivery.Error] {
+            let route = outbox.Route(
+                send_to: address(b"ledger", "publish"),
+                lookup: address(b"ledger", "lookup"),
+                backoff_ms: 10,
+            )
+            outbox.stage(
+                mut tx,
+                producer.publications,
+                producer.workers,
+                targets(),
+                b"checkout",
+                b"statement",
+                Some(encoded(version)),
+                route,
+            )
+        },
+    )
+    assert(faults.committed(mut db, take staged) == version)
+    work(db, producer, Version(version))
+}
+
+fn wave_publication(row: delivery.Row) -> cut.Message {
+    let Publish(item) = view row.job.op else {
+        fail("missing publication")
+    }
+    Publication(clone(item), false)
+}
+
+fn wave_reply(
+    mut source: runner.CutMember,
+    msg: cut.Message,
+    take frame: cut.Frame,
+) -> cut.Message waits {
+    let (reply, answers): (Sender[cut.Message], Receiver[cut.Message]) = channel.new(1)
+    let call = cut.Call(to: b"ledger", message: clone(msg), reply: take reply)
+    let _ = result.unwrap(cut.complete(mut source, call, take frame, no_marker))
+    result.unwrap(channel.try_receive(answers))
+}
+
+fn source_schema(mut d: store.Declare) -> Result[(Producer, runner.CutMemberTables), store.Error] {
+    Ok((producer_schema(mut d)?, runner.declare_cut_member_tables(mut d)?))
+}
+
+@test
+fn multicut_conservation(c: Clock, r: Random) -> Result[(), store.Error] waits {
+    let mut owner = cut_memory(c, r)
+    let _ = store.bind_declaration(mut owner, Migrate, runner.declare_cut_owner_tables)?
+    let mut writer = cut_memory(c, r)
+    let (producer, take tables) = store.bind_declaration(mut writer, Migrate, source_schema)?
+    let mut source = runner.cut_member_open(
+        b"checkout",
+        take writer,
+        c,
+        take tables,
+        peers(b"ledger"),
+        peers(b"ledger"),
+        false,
+    )?
+    let mut db = cut_memory(c, r)
+    let h = store.bind_declaration(mut db, Migrate, cut_sink)?
+    let route = enable_ledger(mut db, h, source)
+    let mut ledger = open_ledger(take db, c, h)
+    let mut roster: List[Bytes] = list.new()
+    list.push(mut roster, b"ledger")
+    list.push(mut roster, b"checkout")
+    let mut previous: runner.CutEpoch = None
+    let mut expected: Option[u64] = None
+    for wave in 1u64 .. 4u64 {
+        let n = 2 * wave - 1
+        let first = stage_wave(mut source.db, producer, n)
+        let publication = wave_publication(first)
+        let command_msg = cut_digit(route, n)
+        let pre = send_ledger(source, publication)
+        let digit = send_ledger(source, command_msg)
+        assert(cut_data(pre).cut_epoch == previous && cut_data(digit).cut_epoch == previous)
+        let mut to_source: Option[runner.CutMarker] = None
+        let mut to_ledger: Option[runner.CutMarker] = None
+        let multi = result
+            .unwrap(runner.cut_group_with(
+            mut owner,
+            c,
+            runner.cut_group_config(b"owner"),
+            roster,
+            5000,
+            scoped fn(
+                op: runner.CutMemberOp,
+            ) -> Result[runner.CutSlotAnswer, places.CallError] waits {
+                let CutMemberCall(key, req, _) = view op else {
+                    fail("unexpected abandonment")
+                }
+                if key == b"ledger" {
+                    return Ok(runner.cut_slot_answer(
+                        mut ledger,
+                        SlotCut(clone(req)),
+                        scoped fn(to: Bytes, take m: runner.CutMarker) -> () waits {
+                            assert(to == b"checkout" && m.from == b"ledger")
+                            to_source = Some(take m)
+                        },
+                    ))
+                }
+                let SlotPending = runner.cut_slot_answer(
+                    mut source,
+                    SlotCut(clone(req)),
+                    scoped fn(to: Bytes, take m: runner.CutMarker) -> () waits {
+                        assert(to == b"ledger" && m.from == b"checkout")
+                        to_ledger = Some(take m)
+                    },
+                ) else {
+                    fail("sender finished before the marker")
+                }
+                let reply = option.unwrap(ledger_receive(mut ledger, h, clone(pre))?)
+                let answer = option.unwrap(ledger_receive(mut ledger, h, clone(digit))?)
+                assert(cut_data(reply).cut_epoch == Some(req.epoch))
+                let mark = option.unwrap(replace(mut to_ledger, None))
+                assert(option.is_none(ledger_receive(mut ledger, h, Marker(clone(mark)))?))
+                assert(option.is_none(ledger_receive(mut ledger, h, Marker(take mark))?))
+                let marker = option.unwrap(replace(mut to_source, None))
+                let Some(
+                    take shard,
+                ) = cut.receive(
+                    mut source,
+                    b"ledger",
+                    Marker(take marker),
+                    no_marker,
+                    scoped fn(
+                        mut _db: store.Db,
+                        _msg: cut.Message,
+                    ) -> Result[(), store.Error] waits {
+                        fail("marker reached business logic")
+                    },
+                )? else {
+                    fail("reply channel stayed open")
+                }
+                let Receipt(_, proof) = wave_reply(mut source, publication, take reply) else {
+                    fail("missing publication receipt")
+                }
+                act(mut source.db, producer, Acknowledge(evidence(first, proof)))
+                let Answer(
+                    command.Reply(answer: Done(_), ..),
+                ) = wave_reply(mut source, command_msg, take answer) else {
+                    fail("missing command receipt")
+                }
+                let next = stage_wave(mut source.db, producer, n + 1)
+                let post = send_ledger(source, wave_publication(next))
+                let after = send_ledger(source, cut_digit(route, n + 1))
+                assert(
+                    cut_data(post).cut_epoch == Some(req.epoch)
+                        && cut_data(after).cut_epoch == Some(req.epoch),
+                )
+                let Receipt(_, confirmed) = cut_apply(mut ledger, h, post) else {
+                    fail("missing post-cut receipt")
+                }
+                act(mut source.db, producer, Acknowledge(evidence(next, confirmed)))
+                let _ = cut_apply(mut ledger, h, after)
+                Ok(SlotLeaf(take shard))
+            },
+            wave_id,
+        ))
+        assert(runner.active_cut_counter(multi.epoch) == wave)
+        let installed = option.unwrap(runner.cut_owner_installed(mut owner, multi.epoch)?)
+        assert(encoded(installed) == encoded(multi))
+        let log = view installed.members[0].inflight.channels[0]
+        assert(log.from == b"checkout" && list.len(log.messages) == 2)
+        assert(log.messages[0] == encoded(publication) && log.messages[1] == encoded(command_msg))
+        assert(list.len(installed.members[1].inflight.channels[0].messages) == 0)
+        let Some(snap) = map.get(ledger.cut_snapshots, multi.epoch) else {
+            fail("cut snapshot missing")
+        }
+        assert(store.get(store.reader(ledger.db)?, snap, h.local.business, b"digits")? == expected)
+        let before = match expected {
+            None => 0u64,
+            Some(v) => v
+        }
+        expected = Some(before * 100 + n * 10 + n + 1)
+        assert(tally_total(ledger.db, h.local) == expected)
+        previous = Some(multi.epoch)
+    }
+    Ok(())
+}

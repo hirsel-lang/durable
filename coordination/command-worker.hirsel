@@ -263,16 +263,15 @@ fn exchange(
 
 fn deliver(
     context: runner.TriggerContext,
-    routes: effect.place.Resolver,
+    exchange_with: scoped fn(Request, bool, Bytes) -> Answer waits,
     req: Request,
     lookup: bool,
-    decode_bytes: u64,
 ) -> Result[Answer, Error] waits {
     if lookup {
         let attempt = runner.trigger_attempt(context)
         let identity = (runner.triggers.run_id(attempt), runner.triggers.number(attempt))
         let key = delivery.encode_key(identity) ?=> Store
-        let saved = exchange(routes, req, req.route.lookup, key, decode_bytes)
+        let saved = exchange_with(req, true, key)
         if saved != Absent {
             return Ok(take saved)
         }
@@ -281,18 +280,17 @@ fn deliver(
         // a resend takes a new key. Its inbox rejects a second execution.
         let again: (Bytes, (runner.triggers.Id, u64)) = (b"execute", identity)
         let key = digest(delivery.encode_key(again) ?=> Store)
-        return Ok(exchange(routes, req, req.route.execute, key, decode_bytes))
+        return Ok(exchange_with(req, false, key))
     }
     let key = digest(delivery.encode_key(req) ?=> Store)
-    Ok(exchange(routes, req, req.route.execute, key, decode_bytes))
+    Ok(exchange_with(req, false, key))
 }
 
-pub fn drive[H](
+fn drive_with[H](
     context: runner.TriggerContext,
-    routes: effect.place.Resolver,
+    exchange_with: scoped fn(Request, bool, Bytes) -> Answer waits,
     job: Job,
     fold: StaticFn[fn(mut store.Tx, H, Completion) -> Result[Applied, store.Error]],
-    decode_bytes: u64,
 ) -> Result[(), Error] waits {
     let args: std.codec.Codec[Action] = std.codec.of()
     let result: std.codec.Codec[Dispatch] = std.codec.of()
@@ -306,7 +304,7 @@ pub fn drive[H](
     }
     let dispatch = std.codec.decode(result, raw) ?=> |_| Invalid
     let answer: Answer = match dispatch {
-        Send(req, lookup) => deliver(context, routes, req, lookup, decode_bytes)?,
+        Send(req, lookup) => deliver(context, exchange_with, req, lookup)?,
         Local(saved) => Done(clone(saved)),
         Exhausted => Rejected(Interrupted),
         Finished => return Error(Stale),
@@ -324,4 +322,24 @@ pub fn drive[H](
         return Error(Stale)
     }
     Ok(())
+}
+
+pub fn drive[H](
+    context: runner.TriggerContext,
+    routes: effect.place.Resolver,
+    job: Job,
+    fold: StaticFn[fn(mut store.Tx, H, Completion) -> Result[Applied, store.Error]],
+    decode_bytes: u64,
+) -> Result[(), Error] waits {
+    drive_with(
+        context,
+        scoped fn(req: Request, lookup: bool, key: Bytes) -> Answer waits {
+            if lookup {
+                return exchange(routes, req, req.route.lookup, key, decode_bytes)
+            }
+            exchange(routes, req, req.route.execute, key, decode_bytes)
+        },
+        job,
+        fold,
+    )
 }

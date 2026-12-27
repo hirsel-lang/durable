@@ -25,8 +25,10 @@ pub type Wire: codec + send {
     operation: Operation
 }
 
+pub type Transport: send = Http(effect.place.Resolver) | Ordered(cut.Link)
+
 pub type Grant: send {
-    routes: effect.place.Resolver,
+    routes: Transport,
     reply_bytes: u64,
     attempt: u64
 }
@@ -381,7 +383,13 @@ pub fn supervise(
 
 /// The lookup endpoint performs a fresh authorized read. Both operations
 /// decode the full business receipt before the fenced transaction sees it.
-fn exchange(grant: Grant, key: Bytes, address: effect.place.PlaceRef, job: Job) -> Proof waits {
+fn http_exchange(
+    routes: effect.place.Resolver,
+    reply_bytes: u64,
+    key: Bytes,
+    address: effect.place.PlaceRef,
+    job: Job,
+) -> Proof waits {
     let Ok(format) = (std.json.typed() : Result[std.json.Format[Wire], std.json.TypedError]) else {
         return NoProof
     }
@@ -390,14 +398,28 @@ fn exchange(grant: Grant, key: Bytes, address: effect.place.PlaceRef, job: Job) 
     ) = effect.place.command(clone(address), format, Wire(operation: clone(job.op))) else {
         return NoProof
     }
-    let Some(Ok(ack)) = effect.place.send(grant.routes, key, take call) else {
+    let Some(Ok(ack)) = effect.place.send(routes, key, take call) else {
         return NoProof
     }
     let Ok(reply) = (std.json.typed() : Result[std.json.Format[Proof], std.json.TypedError]) else {
         return NoProof
     }
-    let Ok(proof) = std.json.decode_typed(reply, clone(ack.body), grant.reply_bytes) else {
+    let Ok(proof) = std.json.decode_typed(reply, clone(ack.body), reply_bytes) else {
         return NoProof
+    }
+    take proof
+}
+
+fn exchange(
+    grant: Grant,
+    key: Bytes,
+    address: effect.place.PlaceRef,
+    job: Job,
+    query: bool,
+) -> Proof waits {
+    let proof = match view grant.routes {
+        Http(routes) => http_exchange(routes, grant.reply_bytes, key, address, job),
+        Ordered(link) => outbox.exchange_cut(link, address.place, job, query),
     }
     match ((clone(job.op) : Operation), (clone(proof) : Proof)) {
         (
@@ -419,7 +441,7 @@ fn exchange(grant: Grant, key: Bytes, address: effect.place.PlaceRef, job: Job) 
 fn read_status(grant: Grant, key: Bytes, take job: Job) -> Result[Proof, ()] waits {
     let request_id: (Bytes, u64) = (clone(key), grant.attempt)
     let fresh = encode_key(request_id) ?=> |_| ()
-    Ok(exchange(grant, fresh, job.lookup, job))
+    Ok(exchange(grant, fresh, job.lookup, job, true))
 }
 
 fn send(grant: Grant, key: Bytes, take job: Job) -> Result[Proof, ()] waits {
@@ -431,7 +453,7 @@ fn send(grant: Grant, key: Bytes, take job: Job) -> Result[Proof, ()] waits {
     }
     // The receiver retains a refusal under its key and would replay it, so each
     // run sends under its own key. Its receipts reject a second effect.
-    Ok(exchange(grant, key, job.target, job))
+    Ok(exchange(grant, key, job.target, job, false))
 }
 
 pkg fn sent_contract(job: Job) -> Result[runner.steps.Contract[Proof, ()], store.Error] {
@@ -463,6 +485,25 @@ pub fn drive[H: inert + send](
 pub fn run_worker(
     context: runner.TriggerContext,
     take routes: effect.place.Resolver,
+    reply_bytes: u64,
+    take job: Job,
+    body: fn(mut runner.steps.Ctx[Grant], take Job) -> Result[(), runner.steps.StepError[()]] waits,
+) -> Result[(), runner.steps.StepError[()]] waits {
+    run_with(context, Http(take routes), reply_bytes, take job, body)
+}
+
+pub fn run_cut_worker(
+    context: runner.TriggerContext,
+    take link: cut.Link,
+    take job: Job,
+    body: fn(mut runner.steps.Ctx[Grant], take Job) -> Result[(), runner.steps.StepError[()]] waits,
+) -> Result[(), runner.steps.StepError[()]] waits {
+    run_with(context, Ordered(take link), runner.CUT_GROUP_MAX_PAYLOAD_BYTES, take job, body)
+}
+
+fn run_with(
+    context: runner.TriggerContext,
+    take routes: Transport,
     reply_bytes: u64,
     take job: Job,
     body: fn(mut runner.steps.Ctx[Grant], take Job) -> Result[(), runner.steps.StepError[()]] waits,

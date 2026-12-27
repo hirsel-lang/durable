@@ -190,7 +190,16 @@ pub fn lookup(
     proof: inbox.Verified,
     item: delivery.Publication,
 ) -> Result[delivery.Proof, delivery.Error] {
-    if inbox.subject(proof) != item.writer || list.len(item.key) == 0 || item.version == 0 {
+    lookup_from(tx, tables, inbox.subject(proof), item)
+}
+
+fn lookup_from(
+    tx: store.Tx,
+    tables: Tables,
+    subject: Bytes,
+    item: delivery.Publication,
+) -> Result[delivery.Proof, delivery.Error] {
+    if subject != item.writer || list.len(item.key) == 0 || item.version == 0 {
         return Error(Invalid)
     }
     match store.fetch(tx, tables.sink, identity(item.writer, item.key)) ?=> Store {
@@ -205,7 +214,17 @@ pub fn publish(
     proof: inbox.Verified,
     item: delivery.Publication,
 ) -> Result[delivery.Proof, delivery.Error] {
-    if let Published(current) = lookup(tx, tables, proof, item)? {
+    let prior = lookup(tx, tables, proof, item)?
+    apply_publication(mut tx, tables, item, prior)
+}
+
+fn apply_publication(
+    mut tx: store.Tx,
+    tables: Tables,
+    item: delivery.Publication,
+    prior: delivery.Proof,
+) -> Result[delivery.Proof, delivery.Error] {
+    if let Published(current) = view prior {
         if current.version > item.version || current == item {
             return Ok(Published(clone(current)))
         }
@@ -215,4 +234,42 @@ pub fn publish(
     }
     store.put(mut tx, tables.sink, identity(item.writer, item.key), item) ?=> Store
     Ok(Published(clone(item)))
+}
+
+pub fn accept_cut(
+    mut tx: store.Tx,
+    tables: Tables,
+    caller: runner.Caller,
+    message: cut.Message,
+) -> Result[cut.Message, delivery.Error] {
+    let Publication(item, query) = view message else {
+        return Error(Invalid)
+    }
+    let prior = lookup_from(tx, tables, caller.subject, item)?
+    let proof = if query {
+        take prior
+    } else {
+        apply_publication(mut tx, tables, item, prior)?
+    }
+    Ok(Receipt(clone(item), take proof))
+}
+
+pkg fn exchange_cut(
+    link: cut.Link,
+    destination: String,
+    job: delivery.Job,
+    query: bool,
+) -> delivery.Proof waits {
+    let Publish(item) = view job.op else {
+        return NoProof
+    }
+    let Ok(
+        Receipt(sent, proof),
+    ) = cut.exchange(link, destination, Publication(clone(item), query)) else {
+        return NoProof
+    }
+    if sent != item {
+        return NoProof
+    }
+    clone(proof)
 }
