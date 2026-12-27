@@ -68,6 +68,8 @@ jobs:
         hirsel.ai/effect@1/laws/restored_op_is_inert
         hirsel.ai/effect@1/laws/sequenced_push
         hirsel.ai/coordination@1/laws/checkout_persistence
+        hirsel.ai/coordination@1/laws/multicut_conservation
+        hirsel.ai/coordination@1/laws/multicut_power_loss
         hirsel.ai/coordination@1/laws/derived_reads
         hirsel.ai/coordination@1/laws/ordered_commands
         hirsel.ai/coordination@1/laws/participant_persistence
