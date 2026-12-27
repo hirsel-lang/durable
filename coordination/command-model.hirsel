@@ -229,7 +229,13 @@ fn observed_trace(observed: List[u64]) {
                     },
                 ),
                 Fold => Some(n.callback % 100),
-                _ => None
+                laws.Initial
+                    | laws.Lose
+                    | laws.Retry
+                    | laws.FailCallback
+                    | laws.AdmitOther
+                    | laws.DeliverOther
+                    | laws.FoldOther => None
             }
         },
         show: fn(_a: Event, n: u64, mut text: String) {

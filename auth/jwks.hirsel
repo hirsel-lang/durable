@@ -285,7 +285,22 @@ pub fn verify_jwt(
     match std.jwt.verify_jwt_public(token, rules, auth.provider_public_keys(keys)) {
         Ok(take jwt) => return Ok(take jwt),
         Error(NoKey) => (),
-        Error(_) => return Error(Rejected),
+        Error(
+            std.jwt.Malformed(..)
+                | std.jwt.UnsupportedAlg
+                | std.jwt.UnsupportedCrit
+                | std.jwt.WrongKey
+                | std.jwt.BadSignature
+                | std.jwt.Expired
+                | std.jwt.NotYetValid
+                | std.jwt.Mismatch(..)
+                | std.jwt.AmbiguousKey
+                | std.jwt.BadKey
+                | std.jwt.UnsupportedKey
+                | std.jwt.PrivateKey
+                | std.jwt.Denied
+                | std.jwt.Sign(..),
+        ) => return Error(Rejected),
     }
     let Some(tx) = view h.refresh else {
         return Error(Rejected)

@@ -247,31 +247,35 @@ pub fn drive[H: inert + send](
     let label = clone(job.directory)
     let read = match runner.steps.step(mut ctx, clone(label), code.describe(generation_of)) {
         Ok(known) => known,
-        Error(
-            InDoubt(doubt),
-        ) => runner.steps.resolve(
-            mut ctx,
-            doubt,
-            take label,
-            code.describe(generation_of),
-            code.describe(generation_of),
-        )?,
-        Error(take error) => return Error(take error),
+        Error(take stopped) => match view stopped {
+            InDoubt(
+                doubt,
+            ) => runner.steps.resolve(
+                mut ctx,
+                doubt,
+                take label,
+                code.describe(generation_of),
+                code.describe(generation_of),
+            )?,
+            Callback(..) | StaleAttempt | Cancelled | Cap => return Error(take stopped),
+        },
     }
     // Zero names no generation. `send` answers `Denied` without a call, as the class is absent.
     let request = Request(generation: option.unwrap_or(read, 0u64), job: clone(job))
     let answer = match runner.steps.keyed(mut ctx, clone(request), code.describe(send)) {
         Ok(take known) => take known,
-        Error(
-            InDoubt(doubt),
-        ) => runner.steps.resolve_keyed(
-            mut ctx,
-            doubt,
-            take request,
-            code.describe(send),
-            code.describe(send),
-        )?,
-        Error(take error) => return Error(take error),
+        Error(take stopped) => match view stopped {
+            InDoubt(
+                doubt,
+            ) => runner.steps.resolve_keyed(
+                mut ctx,
+                doubt,
+                take request,
+                code.describe(send),
+                code.describe(send),
+            )?,
+            Callback(..) | StaleAttempt | Cancelled | Cap => return Error(take stopped),
+        },
     }
     runner.steps.transaction(mut ctx, Ack(job: take job, answer: take answer), fold)
 }
@@ -310,7 +314,7 @@ pub fn settle(
             Unmoved(
                 why,
             ) => directory.moved(mut tx, dir, id, epoch, expected, template, Some(clone(why))),
-            _ => Ok(()),
+            Reached(..) | Refused(..) | Removed => Ok(()),
         }
     }
     let Ensure(epoch, _, _, _) = ack.job.call else {
@@ -349,7 +353,7 @@ pub fn settle(
     let event: lifecycle.Event = match ack.answer {
         Reached(reach) => Ensured(epoch, clone(reach)),
         Refused(why) => Refused(epoch, clone(why)),
-        _ => return Ok(()),
+        Removed | Moved(..) | Unmoved(..) => return Ok(()),
     }
     let _ = directory.apply(mut tx, dir, id, event)?
     Ok(())

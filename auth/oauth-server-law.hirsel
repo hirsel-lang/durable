@@ -163,7 +163,9 @@ fn oa_store(take env: (Receiver[OaCall], Clock, Random)) waits {
                 let store.Undone(value: take cause, ..) = take outcome
                 Error(take cause)
             },
-            _ => fail("oauth store step did not complete"),
+            store.Failed(..)
+                | store.Refused(..)
+                | store.Stopped(..) => fail("oauth store step did not complete"),
         }
         let _ = channel.try_send(reply, take answer)
     }
@@ -567,7 +569,7 @@ fn oa_browser_origin(rig: OaRig, page: std.http_client.ResponseHead) -> String {
         Some("same-origin") => clone(rig.issuer),
         Some("strict-origin") => clone(rig.issuer),
         Some("strict-origin-when-cross-origin") => clone(rig.issuer),
-        _ => fail("the consent page serves no Referrer-Policy the law models"),
+        None | Some(..) => fail("the consent page serves no Referrer-Policy the law models"),
     }
 }
 

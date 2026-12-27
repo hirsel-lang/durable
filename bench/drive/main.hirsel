@@ -129,7 +129,7 @@ fn ended_well(take process: Proc) waits {
     let mut p = take process
     match result.unwrap(exec.wait(mut p, Never)) {
         Exited(0) => (),
-        _ => fail("a process it started failed"),
+        Exited(..) | Signalled(..) => fail("a process it started failed"),
     }
 }
 
@@ -138,7 +138,7 @@ fn kill(take process: Proc) waits {
     result.unwrap(exec.signal(mut p, SigKill))
     match result.unwrap(exec.wait(mut p, Never)) {
         Signalled(9) => (),
-        _ => fail("a process ended before it was killed"),
+        Exited(..) | Signalled(..) => fail("a process ended before it was killed"),
     }
 }
 

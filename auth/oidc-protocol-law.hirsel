@@ -476,7 +476,28 @@ fn law_oauth_token_error_precedence_and_duplicate_members(
                 | (Provider(Unrecognized), Provider(Unrecognized))
                 | (Local(Rejected), Local(Rejected))
                 | (Local(Unavailable), Local(Unavailable)) => true,
-            _ => false,
+            (
+                Provider(
+                    auth.InvalidRequest
+                        | auth.InvalidClient
+                        | auth.InvalidGrant
+                        | auth.UnauthorizedClient
+                        | auth.UnsupportedGrantType
+                        | auth.InvalidScope
+                        | auth.Unrecognized,
+                )
+                    | auth.Local(..),
+                Provider(
+                    auth.InvalidRequest
+                        | auth.InvalidClient
+                        | auth.InvalidGrant
+                        | auth.UnauthorizedClient
+                        | auth.UnsupportedGrantType
+                        | auth.InvalidScope
+                        | auth.Unrecognized,
+                )
+                    | auth.Local(..)
+            ) => false,
         }
         assert(same)
         json_seen(seen, b"/token")

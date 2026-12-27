@@ -242,7 +242,9 @@ fn start_fuzz_inbox(
     match runner.fixture.start(take cfg, 5000u64) {
         Ok(take served) => take served,
         Error(Start(problem)) => fail(runner.start_text(problem)),
-        Error(_) => fail("the fuzz inbox Place did not start"),
+        Error(
+            runner.fixture.Deadline(..) | runner.fixture.Full(..),
+        ) => fail("the fuzz inbox Place did not start"),
     }
 }
 

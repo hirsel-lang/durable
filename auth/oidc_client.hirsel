@@ -170,7 +170,8 @@ pub fn validate_provider(spec: ProviderSpec, transport: auth.Transport) -> Resul
                 return Error(Rejected)
             }
         },
-        _ => if list.len(spec.signing_algorithms) == 0
+        OidcIdToken
+            | SignedTokens => if list.len(spec.signing_algorithms) == 0
             || (spec.verification == OidcIdToken && !spec.include_nonce) {
             return Error(Rejected)
         },
@@ -752,7 +753,7 @@ pub fn verify(
 pub fn logout_url(c: OidcClient, logout_hint: Option[String], return_to: String) -> Option[String] {
     let hint = match view logout_hint {
         Some(value) if value != "" => Some(value),
-        _ => None,
+        None | Some(..) => None,
     }
     let mut writer = std.uri.form_writer()
     let mut query: Bytes = list.new()

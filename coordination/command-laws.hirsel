@@ -159,7 +159,17 @@ fn admission_bytes(mut tx: store.Tx, h: Local) -> Result[(), command.Error] {
         match trial {
             Error(Conflict) => faults.require(budget == cost, "over budget accepted"),
             Error(Exhausted) => faults.require(budget < cost, "exact budget refused"),
-            _ => fail("unexpected budget response"),
+            Ok(..)
+                | Error(
+                    command.Store(..)
+                        | command.Trigger(..)
+                        | command.Invalid
+                        | command.Conflict
+                        | command.Exhausted
+                        | command.TooLarge
+                        | command.Stale
+                        | command.Held,
+                ) => fail("unexpected budget response"),
         }
     }
     Ok(())

@@ -139,7 +139,11 @@ fn forward(
     let refuses = match fault {
         Busy => true,
         Retired => true,
-        _ => false,
+        faults.Deliver
+            | faults.LoseReply
+            | faults.LoseRequest
+            | faults.Late
+            | faults.Cut(..) => false,
     }
     if refuses {
         turn_gate(mut peer, true)
@@ -375,7 +379,16 @@ fn audit_deliveries(
                         },
                     )?
                 },
-                _ => fail("a notice ended in an impossible state"),
+                delivery.Open
+                    | delivery.Confirmed(..)
+                    | delivery.Superseded
+                    | delivery.Dead(
+                        delivery.NoProof
+                            | delivery.Phase(..)
+                            | delivery.Delivered(..)
+                            | delivery.Refused(..)
+                            | delivery.Published(..),
+                    ) => fail("a notice ended in an impossible state"),
             }
         }
     }
@@ -448,7 +461,7 @@ fn count_asked(mut asked: u64, note: faults.Note) -> Result[(), String] {
             asked += 1
         },
         Broken(reason) => return Error(string.from(reason)),
-        _ => (),
+        faults.Replied | faults.Ran(..) | faults.Applied(..) | faults.Killed => (),
     }
     Ok(())
 }
@@ -621,7 +634,7 @@ fn delivery_case(
         gates = after.gate
         match receiver {
             Stop => faults.stop_place(take server),
-            _ => {
+            faults.Kill | faults.PowerCut => {
                 let faults.Server(head: take running, ..) = take server
                 let mut head = take running
                 task.cancel(mut head)

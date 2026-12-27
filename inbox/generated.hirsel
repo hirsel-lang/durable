@@ -488,7 +488,9 @@ fn deliver_bag(take bag: Mailbag) waits {
                 None => continue,
                 Some(Ok(take ack)) => take ack,
                 Some(Error(Refused(take ack))) => take ack,
-                Some(Error(_)) => fail("the letter had no route or key"),
+                Some(
+                    Error(effect.place.NoRoute | effect.place.InvalidKey),
+                ) => fail("the letter had no route or key"),
             }
             result.unwrap(channel.send(bag.answers, (number, ack.status, clone(ack.body))))
             break
@@ -665,13 +667,13 @@ fn letter_case(take input: std.prop.Case[LetterCase, faults.World]) -> Result[()
                     cut = true
                     break
                 },
-                Ok(_) => (),
+                Ok(faults.Asked | faults.Replied | faults.Applied(..) | faults.Broken(..)) => (),
                 Error(_) => fail("the line closed its notes"),
             }
         }
         let orderly = match ending {
             Stop => !cut,
-            _ => false,
+            faults.Kill | faults.PowerCut => false,
         }
         if orderly {
             faults.stop_place(take server)

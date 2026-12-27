@@ -108,7 +108,9 @@ fn submit_call(
             true
         },
         Aborted(_) => false,
-        _ => fail("unexpected submit disposition"),
+        store.Failed(..)
+            | store.Refused(..)
+            | store.Stopped(..) => fail("unexpected submit disposition"),
     }
 }
 

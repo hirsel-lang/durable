@@ -79,7 +79,7 @@ fn browser_law_route(
     match decision {
         Ok(()) => std.http.empty_reply(204, true),
         Error(Rejected) => std.http.empty_reply(403, true),
-        Error(_) => fail("unexpected auth error"),
+        Error(auth.Unavailable) => fail("unexpected auth error"),
     }
 }
 

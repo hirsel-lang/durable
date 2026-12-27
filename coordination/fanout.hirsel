@@ -191,7 +191,10 @@ pub fn acknowledge(
                 delivery.finish(mut tx, workers, saved, Dead(NoProof)) ?=> Store
             }
         },
-        _ => return Error(Invalid),
+        delivery.Phase(..)
+            | delivery.Delivered(..)
+            | delivery.Refused(..)
+            | delivery.Published(..) => return Error(Invalid),
     }
     Ok(())
 }
@@ -248,7 +251,11 @@ pub fn receive(
         match saved {
             Delivered(original) if original == notice => return Ok(clone(saved)),
             Refused(original, _) if original == notice => return Ok(clone(saved)),
-            _ => return Error(Conflict),
+            delivery.NoProof
+                | delivery.Phase(..)
+                | delivery.Delivered(..)
+                | delivery.Refused(..)
+                | delivery.Published(..) => return Error(Conflict),
         }
     }
     let receipt: delivery.Proof = match consume(mut tx, notice) ?=> Store {

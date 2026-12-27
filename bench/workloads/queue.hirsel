@@ -83,7 +83,7 @@ fn arm_of(name: String) -> Arm {
 fn queue_of(arm: Arm, n: u64) -> Bytes {
     match arm {
         Split => string.into_bytes("jobs-\(n % WORKERS)"),
-        _ => b"jobs",
+        Shared | KilledWorker => b"jobs",
     }
 }
 
@@ -132,7 +132,15 @@ fn entries() -> runner.triggers.Entries {
 fn refusal(take why: runner.triggers.Error) -> u32 {
     match why {
         StaleAttempt => STALE,
-        _ => 5,
+        runner.triggers.Store(..)
+            | runner.triggers.MissingEntry
+            | runner.triggers.AlreadyTriggerable
+            | runner.triggers.AttemptLimit
+            | runner.triggers.IndexLimit
+            | runner.triggers.NotHeld
+            | runner.triggers.CancelRequested
+            | runner.triggers.NotDue
+            | runner.triggers.WrongDiscipline => 5,
     }
 }
 
@@ -404,7 +412,8 @@ fn work(take input: Input) waits {
                     say(out, "LOST \(worker) \(n) \(fence)")
                     continue
                 },
-                _ => fail("job \(n) was not renewed"),
+                Ok(runner.triggers.Until(..) | runner.triggers.Cancelled)
+                    | Error(..) => fail("job \(n) was not renewed"),
             }
         }
         if arm == KilledWorker {

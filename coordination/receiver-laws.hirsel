@@ -100,7 +100,11 @@ fn admit(
     }
     match outbox.lookup(tx, h.publications, proof, gate(1, false)) ?=> |_| () {
         Published(now) if now.value != None => Error(()),
-        _ => Ok(()),
+        delivery.NoProof
+            | delivery.Phase(..)
+            | delivery.Delivered(..)
+            | delivery.Refused(..)
+            | delivery.Published(..) => Ok(()),
     }
 }
 
@@ -389,7 +393,9 @@ fn install_receiver[H: shareable + inert + send](
     let (_stop, ending): (Sender[()], Receiver[()]) = channel.new(1)
     match runner.operate(take cfg, take ending, result.unwrap(runner.status_root()), None) {
         Ok(Unstarted) => (),
-        Ok(_) => fail("the receiver install served"),
+        Ok(
+            runner.Stopped(..) | runner.Forced(..) | runner.Deposed(..),
+        ) => fail("the receiver install served"),
         Error(problem) => fail(runner.start_text(problem)),
     }
 }
@@ -500,7 +506,51 @@ fn post_raw(
         Error(Connect(Refused)) => fail("dial refused"),
         Error(Connect(TimedOut)) => fail("dial timed out"),
         Error(Write(Reset)) => fail("dial write reset"),
-        Error(_) => fail("receiver dial"),
+        Error(
+            std.http_client.InvalidRequest
+                | std.http_client.State
+                | std.http_client.NoSpace
+                | std.http_client.Connect(
+                    Denied
+                        | Refused
+                        | Unreachable
+                        | InUse
+                        | Reset
+                        | TimedOut
+                        | Aborted
+                        | Other(..)
+                        | Tls(..)
+                        | BoundNotListening(..)
+                        | Oversize(..)
+                        | Exhausted
+                        | NoSpace,
+                )
+                | std.http_client.Write(
+                    Denied
+                        | Refused
+                        | Unreachable
+                        | InUse
+                        | Reset
+                        | TimedOut
+                        | Aborted
+                        | Other(..)
+                        | Tls(..)
+                        | BoundNotListening(..)
+                        | Oversize(..)
+                        | Exhausted
+                        | NoSpace,
+                )
+                | std.http_client.Receive(..)
+                | std.http_client.MalformedHead
+                | std.http_client.UnsupportedSwitch
+                | std.http_client.BodyFraming
+                | std.http_client.TooLarge
+                | std.http_client.TargetTooLarge
+                | std.http_client.FieldsTooLarge
+                | std.http_client.Deadline
+                | std.http_client.Cancelled
+                | std.http_client.PrematureEof,
+        ) => fail("receiver dial"),
     }
     match std.http_client.write(mut client, body) {
         Ok(()) => (),
@@ -508,7 +558,37 @@ fn post_raw(
         Error(Write(Reset)) => fail("request write reset"),
         Error(Write(TimedOut)) => fail("request write timed out"),
         Error(Write(Aborted)) => fail("request write aborted"),
-        Error(_) => fail("receiver request write"),
+        Error(
+            std.http_client.InvalidRequest
+                | std.http_client.State
+                | std.http_client.NoSpace
+                | std.http_client.Connect(..)
+                | std.http_client.Write(
+                    Denied
+                        | Refused
+                        | Unreachable
+                        | InUse
+                        | Reset
+                        | TimedOut
+                        | Aborted
+                        | Other(..)
+                        | Tls(..)
+                        | BoundNotListening(..)
+                        | Oversize(..)
+                        | Exhausted
+                        | NoSpace,
+                )
+                | std.http_client.Receive(..)
+                | std.http_client.MalformedHead
+                | std.http_client.UnsupportedSwitch
+                | std.http_client.BodyFraming
+                | std.http_client.TooLarge
+                | std.http_client.TargetTooLarge
+                | std.http_client.FieldsTooLarge
+                | std.http_client.Deadline
+                | std.http_client.Cancelled
+                | std.http_client.PrematureEof,
+        ) => fail("receiver request write"),
     }
     result.unwrap(std.http_client.finish_request(mut client, 8192))
     let status = std.http_client.status(std.http_client.head(client))

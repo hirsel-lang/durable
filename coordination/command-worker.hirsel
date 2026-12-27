@@ -242,7 +242,7 @@ fn exchange(
     let ack = match take received {
         Ok(take a) => take a,
         Error(NoRoute) => return Rejected(Offline),
-        Error(_) => return Rejected(Unavailable),
+        Error(effect.place.InvalidKey | effect.place.Refused(..)) => return Rejected(Unavailable),
     }
     if list.len(ack.body) > req.pin.spec.limits.reply_wire {
         return Rejected(Size)

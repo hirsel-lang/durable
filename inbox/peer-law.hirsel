@@ -63,7 +63,39 @@ fn peer(take port: Served[NetOp]) -> (Bytes, Bytes) waits {
                 return (take headers, take body)
             },
             Released(..) => Done,
-            _ => fail("unexpected peer operation"),
+            Listen(..)
+                | Accept(..)
+                | SendSecret(..)
+                | ConnectUnix(..)
+                | ListenUnix(..)
+                | AcceptUnix(..)
+                | OpenDatagram
+                | BindDatagram(..)
+                | ConnectDatagram(..)
+                | SendDatagram(..)
+                | SendTo(..)
+                | RecvDatagram(..)
+                | Ready(..)
+                | LocalAddr(..)
+                | PeerAddr(..)
+                | UdpOpen(..)
+                | UdpBind(..)
+                | UdpRecv(..)
+                | UdpSend(..)
+                | UdpLocal(..)
+                | Hello(..)
+                | Serve(..)
+                | Verify(..)
+                | UdpTryRecv(..)
+                | Present(..)
+                | ConnectWith(..)
+                | ListenWith(..)
+                | TcpSetOption(..)
+                | TcpQuickAck(..)
+                | TcpOptions(..)
+                | TcpInfo(..)
+                | RecvStamped(..)
+                | SendStamped(..) => fail("unexpected peer operation"),
         }
         result.unwrap(provide.reply(mut service, take c, provide.net_reply(reply)))
     }

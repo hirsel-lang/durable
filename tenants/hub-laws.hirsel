@@ -45,18 +45,42 @@ fn a_places_narrowed_to_one_tenant_is_denied_the_keys_of_another(
     }
     let denied = match places.ensure(own, other, b"seed", Packed, None, asked(p, 2u8)) {
         Error(Denied) => true,
-        _ => false
+        Ok(..)
+            | Error(
+                Full(..)
+                    | Conflict
+                    | Gone
+                    | Denied
+                    | Unavailable
+                    | Unpublished
+                    | Busy
+                    | InDoubt
+                    | RequestTooLarge
+                    | NoFrontPolicy,
+            ) => false
     }
     require(denied, "ensure outside the narrowing was not Denied")?
     let kept = match places.remove(own, other, theirs.place, asked(p, 20u8)) {
         Error(Denied) => true,
-        _ => false
+        Ok(..)
+            | Error(
+                Full(..)
+                    | Conflict
+                    | Gone
+                    | Denied
+                    | Unavailable
+                    | Unpublished
+                    | Busy
+                    | InDoubt
+                    | RequestTooLarge
+                    | NoFrontPolicy,
+            ) => false
     }
     require(kept, "remove outside the narrowing was not Denied")?
     let mine = session_id(b"ab", b"s")
     let made = match places.ensure(own, mine, b"seed", Packed, None, asked(p, 3u8)) {
         Ok(Created(_)) => true,
-        _ => false
+        Ok(Created(..) | Exists(..)) | Error(..) => false
     }
     require(made, "ensure inside the narrowing did not create the child")?
     let mut expected: List[Bytes] = list.new()
@@ -83,7 +107,19 @@ fn a_fixed_class_refuses_every_open_class_operation(p: places.Places) -> Result[
     let tree = places.Tree(package: ".", grants: list.new(), files: list.new(), assets: None)
     let closed = match places.publish(p, tree, None, asked(p, 21u8)) {
         Error(Denied(why)) => why == "the Places configuration pins its code",
-        _ => false
+        Ok(..)
+            | Error(
+                Uncompiled(..)
+                    | Conflict
+                    | Gone
+                    | InDoubt
+                    | Red(..)
+                    | Denied(..)
+                    | Invalid(..)
+                    | Full(..)
+                    | Busy
+                    | Unavailable,
+            ) => false
     }
     require(closed, "publish on a fixed class was not Denied as pinning its code")?
     let mut image: Bytes = list.new()
@@ -107,7 +143,19 @@ fn a_fixed_class_refuses_every_open_class_operation(p: places.Places) -> Result[
         asked(p, 22u8),
     ) {
         Error(Denied) => true,
-        _ => false
+        Ok(..)
+            | Error(
+                Unpublished
+                    | Unsettled(..)
+                    | Failed(..)
+                    | Gone
+                    | Denied
+                    | Full(..)
+                    | Busy
+                    | Unavailable
+                    | Conflict
+                    | InDoubt,
+            ) => false
     }
     require(moved, "upgrade of a fixed class was not Denied")?
     require(list.len(registered(p)) == 1, "a refused call changed the class")
@@ -123,7 +171,9 @@ fn sessions(mut d: store.Declare) -> Result[directory.Directory, store.Error] {
     match directory.declare(mut d, "sessions") {
         Ok(take dir) => Ok(take dir),
         Error(Store(take error)) => Error(take error),
-        Error(_) => fail("the directory name was refused"),
+        Error(
+            directory.Name | directory.SlugTaken | directory.Lifecycle(..) | directory.Trigger(..),
+        ) => fail("the directory name was refused"),
     }
 }
 
@@ -340,7 +390,7 @@ fn start_hub(
     if !ready {
         match task.join(take run) {
             Ok(Error(problem)) => fail(runner.start_text(problem)),
-            _ => fail("the Hub's place ended before it was Ready"),
+            Ok(Ok(..) | Error(..)) | Error(..) => fail("the Hub's place ended before it was Ready"),
         }
     }
     HubRun(stop: take stop, finished: take seen, run: take run)
@@ -446,7 +496,7 @@ fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(
                 match task.join(take run) {
                     Ok(Error(problem)) => fail(runner.start_text(problem)),
                     Error(_) => fail("the Hub's task faulted"),
-                    _ => fail("a staged job never ran"),
+                    Ok(Ok(..) | Error(..)) | Error(..) => fail("a staged job never ran"),
                 }
             },
         }
@@ -718,7 +768,15 @@ fn on_template(row: directory.Row, t: places.Template) -> bool {
 fn unsettled(why: places.MoveRefused) -> bool {
     match why {
         Unsettled(report) => report == b"held report",
-        _ => false,
+        Unpublished
+            | Failed(..)
+            | Gone
+            | Denied
+            | Full(..)
+            | Busy
+            | Unavailable
+            | Conflict
+            | InDoubt => false,
     }
 }
 
@@ -839,7 +897,11 @@ fn a_move_cut_before_its_row_write_settles_once_on_retry(r: Random) -> Result[()
     let again = moved_on(mut class, key, 2u8)
     let current = match again {
         Moved(Current) => true,
-        _ => false,
+        effects.Reached(..)
+            | effects.Refused(..)
+            | effects.Removed
+            | effects.Moved(Moved | Current)
+            | effects.Unmoved(..) => false,
     }
     require(current, "the retried move did not answer Current")?
     settle_in(mut db, h, effects.Ack(job: move_job(key, new), answer: take again))

@@ -72,7 +72,9 @@ fn install_books(w: faults.World, tasks: Tasks, dir: Dir) -> Option[String] wait
     let (_stop, ending): (Sender[()], Receiver[()]) = channel.new(1)
     match runner.operate(take cfg, take ending, result.unwrap(runner.status_root()), None) {
         Ok(Unstarted) => None,
-        Ok(_) => Some("the install served"),
+        Ok(
+            runner.Stopped(..) | runner.Forced(..) | runner.Deposed(..),
+        ) => Some("the install served"),
         Error(problem) => Some(runner.start_text(problem)),
     }
 }
@@ -252,7 +254,58 @@ fn upgraded(w: faults.World, tasks: Tasks, mut course: Course) -> bool waits {
         Error(Missing(_)) => false,
         Error(Changed(_)) => false,
         Error(Schema(_)) => false,
-        Error(_) => fail("a cut upgrade left a damaged Store"),
+        Error(
+            store.Held
+                | store.NotFound
+                | store.Corrupt(..)
+                | store.Unsupported(..)
+                | store.Io(..)
+                | store.Poisoned(..)
+                | store.JournalStopped(..)
+                | store.Full(..)
+                | store.Limit(..)
+                | store.Stale(..)
+                | store.Decode(..)
+                | store.Exists(..)
+                | store.Conflict(..)
+                | store.Undeclared(..)
+                | store.NoLevel(..)
+                | store.Behind(..)
+                | store.Gone(..)
+                | store.Unseen(..)
+                | store.Diverged(..)
+                | store.Foreign
+                | store.MigrationFault
+                | store.BelowFloor
+                | store.ExportDirectory
+                | store.Fenced(..)
+                | store.Lost
+                | store.Superseded(..)
+                | store.Undecided
+                | store.Declared(..)
+                | store.NotCurrent(..)
+                | store.Endpoint(..)
+                | store.HistoryMissing(..)
+                | store.Reclaimed(..)
+                | store.Retired
+                | store.PlaceRemoved
+                | store.Remote(..)
+                | store.Missed
+                | store.Tiered(..)
+                | store.NotReady(..)
+                | store.Drift(..)
+                | store.LimitsDiffer(..)
+                | store.Attached(..)
+                | store.Stream(..)
+                | store.Latched(..)
+                | store.UnsupportedDescribeVersion(..)
+                | store.PlanMismatch(..)
+                | store.ValidationFailed(..)
+                | store.NewStore(..)
+                | store.WindowsBacked(..)
+                | store.WindowOpen(..)
+                | store.IndexRevision(..),
+        ) => fail("a cut upgrade left a damaged Store"),
     }
     result.unwrap(store.close(take db))
     drop(take dir)

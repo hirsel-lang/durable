@@ -165,13 +165,13 @@ pkg fn moved(
     }
     let (held, unmoved): (Option[places.Template], Option[Unmoved]) = match answer {
         None => (Some(clone(template)), None),
-        Some(Gone) => {
-            let _ = apply(mut tx, dir, id, Refused(epoch, Gone))?
-            return Ok(())
+        Some(why) => {
+            if let Gone = why {
+                let _ = apply(mut tx, dir, id, Refused(epoch, Gone))?
+                return Ok(())
+            }
+            (clone(saved.template), Some(Unmoved(template: clone(template), refused: clone(why))))
         },
-        Some(
-            why,
-        ) => (clone(saved.template), Some(Unmoved(template: clone(template), refused: clone(why)))),
     }
     store.put(
         mut tx,

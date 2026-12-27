@@ -50,7 +50,42 @@ fn scram_peer(take port: Served[NetOp]) -> () waits {
                 ))
                 return ()
             },
-            _ => Done,
+            Resolve(..)
+                | Listen(..)
+                | Accept(..)
+                | Recv(..)
+                | SendSecret(..)
+                | Released(..)
+                | ConnectUnix(..)
+                | ListenUnix(..)
+                | AcceptUnix(..)
+                | OpenDatagram
+                | BindDatagram(..)
+                | ConnectDatagram(..)
+                | SendDatagram(..)
+                | SendTo(..)
+                | RecvDatagram(..)
+                | Ready(..)
+                | LocalAddr(..)
+                | PeerAddr(..)
+                | UdpOpen(..)
+                | UdpBind(..)
+                | UdpRecv(..)
+                | UdpSend(..)
+                | UdpLocal(..)
+                | Hello(..)
+                | Serve(..)
+                | Verify(..)
+                | UdpTryRecv(..)
+                | Present(..)
+                | ConnectWith(..)
+                | ListenWith(..)
+                | TcpSetOption(..)
+                | TcpQuickAck(..)
+                | TcpOptions(..)
+                | TcpInfo(..)
+                | RecvStamped(..)
+                | SendStamped(..) => Done,
         }
         result.unwrap(provide.reply(mut service, take c, provide.net_reply(reply)))
     }
@@ -174,7 +209,7 @@ fn claimed(mut b: Begun) -> Result[Result[auth.Claim, auth.Error], store.Error] 
             let store.Undone(value: take refusal, ..) = take undone
             Ok(Error(take refusal))
         },
-        _ => fail("claim outcome"),
+        store.Failed(..) | store.Refused(..) | store.Stopped(..) => fail("claim outcome"),
     }
 }
 

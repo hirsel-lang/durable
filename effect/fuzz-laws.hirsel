@@ -202,7 +202,9 @@ fn run_index_case(take input: std.prop.Case[IndexCase, IndexEnv]) -> Result[(), 
             Aborted(_) => if !step.abort {
                 return Error("unexpected abort")
             },
-            _ => return Error("unexpected store disposition"),
+            store.Failed(..)
+                | store.Refused(..)
+                | store.Stopped(..) => return Error("unexpected store disposition"),
         }
         // Check reads against the model for every key and boundary freshness marks.
         let reader = result.unwrap(store.reader(db))
@@ -508,7 +510,7 @@ fn horizon_law(c: HorizonCase) -> Result[(), String] {
                 Some(m)
             }
         },
-        _ => None,
+        (None | Some(..), None | Some(..)) => None,
     }
     if got != expected {
         return Error("retry_horizon disagreed with oracle")

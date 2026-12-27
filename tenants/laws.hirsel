@@ -437,7 +437,14 @@ fn an_answer_settles_the_entry_and_epoch_its_key_names(r: Random) -> Result[(), 
             directory.alias(mut tx, d, "x", a)?
             match directory.alias(mut tx, d, "x", b) {
                 Error(SlugTaken) => {},
-                _ => fail("a slug was repointed at another id"),
+                Ok(..)
+                    | Error(
+                        directory.Name
+                            | directory.SlugTaken
+                            | directory.Lifecycle(..)
+                            | directory.Store(..)
+                            | directory.Trigger(..),
+                    ) => fail("a slug was repointed at another id"),
             }
             if directory.resolve(tx, d, "x")? != Some(clone(a)) {
                 fail("the slug does not resolve to its id")

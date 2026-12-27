@@ -238,7 +238,7 @@ fn start_place[G: send, H: shareable + inert + send, S: send, A: shareable + sen
     if !ready {
         match task.join(take head) {
             Ok(Error(problem)) => fail(runner.start_text(problem)),
-            _ => fail("the Place ended before it was Ready"),
+            Ok(Ok(..) | Error(..)) | Error(..) => fail("the Place ended before it was Ready"),
         }
     }
     Server(addr: option.unwrap(latest.read(status).addr), stop: take stop, head: take head)

@@ -34,21 +34,21 @@ fn cfz_fanout_target(id: Bytes) -> fanout.Target {
 fn cfz_is_open(d: delivery.Disposition) -> bool {
     match d {
         Open => true,
-        _ => false,
+        delivery.Confirmed(..) | delivery.Superseded | delivery.Dead(..) => false,
     }
 }
 
 fn cfz_is_dead(d: delivery.Disposition) -> bool {
     match d {
         Dead(_) => true,
-        _ => false,
+        delivery.Open | delivery.Confirmed(..) | delivery.Superseded => false,
     }
 }
 
 fn cfz_is_confirmed(d: delivery.Disposition) -> bool {
     match d {
         Confirmed(_) => true,
-        _ => false,
+        delivery.Open | delivery.Superseded | delivery.Dead(..) => false,
     }
 }
 
@@ -313,7 +313,14 @@ fn fuzz_fanout_outbox_delivery_fencing_and_clock_rollback(
                         4,
                     ) {
                         Error(Conflict) => Ok(()),
-                        _ => Error(Invalid),
+                        Ok(..)
+                            | Error(
+                                delivery.Store(..)
+                                    | delivery.Trigger(..)
+                                    | delivery.Invalid
+                                    | delivery.Conflict
+                                    | delivery.Exhausted,
+                            ) => Error(Invalid),
                     }
                 },
             )?
@@ -796,7 +803,7 @@ fn cfz_quota_schema(mut d: store.Declare) -> Result[CfzQuotaSchema, store.Error]
 fn cfz_decision_terminal(d: reservation.Decision) -> bool {
     match d {
         Collecting => false,
-        _ => true,
+        reservation.CommitDecided | reservation.AbortDecided(..) => true,
     }
 }
 
@@ -1347,7 +1354,15 @@ fn fuzz_command_stream_fencing_quota_and_claim_parser(
                             }
                             Ok(env.2)
                         },
-                        Error(_) => Error("unexpected command.send error"),
+                        Error(
+                            command.Store(..)
+                                | command.Trigger(..)
+                                | command.Invalid
+                                | command.Conflict
+                                | command.TooLarge
+                                | command.Stale
+                                | command.Held,
+                        ) => Error("unexpected command.send error"),
                     }
                 },
             )?

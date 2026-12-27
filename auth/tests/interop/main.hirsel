@@ -218,14 +218,24 @@ fn serve_store(take env: StoreEnv) waits {
                         Some(take key) => Ok(Revoked(map.remove(mut hints, key))),
                         None => Ok(Revoked(None)),
                     },
-                    take other => Ok(take other),
+                    Opened(take request) => Ok(Opened(take request)),
+                    Spent(take claimed) => Ok(Spent(take claimed)),
+                    Inspected(take session, take hint) => Ok(Inspected(take session, take hint)),
+                    Challenged(
+                        take challenge,
+                        take handle,
+                    ) => Ok(Challenged(take challenge, take handle)),
+                    Enrolled => Ok(Enrolled),
+                    Asserted(take id) => Ok(Asserted(take id)),
                 }
             },
             Aborted(take outcome) => {
                 let store.Undone(value: take cause, ..) = take outcome
                 Error(take cause)
             },
-            _ => fail("store transaction did not complete"),
+            store.Failed(..)
+                | store.Refused(..)
+                | store.Stopped(..) => fail("store transaction did not complete"),
         }
         let _ = channel.try_send(reply, take answer)
     }

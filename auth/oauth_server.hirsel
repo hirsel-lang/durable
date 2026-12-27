@@ -1144,7 +1144,15 @@ fn authorize(
         Some(i) => clone(s.data.cfg.clients[i]),
         None => match run(FindClient(clone(client_id))) {
             Ok(ClientFound(Some(c))) => c,
-            Ok(_) => return error_page(400, "unknown client"),
+            Ok(
+                ClientFound(None | Some(..))
+                    | ClientEnrolled(..)
+                    | RegistrationFull
+                    | ConsentOpened
+                    | ConsentDecided(..)
+                    | TokenIssued(..)
+                    | TokenRefused(..),
+            ) => return error_page(400, "unknown client"),
             Error(_) => return unavailable(),
         },
     }
@@ -1173,7 +1181,8 @@ fn authorize(
         Ok(Some(t)) => if t != "code" {
             return deliver_error(s, redirect, "unsupported_response_type", state)
         },
-        _ => return deliver_error(s, redirect, "invalid_request", state),
+        Ok(None | Some(..))
+            | Error(..) => return deliver_error(s, redirect, "invalid_request", state),
     }
     let Ok(Some(method)) = query_field(req, "code_challenge_method") else {
         return deliver_error(s, redirect, "invalid_request", state)
@@ -1246,7 +1255,16 @@ fn authorize(
         ttl_ms: s.data.cfg.consent_ttl_ms,
     ))) {
         Ok(ConsentOpened) => {},
-        _ => return unavailable(),
+        Ok(
+            ClientFound(..)
+                | ClientEnrolled(..)
+                | RegistrationFull
+                | ConsentOpened
+                | ConsentDecided(..)
+                | TokenIssued(..)
+                | TokenRefused(..),
+        )
+            | Error(..) => return unavailable(),
     }
     match decided {
         Some(approve) => decide(s, random, run, id, digest, principal, approve),
@@ -1371,7 +1389,15 @@ fn decide(
         } else {
             deliver_error(s, d.redirect_uri, "access_denied", clone(d.state))
         },
-        Ok(_) => error_page(400, "consent expired or invalid"),
+        Ok(
+            ClientFound(..)
+                | ClientEnrolled(..)
+                | RegistrationFull
+                | ConsentOpened
+                | ConsentDecided(None | Some(..))
+                | TokenIssued(..)
+                | TokenRefused(..),
+        ) => error_page(400, "consent expired or invalid"),
         Error(_) => unavailable(),
     }
 }
@@ -1473,7 +1499,13 @@ fn token_endpoint(
     match run(take step) {
         Ok(TokenIssued(staged)) => issue(s, random, signer, staged, refresh),
         Ok(TokenRefused(e)) => token_error(e),
-        Ok(_) => unavailable(),
+        Ok(
+            ClientFound(..)
+                | ClientEnrolled(..)
+                | RegistrationFull
+                | ConsentOpened
+                | ConsentDecided(..),
+        ) => unavailable(),
         // A refusal is a TokenRefused whose transaction committed the grant's end. A Step that
         // aborted ended nothing, so it never answers invalid_grant.
         Error(_) => unavailable(),
@@ -1705,7 +1737,16 @@ fn register(
             std.http.header(mut r, b"Access-Control-Allow-Origin", b"*")?
             return Ok(Reply(take r))
         },
-        _ => return unavailable(),
+        Ok(
+            ClientFound(..)
+                | ClientEnrolled(..)
+                | RegistrationFull
+                | ConsentOpened
+                | ConsentDecided(..)
+                | TokenIssued(..)
+                | TokenRefused(..),
+        )
+            | Error(..) => return unavailable(),
     }
     let mut out = string.from("{\"client_id\":")
     std.json.push_quoted(mut out, client.client_id)

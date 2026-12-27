@@ -291,7 +291,7 @@ pub fn handle_logout(
         Redirect(_, follow) => {
             let url = match take provider_url {
                 Some(take location) if follow => take location,
-                _ => option.unwrap(take fallback),
+                None | Some(..) => option.unwrap(take fallback),
             }
             cookie.redirect_no_store(303, take url)?
         },

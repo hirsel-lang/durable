@@ -56,7 +56,14 @@ fn execute(g: Grant, _caller: runner.Caller, take command: Command) -> Result[u6
         Attempt(ctx, delivery) => {
             match effect.deliver(ctx, delivery, take command, code.describe(send), None) {
                 Error(InDoubt(_)) => result.unwrap(channel.send(delivery.notices, Parked)),
-                _ => fail("unconfirmed send must park"),
+                Ok(..)
+                    | Error(
+                        runner.steps.Callback(..)
+                            | runner.steps.InDoubt(..)
+                            | runner.steps.StaleAttempt
+                            | runner.steps.Cancelled
+                            | runner.steps.Cap,
+                    ) => fail("unconfirmed send must park"),
             }
         },
     }
@@ -385,7 +392,9 @@ fn start_inbox(
     match runner.fixture.start(take cfg, 5000u64) {
         Ok(take served) => take served,
         Error(Start(problem)) => fail(runner.start_text(problem)),
-        Error(_) => fail("the inbox Place did not start"),
+        Error(
+            runner.fixture.Deadline(..) | runner.fixture.Full(..),
+        ) => fail("the inbox Place did not start"),
     }
 }
 

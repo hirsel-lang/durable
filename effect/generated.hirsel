@@ -189,7 +189,13 @@ fn run_errand(
     match effect.deliver(g.context, routes, take job, code.describe(place.send), horizon_ms) {
         Ok(take ack) => Ok(take ack),
         Error(Callback(Refused(take ack))) => Ok(take ack),
-        Error(_) => Ok(place.Ack(status: 0, body: list.new())),
+        Error(
+            runner.steps.Callback(place.NoRoute | place.InvalidKey | place.Refused(..))
+                | runner.steps.InDoubt(..)
+                | runner.steps.StaleAttempt
+                | runner.steps.Cancelled
+                | runner.steps.Cap,
+        ) => Ok(place.Ack(status: 0, body: list.new())),
     }
 }
 
@@ -397,7 +403,7 @@ fn audit_effects(
         }
         let resends = match item.emission.horizon {
             Hour => true,
-            _ => false,
+            laws.Never | laws.Closed => false,
         }
         if ran > 1 || !resends && asked > 1 {
             return Error("errand \(number) was sent \(asked) times and ran \(ran) times")
@@ -421,7 +427,25 @@ fn audit_effects(
                     return Error("errand \(number) saved another answer")
                 }
             },
-            _ => return Error("errand \(number) ended in an impossible state"),
+            effect.Pending
+                | effect.Parked(
+                    runner.triggers.Request(..)
+                        | runner.triggers.Revision(..)
+                        | runner.triggers.InDoubt(..),
+                )
+                | effect.Finished(
+                    runner.triggers.BusinessError(..)
+                        | runner.triggers.Returned(..)
+                        | runner.triggers.Raised(..)
+                        | runner.triggers.OutOfTime(..)
+                        | runner.triggers.OutOfBytes(..)
+                        | runner.triggers.Gone
+                        | runner.triggers.Cancelled
+                        | runner.triggers.Cap
+                        | runner.triggers.ReplyMax(..),
+                )
+                | effect.Inherited
+                | effect.Unknown => return Error("errand \(number) ended in an impossible state"),
         }
     }
     Ok(EffectAudit(parked: take parked, open))
@@ -433,7 +457,7 @@ fn count_asked(mut asked: u64, note: faults.Note) -> Result[(), String] {
             asked += 1
         },
         Broken(reason) => return Error(string.from(reason)),
-        _ => (),
+        faults.Replied | faults.Ran(..) | faults.Applied(..) | faults.Killed => (),
     }
     Ok(())
 }

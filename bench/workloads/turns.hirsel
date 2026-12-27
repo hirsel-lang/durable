@@ -148,10 +148,23 @@ fn returned(take got: Result[runner.Outcome, runner.TriggerCallError]) -> Result
         Ok(Failed(Raised(why))) => Error("the step's transaction raised \(why)"),
         Ok(Failed(OutOfBytes(_))) => Error("the step's transaction ran out of memory"),
         Ok(Failed(ReplyMax(over))) => Error("the step's transaction answered \(over.size) bytes"),
-        Ok(_) => Error("the step's transaction was refused"),
+        Ok(
+            runner.Returned(..)
+                | runner.Failed(
+                    runner.Raised(..)
+                        | runner.OutOfBytes(..)
+                        | runner.OutOfTime(..)
+                        | runner.Gone
+                        | runner.Conflict(..)
+                        | runner.ReplyMax(..),
+                )
+                | runner.Refused(..)
+                | runner.Abandoned
+                | runner.InDoubt,
+        ) => Error("the step's transaction was refused"),
         Error(Store(_)) => Error("the Store refused the step"),
         Error(Capacity(_)) => Error("the step had no memory"),
-        Error(_) => Error("the step was fenced out"),
+        Error(Closed | runner.StaleAttempt | runner.Cancelled) => Error("the step was fenced out"),
     }
 }
 

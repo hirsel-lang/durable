@@ -482,16 +482,18 @@ pub fn drive[H: inert + send](
     let id = runner.steps.next_id(ctx)
     let proof = match runner.steps.keyed(mut ctx, (clone(job) : Job), code.describe(send)) {
         Ok(take receipt) => take receipt,
-        Error(
-            InDoubt(doubt),
-        ) => runner.steps.resolve_keyed(
-            mut ctx,
-            doubt,
-            (clone(job) : Job),
-            code.describe(send),
-            code.describe(read_status),
-        )?,
-        Error(take error) => return Error(take error),
+        Error(take stopped) => match view stopped {
+            InDoubt(
+                doubt,
+            ) => runner.steps.resolve_keyed(
+                mut ctx,
+                doubt,
+                (clone(job) : Job),
+                code.describe(send),
+                code.describe(read_status),
+            )?,
+            Callback(..) | StaleAttempt | Cancelled | Cap => return Error(take stopped),
+        },
     }
     runner.steps.transaction(mut ctx, Ack(job: take job, run: id.run, proof: take proof), fold)
 }

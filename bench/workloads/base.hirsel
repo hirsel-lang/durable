@@ -124,11 +124,44 @@ pub fn call[A: codec, R: codec](
             OutOfBytes(_) => fail("a call ran out of memory"),
             OutOfTime(_) => fail("a call ran out of steps"),
             ReplyMax(over) => fail("a reply of \(over.size) bytes is over \(over.reply_max)"),
-            _ => fail("a call failed"),
+            runner.Gone | runner.Conflict(..) => fail("a call failed"),
         },
-        Ok(_) => fail("a call was refused or given up"),
+        Ok(
+            Replied(
+                answer: runner.client.Returned(..)
+                    | runner.client.Failed(..)
+                    | runner.client.Refused(..)
+                    | runner.client.Abandoned,
+                version: _,
+            ),
+        ) => fail("a call was refused or given up"),
         Error(Deadline(_)) => fail("a call to the Place had no answer in time"),
-        Error(_) => fail("a call did not reach the Place"),
+        Error(
+            runner.client.Closed
+                | runner.client.Protocol(..)
+                | runner.client.WindowRefused(..)
+                | runner.client.LocallyUnknown
+                | runner.client.Unsettled(..)
+                | runner.client.Decode(..)
+                | runner.client.Full(..)
+                | runner.client.ConnectDenied
+                | runner.client.ConnectUnavailable(..)
+                | runner.client.PeerClosed(..)
+                | runner.client.Incompatible(..)
+                | runner.client.Unbound(..)
+                | runner.client.CallerChanged
+                | runner.client.SubjectTooLong(..)
+                | runner.client.Underfunded(..)
+                | runner.client.BindingRevoked
+                | runner.client.Backlog(..)
+                | runner.client.LaneCount(..)
+                | runner.client.LaneIndex(..)
+                | runner.client.SubscriptionEnded(..)
+                | runner.client.Tls(..)
+                | runner.client.Behind(..)
+                | runner.client.BookmarkReset
+                | runner.client.SealedOffTls,
+        ) => fail("a call did not reach the Place"),
     }
 }
 

@@ -16,7 +16,7 @@ fn form_route(
             Ok(id),
             Ok(client),
         ) => state == "first value" && id == b"second" && client == b"third",
-        _ => false,
+        (Ok(..) | Error(..), Ok(..) | Error(..), Ok(..) | Error(..)) => false,
     }
     Ok(Reply(
         std.http.response(

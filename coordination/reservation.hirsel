@@ -334,11 +334,11 @@ pub fn lookup(
     }
     let receipt: Option[reservation.Receipt] = match command.phase {
         Reserve => clone(saved.reserve_receipt),
-        _ => clone(saved.terminal_receipt),
+        reservation.Commit | reservation.Void(..) => clone(saved.terminal_receipt),
     }
     match receipt {
         Some(value) if value.phase == command.phase => Ok(Phase(clone(value))),
-        _ => Ok(NoProof)
+        None | Some(..) => Ok(NoProof)
     }
 }
 

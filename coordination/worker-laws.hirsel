@@ -145,7 +145,39 @@ fn serve_reply(take job: HeldReply) waits {
                 Count(n)
             },
             Released(..) => Done,
-            _ => fail("unexpected recovery peer operation"),
+            Listen(..)
+                | Accept(..)
+                | SendSecret(..)
+                | ConnectUnix(..)
+                | ListenUnix(..)
+                | AcceptUnix(..)
+                | OpenDatagram
+                | BindDatagram(..)
+                | ConnectDatagram(..)
+                | SendDatagram(..)
+                | SendTo(..)
+                | RecvDatagram(..)
+                | Ready(..)
+                | LocalAddr(..)
+                | PeerAddr(..)
+                | UdpOpen(..)
+                | UdpBind(..)
+                | UdpRecv(..)
+                | UdpSend(..)
+                | UdpLocal(..)
+                | Hello(..)
+                | Serve(..)
+                | Verify(..)
+                | UdpTryRecv(..)
+                | Present(..)
+                | ConnectWith(..)
+                | ListenWith(..)
+                | TcpSetOption(..)
+                | TcpQuickAck(..)
+                | TcpOptions(..)
+                | TcpInfo(..)
+                | RecvStamped(..)
+                | SendStamped(..) => fail("unexpected recovery peer operation"),
         }
         let _ = provide.reply(mut port, take request, provide.net_reply(answer))
         if let Some(data) = view response {
@@ -230,7 +262,7 @@ fn worker_recovery(
             match task.join(take run) {
                 Ok(Error(problem)) => fail(runner.start_text(problem)),
                 Error(_) => fail("producer task fault"),
-                _ => (),
+                Ok(Ok(..) | Error(..)) | Error(..) => (),
             }
             let mut idle_db = store.open(tasks, dir, c, r, faults.settings())?
             let handles = store.bind_declaration(mut idle_db, Open, producer_schema)?
@@ -255,7 +287,13 @@ fn worker_recovery(
                     fail(take detail)
                 },
                 Some(Returned(_)) => fail("worker finished without request"),
-                Some(_) => fail("worker stopped before request"),
+                Some(
+                    runner.triggers.BusinessError(..)
+                        | runner.triggers.Gone
+                        | runner.triggers.Cancelled
+                        | runner.triggers.Cap
+                        | runner.triggers.ReplyMax(..),
+                ) => fail("worker stopped before request"),
                 None => fail("pending worker never reached receiver"),
             }
         }

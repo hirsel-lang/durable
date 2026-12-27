@@ -80,7 +80,7 @@ fn afz_csrf_route(
     match decision {
         Ok(()) => std.http.empty_reply(204, true),
         Error(Rejected) => std.http.empty_reply(403, true),
-        Error(_) => std.http.empty_reply(500, true),
+        Error(auth.Unavailable) => std.http.empty_reply(500, true),
     }
 }
 
@@ -1655,7 +1655,7 @@ fn afz_oa_store_dir(take env: (Receiver[OaCall], Dir, Tasks, Clock, Random, bool
                 let _ = channel.try_send(reply, take value)
                 continue
             },
-            _ => continue,
+            laws.Checkpoint | laws.Changes(..) | laws.Admit(..) => continue,
         }
         let args: (OaTables, oauth_server.Step) = (clone(tables), take step)
         let output = result.unwrap(store.run(mut db, None, args, oa_tx))
@@ -1669,7 +1669,9 @@ fn afz_oa_store_dir(take env: (Receiver[OaCall], Dir, Tasks, Clock, Random, bool
                 let store.Undone(value: take cause, ..) = take outcome
                 Error(take cause)
             },
-            _ => fail("oauth disk store step did not complete"),
+            store.Failed(..)
+                | store.Refused(..)
+                | store.Stopped(..) => fail("oauth disk store step did not complete"),
         }
         let _ = channel.try_send(reply, take answer)
     }

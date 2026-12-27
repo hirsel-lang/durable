@@ -305,7 +305,13 @@ fn derived_reads(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), sto
         match stepped {
             Merging if at == newer.pos => break,
             Idle => host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 1)),
-            _ => (),
+            store.Folded(..)
+                | store.Paged(..)
+                | store.Published(..)
+                | store.Merging
+                | store.Merged(..)
+                | store.Dropped(..)
+                | store.Reloaded => (),
         }
     }
     // Right's source moves only now, so its image above is still `peer`.

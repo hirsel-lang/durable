@@ -227,7 +227,17 @@ fn prepare(
                 7200000,
             ))
         },
-        _ => {},
+        Put(..)
+            | Trigger
+            | Apply
+            | Outbox
+            | Restage
+            | Fanout
+            | Quota
+            | Tenant
+            | Delivery
+            | Reservation
+            | AuthCreate => {},
     }
 }
 
@@ -713,7 +723,19 @@ pub fn main(
             cookie = take raw
             cookie_reg = Some(take reg)
         },
-        _ => {},
+        Put(..)
+            | Fetch
+            | Trigger
+            | Apply
+            | Get
+            | Outbox
+            | Restage
+            | Fanout
+            | Send
+            | Quota
+            | Tenant
+            | Delivery
+            | Reservation => {},
     }
     let opening = store.writer_opening(Directory, 268435456, store.default_settings())
     let mut db = result.unwrap(store.open(tasks, dir, clock, random, opening))

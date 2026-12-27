@@ -207,6 +207,9 @@ fn preview_command_without_grant(c: Clock) -> Result[(), ()] waits {
         .unwrap(place.command(place.PlaceRef(place: "replica", operation: "push"), input, 3u64))
     match place.send(routes, b"delivery", take cmd) {
         Some(Error(NoRoute)) => Ok(()),
-        _ => fail("command acquired authority from its durable payload"),
+        None
+            | Some(
+                Ok(..) | Error(place.NoRoute | place.InvalidKey | place.Refused(..)),
+            ) => fail("command acquired authority from its durable payload"),
     }
 }

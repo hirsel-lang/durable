@@ -87,7 +87,7 @@ fn token_peer(take peer: ExchangePeer) -> Option[List[Secret[Bytes]]] waits {
             Recv(..) => {
                 let wire = match profile {
                     Some(second) if answered == 1 => view second,
-                    _ => view response,
+                    None | Some(..) => view response,
                 }
                 let n = provide.fill(mut service, mut c, string.as_bytes(wire))
                 result.unwrap(provide.reply(mut service, take c, provide.net_reply(Count(n))))
@@ -124,7 +124,38 @@ fn token_peer(take peer: ExchangePeer) -> Option[List[Secret[Bytes]]] waits {
             },
             Ready(socket: 8) if answered > 0 => Failed(TimedOut),
             Released(..) => Done,
-            _ => fail("unexpected issuer operation"),
+            Listen(..)
+                | Accept(..)
+                | ConnectUnix(..)
+                | ListenUnix(..)
+                | AcceptUnix(..)
+                | OpenDatagram
+                | BindDatagram(..)
+                | ConnectDatagram(..)
+                | SendDatagram(..)
+                | SendTo(..)
+                | RecvDatagram(..)
+                | Ready(..)
+                | LocalAddr(..)
+                | PeerAddr(..)
+                | UdpOpen(..)
+                | UdpBind(..)
+                | UdpRecv(..)
+                | UdpSend(..)
+                | UdpLocal(..)
+                | Hello(..)
+                | Serve(..)
+                | Verify(..)
+                | UdpTryRecv(..)
+                | Present(..)
+                | ConnectWith(..)
+                | ListenWith(..)
+                | TcpSetOption(..)
+                | TcpQuickAck(..)
+                | TcpOptions(..)
+                | TcpInfo(..)
+                | RecvStamped(..)
+                | SendStamped(..) => fail("unexpected issuer operation"),
         }
         result.unwrap(provide.reply(mut service, take c, provide.net_reply(reply)))
     }
@@ -430,7 +461,9 @@ fn finish_ceremony(
             let store.Undone(value: take cause, ..) = take undone
             Error(take cause)
         },
-        _ => fail("ceremony claim failed to settle"),
+        store.Failed(..)
+            | store.Refused(..)
+            | store.Stopped(..) => fail("ceremony claim failed to settle"),
     }
 }
 

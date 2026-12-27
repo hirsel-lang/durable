@@ -127,7 +127,19 @@ fn apply_request[H, A, R, E](
         Rejected(Changed) => return Error(Conflict),
         Rejected(Gap) => return Error(Conflict),
         Absent => (),
-        Done(_) | Rejected(_) => return Ok(take prior),
+        Done(_)
+            | Rejected(
+                command.Unsupported
+                    | command.Size
+                    | command.Expired
+                    | command.Offline
+                    | command.Callback
+                    | command.Interrupted
+                    | command.Launch
+                    | command.Cancelled
+                    | command.Parked
+                    | command.Unavailable,
+            ) => return Ok(take prior),
     }
     if !answers(binding, req.pin) {
         return Ok(Rejected(Unsupported))
@@ -163,8 +175,16 @@ fn apply_request[H, A, R, E](
     )
     let answer: Answer = match take applied {
         Ok(take raw) => Done(take raw),
-        Error(TooLarge) => return Ok(Rejected(Size)),
-        Error(take error) => return Error(take error),
+        Error(take error) => return match view error {
+            TooLarge => Ok(Rejected(Size)),
+            Store(..)
+                | Trigger(..)
+                | Invalid
+                | Conflict
+                | Exhausted
+                | Stale
+                | Held => Error(take error),
+        },
     }
     let saved = Inbox(
         route: clone(req.route),

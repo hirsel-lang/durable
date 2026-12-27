@@ -530,7 +530,7 @@ fn run_tenant_trace(take input: std.prop.Case[TenantTrace, TenantEnv]) -> Result
                                 Some(r) => clone(r.place),
                                 None => clone(model_reach("none").place),
                             },
-                            _ => clone(model_reach("wrong-place").place),
+                            None | Some(..) => clone(model_reach("wrong-place").place),
                         }
                         let answer: effects.Answer = if op.refusal_kind == 0 {
                             Moved(Moved)
@@ -572,7 +572,7 @@ fn run_tenant_trace(take input: std.prop.Case[TenantTrace, TenantEnv]) -> Result
                                     return Error("alias stole another tenant's slug")
                                 }
                             },
-                            _ => {
+                            None | Some(..) => {
                                 let Ok(()) = res else {
                                     return Error("valid alias failed")
                                 }
@@ -757,7 +757,9 @@ fn run_tenant_trace(take input: std.prop.Case[TenantTrace, TenantEnv]) -> Result
     match take ran {
         Committed(_) => Ok(()),
         Aborted(undone) => Error(clone(undone.value)),
-        _ => Error("tenant trace transaction did not complete"),
+        store.Failed(..)
+            | store.Refused(..)
+            | store.Stopped(..) => Error("tenant trace transaction did not complete"),
     }
 }
 

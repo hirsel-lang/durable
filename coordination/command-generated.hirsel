@@ -481,7 +481,13 @@ fn audit(
                 Retired => (),
                 Confirmed(value) => faults.require(want == Ok(value), "wrong confirmed value"),
                 Refused(value) => faults.require(want == Error(value), "wrong refused value"),
-                _ => fail("a settled command reports unfinished work"),
+                command.Unknown
+                    | command.Pending
+                    | command.Uncertain
+                    | command.Blocked(..)
+                    | command.AwaitingCallback(
+                        ..,
+                    ) => fail("a settled command reports unfinished work"),
             }
             continue
         }
@@ -503,13 +509,27 @@ fn audit(
                         Some(OutOfBytes(need, room)) => fail("worker needs \(need) of \(room)"),
                         Some(OutOfTime(_)) => fail("worker out of steps"),
                         Some(Raised(kind)) => fail("worker raised \((int.widen(kind) : u64))"),
-                        _ => fail("worker refused at launch"),
+                        None
+                            | Some(
+                                runner.triggers.BusinessError(..)
+                                    | runner.triggers.Returned(..)
+                                    | runner.triggers.Raised(..)
+                                    | runner.triggers.OutOfTime(..)
+                                    | runner.triggers.OutOfBytes(..)
+                                    | runner.triggers.Gone
+                                    | runner.triggers.Cancelled
+                                    | runner.triggers.Cap
+                                    | runner.triggers.ReplyMax(..),
+                            ) => fail("worker refused at launch"),
                     }
                 }
                 why = fault_name(reason)
                 command.retry(mut tx, h.commands, book_target(), local_ticket(number), generation)?
             },
-            _ => fail("an accepted command disappeared"),
+            command.Unknown
+                | command.Retired
+                | command.Confirmed(..)
+                | command.Refused(..) => fail("an accepted command disappeared"),
         }
     }
     faults.require(settled <= applied, "a callback ran without an execution")
@@ -699,7 +719,7 @@ fn run_course(
         image = match ending {
             PowerCut => result
                 .unwrap(std.sim.fs.power_cut(take mount, std.sim.world.plan(seed + round))),
-            _ => result.unwrap(task.join(take mount)),
+            faults.Stop | faults.Kill => result.unwrap(task.join(take mount)),
         }
         let faults.PeerEnd(line: take next, state: take after) = faults.joined(task.join(take peer))
         while let Ok(take note) = channel.try_receive(seen) {

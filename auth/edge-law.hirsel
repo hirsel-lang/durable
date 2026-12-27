@@ -105,7 +105,9 @@ fn serve_law_store(take env: (Receiver[LawCall], Clock, Random)) waits {
                 let store.Undone(value: take cause, ..) = take outcome
                 Error(take cause)
             },
-            _ => fail("store law did not complete"),
+            store.Failed(..)
+                | store.Refused(..)
+                | store.Stopped(..) => fail("store law did not complete"),
         }
         let _ = channel.try_send(reply, take answer)
     }
@@ -225,7 +227,7 @@ fn law_edge_route(
                     AccessDenied(_) => 403,
                     ExpiredOrReplayed => 410,
                     ExchangeFailed => 502,
-                    _ => 500,
+                    edge.IdpError(..) | edge.MissingParams | edge.Internal => 500,
                 }
                 Ok(std.http.response(status, b"", true) ?=> |_| Unavailable)
             },
