@@ -43,38 +43,18 @@ fn a_places_narrowed_to_one_tenant_is_denied_the_keys_of_another(
     let Ok(Created(theirs)) = places.ensure(p, other, b"seed", Packed, None, asked(p, 1u8)) else {
         return Error("the wide grant did not create the other tenant's child")
     }
-    let denied = match places.ensure(own, other, b"seed", Packed, None, asked(p, 2u8)) {
-        Error(Denied) => true,
-        Ok(..)
-            | Error(
-                Full(..)
-                    | Conflict
-                    | Gone
-                    | Denied
-                    | Unavailable
-                    | Unpublished
-                    | Busy
-                    | InDoubt
-                    | RequestTooLarge
-                    | NoFrontPolicy,
-            ) => false
+    let denied = if let Error(
+        Denied,
+    ) = places.ensure(own, other, b"seed", Packed, None, asked(p, 2u8)) {
+        true
+    } else {
+        false
     }
     require(denied, "ensure outside the narrowing was not Denied")?
-    let kept = match places.remove(own, other, theirs.place, asked(p, 20u8)) {
-        Error(Denied) => true,
-        Ok(..)
-            | Error(
-                Full(..)
-                    | Conflict
-                    | Gone
-                    | Denied
-                    | Unavailable
-                    | Unpublished
-                    | Busy
-                    | InDoubt
-                    | RequestTooLarge
-                    | NoFrontPolicy,
-            ) => false
+    let kept = if let Error(Denied) = places.remove(own, other, theirs.place, asked(p, 20u8)) {
+        true
+    } else {
+        false
     }
     require(kept, "remove outside the narrowing was not Denied")?
     let mine = session_id(b"ab", b"s")
