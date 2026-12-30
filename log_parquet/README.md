@@ -158,4 +158,4 @@ The laws and workload independently adapt scenarios from Apache Iceberg
   do not compare the two implementations.
 
 The archive format is specific to this library. Individual files follow
-Apache Parquet through [hirsel.ai/parquet](https://github.com/hirsel-lang/parquet/tree/a72fb2b0166fab2326b080d10cde848d9411c33c).
+Apache Parquet through [hirsel.ai/parquet](https://github.com/hirsel-lang/parquet/tree/11c20051fdab87b2181b915fc22dd511e9d5ef0b).
