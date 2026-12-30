@@ -1,0 +1,168 @@
+/// The seven-field rewrite workload uses integer days and microseconds and
+/// a scaled integer decimal. Equal string keys repeat every 257 rows.
+type Event: codec + readable + buildable {
+    int_col: i32,
+    long_col: i64,
+    decimal_col: i64,
+    date_col: i32,
+    timestamp_col: i64,
+    timestamp_tz_col: i64,
+    str_col: String,
+}
+
+fn schema(mut d: store.Declare) -> Result[store.Log[Event], store.Error] {
+    store.declare_log(mut d, "events", std.codec.of(), Forever)
+}
+
+fn seed(mut db: store.Db, events: store.Log[Event], rows: u64) waits {
+    let mut at = 0u64
+    while at < rows {
+        let end = order.min(at + 128, rows)
+        let outcome = store.run_scoped(
+            mut db,
+            None,
+            scoped fn(mut tx) -> Result[(), store.Error] {
+                for i in at .. end {
+                    let row = Event(
+                        int_col: int.narrow(i % 97),
+                        long_col: int.narrow(i),
+                        decimal_col: int.narrow((i * 43) % 10000000000),
+                        date_col: int.narrow(20000 + i % 367),
+                        timestamp_col: int.narrow(1728000000000000 + i * 1000),
+                        timestamp_tz_col: int.narrow(1728000000000000 + i * 1000),
+                        str_col: "device-\(i % 257)",
+                    )
+                    let seq = store.append(mut tx, events, row)?
+                    if seq.n != i {
+                        fail("unexpected log cursor")
+                    }
+                }
+                Ok(())
+            },
+        )
+        let Ok(Committed(store.Done(ticket: take ticket, ..))) = take outcome else {
+            fail("seeding failed")
+        }
+        result.unwrap(store.durable(mut db, ticket))
+        at = end
+    }
+}
+
+fn number(argv: Args, i: u64) -> Result[u64, String] {
+    let Some(s) = args.get(argv, i) else {
+        return Error("expected ROWS ROWS_PER_PART REWRITE_PERCENT [TRIALS]")
+    }
+    let n: u64 = int.parse(s) ?=> |_| "expected a positive integer"
+    Ok(n)
+}
+
+pub fn main(
+    argv: Args,
+    root: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let rows = number(argv, 0)?
+    let per_part = number(argv, 1)?
+    let percent = number(argv, 2)?
+    let trials = if option.is_some(args.get(argv, 3)) {
+        number(argv, 3)?
+    } else {
+        1u64
+    }
+    if trials == 0 || trials > 1000 {
+        return Error("need 1..1000 trials")
+    }
+    if rows < 2
+        || rows > 2500000
+        || per_part == 0
+        || per_part >= rows
+        || percent == 0
+        || percent > 100 {
+        return Error("need 2..2500000 rows, at least two parts and 1..100 percent")
+    }
+    let mut l = log_parquet.limits()
+    l.rows = per_part
+    l.part_bytes = 134217728
+    l.work_bytes = 402653184
+    let count = (rows - 1) / per_part + 1
+    let rewrite = (count * percent + 99) / 100
+    if count > l.parts || rewrite < 2 {
+        return Error("choose sizes that rewrite at least two of at most 256 parts")
+    }
+    let mut path = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 12)
+    string.push(mut path, "log-parquet-")
+    let dir = std.dir.create_temp(root, mut path) ?=> |_| "benchmark directory"
+    let source = std.dir.create_dir_all(dir, "source") ?=> |_| "source directory"
+    let start = host.mono_ns(clock)
+    let opening = store.writer_opening(Directory, 268435456, store.default_settings())
+    let mut db = result.unwrap(store.open(tasks, source, clock, random, opening))
+    let events = result.unwrap(store.bind_declaration(mut db, Migrate, schema))
+    seed(mut db, events, rows)
+    let branch = store.main_branch(db)
+    let seeded = host.mono_ns(clock)
+    stdout.write(
+        out, "archive \(path)/archive\nrows \(rows) parts \(count) seed_ns \(seeded - start)\n",
+    )
+        ?=> |_| "write report"
+    for trial in 0u64 .. trials {
+        let archive = std.dir.create_dir_all(dir, "archive") ?=> |_| "archive directory"
+        l.rows = per_part
+        let prepared = host.mono_ns(clock)
+        let mut capture_ns = 0u64
+        let mut written = 0u64
+        for i in 0u64 .. count {
+            let begin = host.mono_ns(clock)
+            let cut = result
+                .unwrap(log_parquet.capture(mut db, branch, events, 18446744073709551615))
+            capture_ns += host.mono_ns(clock) - begin
+            let c = result.unwrap(log_parquet.advance(archive, take cut, l))
+            if list.len(c.parts) != i + 1 || c.next != order.min(rows, (i + 1) * per_part) {
+                return Error("append cursor")
+            }
+            written += c.parts[i].size
+        }
+        let appended = host.mono_ns(clock)
+        let until = order.min(rows, rewrite * per_part)
+        l.rows = until
+        let codec: std.codec.Codec[Event] = std.codec.of()
+        let c = result.unwrap(log_parquet.compact(archive, codec, 0, until, l))
+        let compacted = host.mono_ns(clock)
+        if list.len(c.parts) != count - rewrite + 1
+            || c.next != rows
+            || c.through != Some(c.observed) {
+            return Error("rewritten coverage")
+        }
+        let reclaimed = result.unwrap(log_parquet.collect(archive, l))
+        let collected = host.mono_ns(clock)
+        let mut a = result.unwrap(log_parquet.pin(archive, l))
+        if log_parquet.pinned(a) != c {
+            return Error("changed catalog")
+        }
+        let mut read = 0u64
+        for i in 0u64 .. list.len(c.parts) {
+            read += list.len(result.unwrap(log_parquet.read_part(mut a, i)))
+        }
+        let verified = host.mono_ns(clock)
+        let mut expected = 0u64
+        for p in c.parts {
+            expected += p.size
+        }
+        if reclaimed != rewrite || read != expected {
+            return Error("unexpected files")
+        }
+        drop(take a)
+        stdout.write(
+            out, "trial \(trial) bytes \(written) rewrite_rows \(until) rewrite_parts \(rewrite) live_bytes \(read) capture_ns \(capture_ns) append_ns \(appended - prepared - capture_ns) compact_ns \(compacted - appended) collect_ns \(collected - compacted) verify_ns \(verified - collected)\n",
+        )
+            ?=> |_| "write report"
+        if trial + 1 < trials {
+            std.dir.remove_all(dir, "archive") ?=> |_| "remove trial"
+        }
+    }
+    result.unwrap(store.close(take db))
+    std.dir.remove_all(dir, "source") ?=> |_| "remove source"
+    Ok(())
+}

@@ -1,0 +1,269 @@
+/// The log and value codec are part of the archive identity. A rename that
+/// retains the Store's collection id is harmless.
+pub type Source: codec + key + send {
+    store: store.StoreId,
+    branch: u32,
+    log: u32,
+    schema: String,
+}
+
+/// Sequence numbers form the half-open interval [first, next). The row at
+/// offset i is Store.Log sequence first + i.
+pub type Part: codec + key + send {
+    first: u64,
+    next: u64,
+    size: u64,
+    digest: String,
+}
+
+/// The manifest is the only commit point. "through" is the most recent Store
+/// version whose entire prefix was published. "observed" can be newer.
+pub type Catalog: codec + key + send {
+    source: Source,
+    observed: u64,
+    observed_next: u64,
+    through: Option[u64],
+    next: u64,
+    parts: List[Part],
+}
+
+pub type Limits {
+    rows: u64,
+    group_rows: u64,
+    part_bytes: u64,
+    catalog_bytes: u64,
+    parts: u64,
+    work_bytes: u64,
+}
+
+pub fn limits() -> Limits {
+    Limits(
+        rows: 65536,
+        group_rows: 8192,
+        part_bytes: 33554432,
+        catalog_bytes: 1048576,
+        parts: 256,
+        work_bytes: 134217728,
+    )
+}
+
+pub type Fault =
+    Store(store.Error)
+    | Parquet(parquet.Fault)
+    | Io(IoError)
+    | File(std.file.Error)
+    | PartWrite(std.failure.Failure[std.file.ReplaceError])
+    | CatalogWrite(std.failure.Failure[std.file.ReplaceError])
+    | Finalize(IoError)
+    | Unsettled
+    | Busy
+    | NoCatalog
+    | BadCatalog
+    | BadPart(u64)
+    | Gap(u64, u64)
+    | Rewind
+    | DifferentSource
+    | DifferentSchema
+    | Volatile
+    | InvalidRange
+    | Limit
+    | Changed
+
+const MANIFEST: String = "catalog"
+
+const LOCK: String = "archive.lock"
+
+const PENDING: String = "publishing"
+
+fn lock(d: Dir) -> Result[std.file.Lock, Fault] waits {
+    let file = std.file.open(d, LOCK, ReadWrite) ?=> |e| Io(e)
+    let held = match std.file.try_lock(take file) {
+        Ok(take held) => take held,
+        Error(Held(_)) => return Error(Busy),
+        Error(Capacity(_, _)) => return Error(Limit),
+        Error(Io(e, _)) => return Error(Io(e)),
+    }
+    Ok(take held)
+}
+
+fn digest_ok(hex: String) -> bool {
+    if string.byte_len(hex) != 64 {
+        return false
+    }
+    for c in string.as_bytes(hex) {
+        if !(c >= b'0' && c <= b'9') && !(c >= b'a' && c <= b'f') {
+            return false
+        }
+    }
+    true
+}
+
+pub fn name(p: Part) -> String {
+    "part-\(p.digest).parquet"
+}
+
+fn validate(c: Catalog, l: Limits) -> Result[(), Fault] {
+    if list.len(c.parts) > l.parts {
+        return Error(Limit)
+    }
+    if c.next > c.observed_next || !digest_ok(c.source.schema) {
+        return Error(BadCatalog)
+    }
+    if let Some(v) = c.through {
+        if v > c.observed {
+            return Error(BadCatalog)
+        }
+    }
+    if (c.through == Some(c.observed)) != (c.next == c.observed_next) {
+        return Error(BadCatalog)
+    }
+    let mut next = 0u64
+    for p in c.parts {
+        if p.size > l.part_bytes {
+            return Error(Limit)
+        }
+        if p.first != next || p.next <= next || p.size == 0 || !digest_ok(p.digest) {
+            return Error(BadCatalog)
+        }
+        next = p.next
+    }
+    if next != c.next {
+        return Error(BadCatalog)
+    }
+    Ok(())
+}
+
+fn frame(c: Catalog, l: Limits) -> Result[Bytes, Fault] {
+    validate(c, l)?
+    let mut body: Bytes = list.new()
+    std.codec.encode(std.codec.of(), mut body, c) ?=> |_| BadCatalog
+    let hash = std.digest.domain_hash(b"hirsel-log-parquet-v1", body)
+    for i in 0u64 .. 32 {
+        list.push(mut body, hash[i])
+    }
+    if list.len(body) > l.catalog_bytes {
+        return Error(Limit)
+    }
+    Ok(take body)
+}
+
+fn decode(data: Bytes, l: Limits) -> Result[Catalog, Fault] {
+    if list.len(data) < 32 {
+        return Error(BadCatalog)
+    }
+    let end = list.len(data) - 32
+    let body = list.slice(data, 0, end)
+    let hash = std.digest.domain_hash(b"hirsel-log-parquet-v1", body)
+    for i in 0u64 .. 32 {
+        if data[end + i] != hash[i] {
+            return Error(BadCatalog)
+        }
+    }
+    let c: Catalog = std.codec.decode(std.codec.of(), body) ?=> |_| BadCatalog
+    validate(c, l)?
+    Ok(take c)
+}
+
+fn load(d: Dir, l: Limits) -> Result[Catalog, Fault] waits {
+    let mut raw: Bytes = list.new()
+    match std.file.read_bounded(d, mut raw, MANIFEST, l.catalog_bytes) {
+        Error(ReadError(take e)) => {
+            if let Io(NotFound) = view e {
+                return Error(NoCatalog)
+            }
+            return Error(File(take e))
+        },
+        Error(TooLarge(_)) => return Error(Limit),
+        Ok(()) => (),
+    }
+    decode(raw, l)
+}
+
+fn pending(d: Dir) -> Result[bool, Fault] waits {
+    match std.dir.stat(d, PENDING) {
+        Ok(_) => Ok(true),
+        Error(e) => {
+            if let NotFound = e {
+                return Ok(false)
+            }
+            Error(Io(e))
+        }
+    }
+}
+
+/// Read the manifest before testing the marker, so a newly renamed catalog
+/// cannot be observed ahead of its directory sync. Retry Unsettled after the
+/// publisher finishes, or call recover on the writable directory.
+pub fn catalog(d: Dir, l: Limits) -> Result[Catalog, Fault] waits {
+    let c = load(d, l)
+    if pending(d)? {
+        return Error(Unsettled)
+    }
+    take c
+}
+
+fn clear(d: Dir) -> Result[(), Fault] waits {
+    std.file.remove(d, PENDING) ?=> |e| Finalize(e)
+    host.sync_dir(d) ?=> |e| Finalize(e)
+    Ok(())
+}
+
+fn install(d: Dir, raw: Bytes) -> Result[(), Fault] waits {
+    std.file.replace(d, MANIFEST, raw) ?=> |take e| CatalogWrite(take e)
+    clear(d)
+}
+
+fn publish(d: Dir, c: Catalog, l: Limits) -> Result[(), Fault] waits {
+    let raw = frame(c, l)?
+    let marker = std.file.open(d, PENDING, CreateNew) ?=> |e| Io(e)
+    std.file.close(take marker) ?=> |e| Io(e)
+    host.sync_dir(d) ?=> |e| Io(e)
+    install(d, raw)
+}
+
+// A later successful sync does not resolve a failed barrier. The marker
+// covers every uncertain rename. Reinstall the exact complete generation
+// before any retry can confirm the cursor or reclaim old names.
+fn settle(d: Dir, l: Limits) -> Result[(), Fault] waits {
+    if pending(d)? {
+        match load(d, l) {
+            Ok(c) => install(d, frame(c, l)?)?,
+            Error(take why) => {
+                if let NoCatalog = view why {
+                    clear(d)?
+                } else {
+                    return Error(take why)
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
+fn exclusive[T](
+    d: Dir,
+    l: Limits,
+    body: scoped fn() -> Result[T, Fault] waits,
+) -> Result[T, Fault] waits {
+    let held = lock(d)?
+    let done = bound bytes l.work_bytes {
+        match settle(d, l) {
+            Ok(()) => body(),
+            Error(take why) => Error(take why),
+        }
+    }
+    drop(take held)
+    done ?=> |_| Limit
+}
+
+/// Resolve an interrupted publication without a Store connection. Every
+/// mutating operation already performs this recovery under the same lock.
+pub fn recover(d: Dir, l: Limits) -> Result[Catalog, Fault] waits {
+    exclusive(
+        d,
+        l,
+        scoped fn() -> Result[Catalog, Fault] waits {
+            load(d, l)
+        },
+    )
+}

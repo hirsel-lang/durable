@@ -1,0 +1,199 @@
+/// Open handles pin one immutable generation across concurrent replacement and
+/// unlink. Dropping this value releases the files.
+pub opaque type Pinned: send {
+    catalog: Catalog,
+    files: List[HostFile],
+}
+
+/// A concurrent cleanup can win before this acquires every descriptor. A
+/// Changed result is safe to retry from the latest complete catalog.
+pub fn pin(d: Dir, l: Limits) -> Result[Pinned, Fault] waits {
+    let c = catalog(d, l)?
+    let mut files: List[HostFile] = list.with_capacity(list.len(c.parts))
+    for p in c.parts {
+        let f = match std.file.open(d, name(p), Read) {
+            Ok(take f) => take f,
+            Error(e) => {
+                if let NotFound = e {
+                    if catalog(d, l)? != c {
+                        return Error(Changed)
+                    }
+                    return Error(BadPart(p.first))
+                }
+                return Error(Io(e))
+            }
+        }
+        list.push(mut files, take f)
+    }
+    Ok(Pinned(catalog: take c, files: take files))
+}
+
+pub fn pinned(a: Pinned) -> View[Catalog] in a {
+    view a.catalog
+}
+
+fn read_verified(mut f: HostFile, p: Part) -> Result[Bytes, Fault] waits {
+    let mut data: Bytes = list.with_capacity(int.saturating_add(p.size, 1))
+    loop {
+        let n = std.file.read_at(mut f, list.len(data), mut data) ?=> |e| Io(e)
+        if n == 0 {
+            break
+        }
+        if list.len(data) > p.size {
+            return Error(BadPart(p.first))
+        }
+    }
+    if list.len(data) != p.size || std.digest.sha256_hex(data) != p.digest {
+        return Error(BadPart(p.first))
+    }
+    Ok(take data)
+}
+
+/// Read and verify exactly one catalog part by zero-based index.
+pub fn read_part(mut a: Pinned, index: u64) -> Result[Bytes, Fault] waits {
+    if index >= list.len(a.files) {
+        return Error(InvalidRange)
+    }
+    read_verified(mut a.files[index], a.catalog.parts[index])
+}
+
+fn copy_part[V: readable + buildable](
+    d: Dir,
+    p: Part,
+    mut into: parquet.Table[V],
+    l: Limits,
+) -> Result[(), Fault] waits {
+    let mut f = std.file.open(d, name(p), Read) ?=> |e| Io(e)
+    let data = read_verified(mut f, p)?
+    let mut bounds = parquet.limits()
+    bounds.file_bytes = l.part_bytes
+    bounds.work_bytes = l.work_bytes
+    bounds.output_bytes = l.work_bytes
+    let file = parquet.open(data, bounds) ?=> |take e| Parquet(take e)
+    if file.rows != p.next - p.first {
+        return Error(BadPart(p.first))
+    }
+    let reader: parquet.Reader[V] = parquet.reader(file, Exact) ?=> |take e| Parquet(take e)
+    let plan = parquet.plan(file, parquet.typed_query(reader, None, None))
+        ?=> |take e| Parquet(take e)
+    for i in 0u64 .. list.len(file.groups) {
+        let rows = parquet.read_rows(reader, file, plan, i, data, [], bounds)
+            ?=> |take e| Parquet(take e)
+        for row in rows {
+            parquet.append(mut into, row) ?=> |take e| Parquet(take e)
+        }
+    }
+    Ok(())
+}
+
+fn compact_locked[V: readable + buildable](
+    d: Dir,
+    codec: std.codec.Codec[V],
+    first: u64,
+    next: u64,
+    l: Limits,
+) -> Result[Catalog, Fault] waits {
+    let mut c = load(d, l)?
+    let mut schema: Bytes = list.new()
+    std.codec.schema(codec, mut schema) ?=> |_| DifferentSchema
+    if std.digest.sha256_hex(schema) != c.source.schema {
+        return Error(DifferentSchema)
+    }
+    if first >= next || next > c.next {
+        return Error(InvalidRange)
+    }
+    let mut lo = 0u64
+    while lo < list.len(c.parts) && c.parts[lo].first < first {
+        lo += 1
+    }
+    if lo == list.len(c.parts) || c.parts[lo].first != first {
+        return Error(InvalidRange)
+    }
+    let mut hi = lo
+    while hi < list.len(c.parts) && c.parts[hi].next < next {
+        hi += 1
+    }
+    if hi == list.len(c.parts) || c.parts[hi].next != next {
+        return Error(InvalidRange)
+    }
+    if lo == hi {
+        return Ok(take c)
+    }
+    let mut t: parquet.Table[V] = table(c.source, first, next, l)?
+    for i in lo .. hi + 1 {
+        copy_part(d, c.parts[i], mut t, l)?
+    }
+    let replacement = finish(d, take t, first, next, l)?
+    c.parts[lo] = take replacement
+    let mut out = lo + 1
+    for i in hi + 1 .. list.len(c.parts) {
+        list.swap(mut c.parts, out, i)
+        out += 1
+    }
+    list.truncate(mut c.parts, out)
+    publish(d, c, l)?
+    Ok(take c)
+}
+
+/// Rewrite [first, next) without changing the coverage of the catalog. Both
+/// endpoints must be existing boundaries. Retrying a completed rewrite is a no-op.
+pub fn compact[V: readable + buildable](
+    d: Dir,
+    codec: std.codec.Codec[V],
+    first: u64,
+    next: u64,
+    l: Limits,
+) -> Result[Catalog, Fault] waits {
+    exclusive(
+        d,
+        l,
+        scoped fn() -> Result[Catalog, Fault] waits {
+            compact_locked(d, codec, first, next, l)
+        },
+    )
+}
+
+fn owned(name: String) -> bool {
+    if string.byte_len(name) != 77
+        || !string.starts_with(name, "part-")
+        || !string.ends_with(name, ".parquet") {
+        return false
+    }
+    digest_ok(string.slice(name, 5, 69))
+}
+
+fn collect_locked(d: Dir, l: Limits) -> Result[u64, Fault] waits {
+    let c = load(d, l)?
+    let mut current: Map[String, ()] = map.new()
+    for part in c.parts {
+        map.insert(mut current, name(part), ())
+    }
+    let mut entries: List[std.dir.Entry] = list.new()
+    std.dir.list(d, mut entries, None) ?=> |take e| File(take e)
+    let mut removed = 0u64
+    for e in entries {
+        if let File = e.kind {
+            if string.starts_with(e.name, ".hirsel-tmp-0")
+                || (owned(e.name) && option.is_none(map.get(current, e.name))) {
+                std.file.remove(d, e.name) ?=> |e| Io(e)
+                removed += 1
+            }
+        }
+    }
+    if removed > 0 {
+        host.sync_dir(d) ?=> |e| Io(e)
+    }
+    Ok(removed)
+}
+
+/// Reclaim abandoned and superseded parts in this archive's dedicated directory.
+/// Acquiring the writer lock also seals any uncertain prior manifest rename.
+pub fn collect(d: Dir, l: Limits) -> Result[u64, Fault] waits {
+    exclusive(
+        d,
+        l,
+        scoped fn() -> Result[u64, Fault] waits {
+            collect_locked(d, l)
+        },
+    )
+}

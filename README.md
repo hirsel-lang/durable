@@ -11,6 +11,10 @@ a Hirsel toolchain with hirsel.hdata support.
 | [`hirsel.ai/coordination@1`](coordination/README.md) | Ordered commands, durable delivery, reservations, quotas, fanout, and rollups |
 | `hirsel.ai/tenants@1` | Child Place directories, lifecycle, and template rollouts |
 
+The independent [`hirsel.ai/log_parquet@1` workspace](log_parquet/README.md)
+archives durable Store.Log prefixes in Parquet files. Its own manifest, laws,
+benchmark and profiling instructions use the current typed Store sequence API.
+
 Run the law commands in .github/workflows/laws.yml from the root
 with `hirsel test` and `--all --frozen --rerun --test-timeout 300 -j 2`.
 The inbox recovery law creates a private directory in its test working directory.

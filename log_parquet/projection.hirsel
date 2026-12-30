@@ -1,0 +1,212 @@
+/// A stable reader and a single durable cut. Pass this to a worker while the
+/// writer continues accepting transactions.
+pub opaque type Capture[V]: send {
+    reader: store.Reader,
+    snapshot: store.Snapshot,
+    log: store.Log[V],
+    source: Source,
+    first: u64,
+    next: u64,
+    version: u64,
+}
+
+fn cut[V](
+    take reader: store.Reader,
+    take snapshot: store.Snapshot,
+    branch: store.Branch,
+    log: store.Log[V],
+) -> Result[Capture[V], Fault] waits {
+    let (id, number) = store.log_identity(log)
+    if id != branch.store || id != store.snapshot_identity(snapshot) {
+        return Error(DifferentSource)
+    }
+    let schema = store.log_schemas(log) ?=> |take e| Store(take e)
+    let span = store.log_bounds(reader, snapshot, log) ?=> |take e| Store(take e)
+    let version = store.version(snapshot)
+    Ok(Capture(
+        reader: take reader,
+        snapshot: take snapshot,
+        log: clone(log),
+        source: Source(
+            store: id,
+            branch: branch.id,
+            log: number,
+            schema: std.digest.sha256_hex(schema.value),
+        ),
+        first: span.first.n,
+        next: span.next.n,
+        version,
+    ))
+}
+
+/// Drain the journal under the caller's exclusive Db borrow. For other branches
+/// the same barrier covers the snapshot taken before giving back the borrow.
+pub fn capture[V](
+    mut db: store.Db,
+    branch: store.Branch,
+    log: store.Log[V],
+    deadline_ns: u64,
+) -> Result[Capture[V], Fault] waits {
+    if !store.is_disk(db) {
+        return Error(Volatile)
+    }
+    let main = store.fresh_snapshot(mut db, deadline_ns) ?=> |take e| Store(take e)
+    let snapshot = if branch.id == 0 {
+        take main
+    } else {
+        store.snapshot_of(db, branch) ?=> |take e| Store(take e)
+    }
+    let reader = store.reader(db) ?=> |take e| Store(take e)
+    cut(take reader, take snapshot, branch, log)
+}
+
+/// Capture only the applied prefix. Catching up the follower is caller policy.
+pub fn capture_follower[V](
+    follower: store.Follower,
+    branch: store.Branch,
+    log: store.Log[V],
+    pin_bytes: u64,
+) -> Result[Capture[V], Fault] waits {
+    let snapshot = store.snapshot_follower(follower, branch) ?=> |take e| Store(take e)
+    let reader = store.follower_reader(follower, pin_bytes) ?=> |take e| Store(take e)
+    cut(take reader, take snapshot, branch, log)
+}
+
+fn table[V: readable](
+    s: Source,
+    first: u64,
+    next: u64,
+    l: Limits,
+) -> Result[parquet.Table[V], Fault] {
+    if l.group_rows == 0 || next <= first || next - first > l.rows {
+        return Error(Limit)
+    }
+    let mut t: parquet.Table[
+        V,
+    ] = parquet.table(Zstd(1), order.min(l.group_rows, next - first)) ?=> |take e| Parquet(take e)
+    parquet.table_note(mut t, "hirsel.store", "\(s.store.hi:016x)\(s.store.lo:016x)")
+    parquet.table_note(mut t, "hirsel.branch", "\(s.branch)")
+    parquet.table_note(mut t, "hirsel.log", "\(s.log)")
+    parquet.table_note(mut t, "hirsel.schema", clone(s.schema))
+    parquet.table_note(mut t, "hirsel.first", "\(first)")
+    parquet.table_note(mut t, "hirsel.next", "\(next)")
+    Ok(take t)
+}
+
+fn finish[V](
+    d: Dir,
+    take t: parquet.Table[V],
+    first: u64,
+    next: u64,
+    l: Limits,
+) -> Result[Part, Fault] waits {
+    if parquet.table_rows(t) != next - first {
+        return Error(BadPart(first))
+    }
+    let data = parquet.table_finish(take t)
+    if list.len(data) > l.part_bytes {
+        return Error(Limit)
+    }
+    let p = Part(first, next, size: list.len(data), digest: std.digest.sha256_hex(data))
+    std.file.replace(d, name(p), data) ?=> |take e| PartWrite(take e)
+    Ok(take p)
+}
+
+fn append_part[V: readable](
+    d: Dir,
+    cap: Capture[V],
+    first: u64,
+    l: Limits,
+) -> Result[Part, Fault] waits {
+    let next = first + order.min(cap.next - first, l.rows)
+    let mut t: parquet.Table[V] = table(cap.source, first, next, l)?
+    let mut scan = store.log_scan(
+        cap.reader,
+        cap.snapshot,
+        cap.log,
+        Included(store.LogSeq(n: first)),
+        Excluded(store.LogSeq(n: next)),
+    )
+        ?=> |take e| Store(take e)
+    let mut at = first
+    while let Some(
+        (seq, take value),
+    ) = store.next(cap.reader, mut scan) ?=> |take e| Store(take e) {
+        if at != seq.n || at == next {
+            return Error(Gap(at, seq.n))
+        }
+        parquet.append(mut t, value) ?=> |take e| Parquet(take e)
+        at += 1
+    }
+    if at != next {
+        return Error(Gap(at, next))
+    }
+    finish(d, take t, first, next, l)
+}
+
+fn advance_locked[V: readable](d: Dir, cap: Capture[V], l: Limits) -> Result[Catalog, Fault] waits {
+    let mut c = match load(d, l) {
+        Ok(take c) => {
+            if c.source != cap.source {
+                return Error(DifferentSource)
+            }
+            if cap.version < c.observed
+                || cap.next < c.observed_next
+                || (cap.version == c.observed && cap.next != c.observed_next) {
+                return Error(Rewind)
+            }
+            if c.through == Some(cap.version) {
+                return Ok(take c)
+            }
+            take c
+        },
+        Error(take e) => {
+            if let NoCatalog = view e {
+                Catalog(
+                    source: clone(cap.source),
+                    observed: cap.version,
+                    observed_next: cap.next,
+                    through: None,
+                    next: 0,
+                    parts: [],
+                )
+            } else {
+                return Error(take e)
+            }
+        },
+    }
+    if cap.first > c.next {
+        return Error(Gap(c.next, cap.first))
+    }
+    c.observed = cap.version
+    c.observed_next = cap.next
+    if c.next < cap.next {
+        if list.len(c.parts) >= l.parts {
+            return Error(Limit)
+        }
+        let p = append_part(d, cap, c.next, l)?
+        c.next = p.next
+        list.push(mut c.parts, take p)
+    }
+    if c.next == cap.next {
+        c.through = Some(cap.version)
+    }
+    publish(d, c, l)?
+    Ok(take c)
+}
+
+/// Publish at most one segment, starting exactly at the currently committed
+/// cursor. A newly observed snapshot can require several calls.
+pub fn advance[V: readable](
+    d: Dir,
+    take cap: Capture[V],
+    l: Limits,
+) -> Result[Catalog, Fault] waits {
+    exclusive(
+        d,
+        l,
+        scoped fn() -> Result[Catalog, Fault] waits {
+            advance_locked(d, cap, l)
+        },
+    )
+}

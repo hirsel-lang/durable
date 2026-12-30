@@ -1,0 +1,577 @@
+type Event: codec + key + readable + buildable {
+    id: u64,
+    tenant: String,
+    change: i64,
+    note: Option[String],
+    tags: List[u16],
+}
+
+fn event(i: u64) -> Event {
+    Event(
+        id: 7000001 + i * 19,
+        tenant: "t-\(i % 3)",
+        change: 7 - int.narrow(i * 5),
+        note: if i % 2 == 0 {
+            None
+        } else {
+            Some("delta-\(i) 🦊")
+        },
+        tags: if i == 2 {
+            []
+        } else {
+            [1u16, int.narrow(i), 65535u16]
+        },
+    )
+}
+
+fn codec() -> std.codec.Codec[Event] {
+    std.codec.of()
+}
+
+fn opening() -> store.Opening {
+    let mut options = store.default_settings()
+    options.limits = Some(store.small_place_limits())
+    options.resident_limit = Some(2097152)
+    options.checkpoint_bytes = Some(262144)
+    options.pack_bytes = Some(262144)
+    options.group_bytes = Some(65536)
+    store.writer_opening(Directory, 67108864, options)
+}
+
+fn schema(mut d: store.Declare) -> Result[store.Log[Event], store.Error] {
+    store.declare_log(mut d, "events", codec(), Forever)
+}
+
+fn fixture(
+    root: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> (String, Dir, Dir, store.Db, store.Log[Event]) waits {
+    let mut path = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 16)
+    string.push(mut path, "archive-law-")
+    let dir = result.unwrap(std.dir.create_temp(root, mut path))
+    let source = result.unwrap(std.dir.create_dir_all(dir, "source"))
+    let archive = result.unwrap(std.dir.create_dir_all(dir, "archive"))
+    let mut db = result.unwrap(store.open(tasks, source, c, r, opening()))
+    let log = result.unwrap(store.bind_declaration(mut db, Migrate, schema))
+    (take path, source, archive, take db, take log)
+}
+
+fn add(mut db: store.Db, log: store.Log[Event], first: u64, next: u64) waits {
+    let change = store.run_scoped(
+        mut db,
+        None,
+        scoped fn(mut tx) -> Result[(), store.Error] {
+            for n in first .. next {
+                let seq = store.append(mut tx, log, event(n))?
+                assert(seq.n == n)
+            }
+            Ok(())
+        },
+    )
+    let Ok(Committed(store.Done(ticket: take ticket, ..))) = take change else {
+        fail("append transaction did not commit")
+    }
+    result.unwrap(store.durable(mut db, ticket))
+}
+
+fn current(mut db: store.Db, log: store.Log[Event]) -> Capture[Event] waits {
+    let main = store.main_branch(db)
+    result.unwrap(capture(mut db, main, log, 18446744073709551615))
+}
+
+fn project(d: Dir, mut db: store.Db, log: store.Log[Event], rows: u64) -> Catalog waits {
+    let mut l = limits()
+    l.rows = rows
+    l.group_rows = 2
+    result.unwrap(advance(d, current(mut db, log), l))
+}
+
+fn check_rows(mut a: Pinned, count: u64) waits {
+    let c = clone(pinned(a))
+    assert(c.next == count)
+    let mut n = 0u64
+    for i in 0u64 .. list.len(c.parts) {
+        let p = view c.parts[i]
+        assert(p.first == n)
+        let data = result.unwrap(read_part(mut a, i))
+        let file = result.unwrap(parquet.open(data, parquet.limits()))
+        assert(file.rows == p.next - p.first)
+        let reader: parquet.Reader[Event] = result.unwrap(parquet.reader(file, Exact))
+        let plan = result.unwrap(parquet.plan(file, parquet.typed_query(reader, None, None)))
+        for j in 0u64 .. list.len(file.groups) {
+            let rows = result
+                .unwrap(parquet.read_rows(reader, file, plan, j, data, [], parquet.limits()))
+            for row in rows {
+                assert(row == event(n))
+                n += 1
+            }
+        }
+        assert(p.next == n)
+        assert(data == result.unwrap(read_part(mut a, i)))
+    }
+    assert(n == count)
+    let Error(InvalidRange) = read_part(mut a, list.len(c.parts)) else {
+        fail("read beyond the pinned generation")
+    }
+}
+
+fn verify(d: Dir, count: u64) waits {
+    let mut a = result.unwrap(pin(d, limits()))
+    check_rows(mut a, count)
+}
+
+@test
+fn snapshot_order_and_retry(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+    let (path, _, d, take db, log) = fixture(root, c, r, tasks)
+    let mut writer = take db
+    let zero = project(d, mut writer, log, 3)
+    assert(zero.next == 0 && zero.through == Some(zero.observed) && list.len(zero.parts) == 0)
+    add(mut writer, log, 0, 7)
+    let older = current(mut writer, log)
+    let duplicate = current(mut writer, log)
+    add(mut writer, log, 7, 9)
+    let mut l = limits()
+    l.rows = 3
+    let first = result.unwrap(advance(d, take older, l))
+    assert(first.next == 3 && first.observed_next == 7 && first.through == zero.through)
+    verify(d, 3)
+    let second = project(d, mut writer, log, 3)
+    assert(second.next == 6 && second.observed_next == 9 && second.through == zero.through)
+    let Error(Rewind) = advance(d, take duplicate, l) else {
+        fail("accepted a stale snapshot")
+    }
+    assert(result.unwrap(catalog(d, l)) == second)
+    let full = project(d, mut writer, log, 3)
+    assert(full.next == 9 && full.through == Some(full.observed))
+    assert(project(d, mut writer, log, 3) == full)
+    verify(d, 9)
+    let head = store.snapshot(writer)
+    let (branch, ticket) = result.unwrap(store.fork(mut writer, "other", head))
+    result.unwrap(store.durable(mut writer, ticket))
+    let other = result.unwrap(capture(mut writer, branch, log, 18446744073709551615))
+    let Error(DifferentSource) = advance(d, take other, l) else {
+        fail("accepted a different branch")
+    }
+    assert(result.unwrap(catalog(d, l)) == full)
+    drop(take head)
+    result.unwrap(store.close(take writer))
+    result.unwrap(std.dir.remove_all(root, path))
+    Ok(())
+}
+
+@test
+fn retention_and_limits(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+    let (path, _, d, take db, log) = fixture(root, c, r, tasks)
+    let mut writer = take db
+    add(mut writer, log, 0, 9)
+    let initial = project(d, mut writer, log, 2)
+    assert(initial.through == None && initial.next == 2)
+    let mut l = limits()
+    l.parts = 1
+    let Error(Limit) = advance(d, current(mut writer, log), l) else {
+        fail("exceeded part count")
+    }
+    l = limits()
+    l.part_bytes = initial.parts[0].size
+    let Error(Limit) = advance(d, current(mut writer, log), l) else {
+        fail("exceeded part data")
+    }
+    l = limits()
+    l.catalog_bytes = list.len(result.unwrap(frame(initial, l)))
+    let Error(Limit) = advance(d, current(mut writer, log), l) else {
+        fail("exceeded catalog data")
+    }
+    assert(result.unwrap(catalog(d, limits())) == initial)
+    assert(result.unwrap(collect(d, limits())) == 1)
+    let trimmed = store.run_scoped(
+        mut writer,
+        None,
+        scoped fn(mut tx) -> Result[(), store.Error] {
+            store.trim_before(mut tx, log, store.LogSeq(n: 4))
+        },
+    )
+    let Ok(Committed(store.Done(ticket: take ticket, ..))) = take trimmed else {
+        fail("retention did not commit")
+    }
+    result.unwrap(store.durable(mut writer, ticket))
+    let Error(Gap(2, 4)) = advance(d, current(mut writer, log), limits()) else {
+        fail("bridged a retention gap")
+    }
+    assert(result.unwrap(catalog(d, limits())) == initial)
+    verify(d, 2)
+    result.unwrap(store.close(take writer))
+    result.unwrap(std.dir.remove_all(root, path))
+    Ok(())
+}
+
+@test
+fn rewrite_and_pin(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+    let (path, _, d, take db, log) = fixture(root, c, r, tasks)
+    let mut writer = take db
+    add(mut writer, log, 0, 11)
+    for i in 1u64 .. 7 {
+        let part = project(d, mut writer, log, 2)
+        assert(part.next == order.min(i * 2, 11))
+    }
+    let l = limits()
+    let mut old = result.unwrap(pin(d, l))
+    let before = clone(pinned(old))
+    let Error(DifferentSchema) = compact(d, std.codec.of_u64(), 2, 8, l) else {
+        fail("accepted an unrelated codec")
+    }
+    for (first, next) in [(0u64, 0u64), (8u64, 2u64), (0u64, 12u64), (1u64, 8u64), (2u64, 9u64)] {
+        let Error(InvalidRange) = compact(d, codec(), first, next, l) else {
+            fail("accepted an unaligned rewrite")
+        }
+    }
+    let held = result.unwrap(lock(d))
+    let Error(Busy) = compact(d, codec(), 2, 8, l) else {
+        fail("overlapping rewrite")
+    }
+    let Error(Busy) = advance(d, current(mut writer, log), l) else {
+        fail("overlapping append")
+    }
+    let Error(Busy) = collect(d, l) else {
+        fail("cleanup raced a publisher")
+    }
+    drop(take held)
+    let after = result.unwrap(compact(d, codec(), 2, 8, l))
+    assert(list.len(after.parts) == 4 && after.next == 11 && after.through == before.through)
+    assert(after.parts[0] == before.parts[0] && after.parts[2] == before.parts[4])
+    assert(after.parts[1].first == 2 && after.parts[1].next == 8)
+    assert(result.unwrap(compact(d, codec(), 2, 8, l)) == after)
+    result.unwrap(std.file.write(d, "part-foreign.parquet", b"unrelated"))
+    assert(result.unwrap(collect(d, l)) == 3)
+    assert(result.unwrap(collect(d, l)) == 0)
+    let mut unrelated: Bytes = list.new()
+    result.unwrap(std.file.read(d, mut unrelated, "part-foreign.parquet"))
+    assert(unrelated == b"unrelated")
+    check_rows(mut old, 11)
+    drop(take old)
+    verify(d, 11)
+    add(mut writer, log, 11, 13)
+    assert(project(d, mut writer, log, 2).next == 13)
+    verify(d, 13)
+    result.unwrap(store.close(take writer))
+    result.unwrap(std.dir.remove_all(root, path))
+    Ok(())
+}
+
+@test
+fn follower_cuts(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+    let (path, source, d, take db, log) = fixture(root, c, r, tasks)
+    let mut writer = take db
+    add(mut writer, log, 0, 3)
+    let branch = store.main_branch(writer)
+    let plan = result.unwrap(store.follower_plan(Directory, opening()))
+    let budget = option.unwrap(store.service_bytes([clone(plan)]))
+    let service = result.unwrap(store.follower_service(tasks, budget))
+    let owner = result.unwrap(store.follower_owner(service))
+    let slot = result.unwrap(store.follower_slot(owner, plan))
+    let mut ids = store.followers()
+    let mut follower = result
+        .unwrap(store.follower(
+        mut ids,
+        take slot,
+        store.log_authority(source),
+        c,
+        Some(branch.store),
+    ))
+    let version = result.unwrap(store.applied(follower, branch)).version
+    let before = result.unwrap(capture_follower(follower, branch, log, 1048576))
+    add(mut writer, log, 3, 5)
+    let after = result.unwrap(store.catch_up(mut follower, 18446744073709551615))
+    assert(after.version > version)
+    let old = result.unwrap(advance(d, take before, limits()))
+    assert(old.next == 3 && old.through == Some(version))
+    verify(d, 3)
+    let newer = result.unwrap(capture_follower(follower, branch, log, 1048576))
+    let latest = result.unwrap(advance(d, take newer, limits()))
+    assert(latest.next == 5 && latest.through == Some(after.version))
+    verify(d, 5)
+    drop(take follower)
+    drop(take owner)
+    result.unwrap(store.close_follower_service(take service))
+    assert(project(d, mut writer, log, 2) == latest)
+    result.unwrap(store.close(take writer))
+    result.unwrap(std.dir.remove_all(root, path))
+    Ok(())
+}
+
+@test
+fn integrity(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+    let (path, _, d, take db, log) = fixture(root, c, r, tasks)
+    let mut writer = take db
+    add(mut writer, log, 0, 6)
+    let _ = project(d, mut writer, log, 3)
+    let good = project(d, mut writer, log, 3)
+    let l = limits()
+    let raw = result.unwrap(frame(good, l))
+    for n in 0u64 .. list.len(raw) {
+        let Error(BadCatalog) = decode(list.slice(raw, 0, n), l) else {
+            fail("accepted a truncated catalog")
+        }
+    }
+    let mut damaged = clone(raw)
+    for n in 0u64 .. list.len(raw) {
+        damaged[n] = raw[n] ^ 1
+        let Error(BadCatalog) = decode(damaged, l) else {
+            fail("accepted a damaged catalog")
+        }
+        damaged[n] = raw[n]
+    }
+    let mut discontinuous = clone(good)
+    discontinuous.parts[1].first -= 1
+    let Error(BadCatalog) = validate(discontinuous, l) else {
+        fail("overlap escaped validation")
+    }
+    result.unwrap(std.file.replace(d, MANIFEST, list.slice(raw, 1, list.len(raw))))
+    let Error(BadCatalog) = collect(d, l) else {
+        fail("cleanup used an untrusted catalog")
+    }
+    let Error(BadCatalog) = advance(d, current(mut writer, log), l) else {
+        fail("reset an unreadable catalog")
+    }
+    result.unwrap(std.file.replace(d, MANIFEST, raw))
+    let mut a = result.unwrap(pin(d, l))
+    let mut piece = result.unwrap(read_part(mut a, 0))
+    let file = name(good.parts[0])
+    piece[4] = piece[4] ^ 1
+    result.unwrap(std.file.replace(d, file, piece))
+    let mut bad = result.unwrap(pin(d, l))
+    let Error(BadPart(0)) = read_part(mut bad, 0) else {
+        fail("read an altered part")
+    }
+    let Error(BadPart(0)) = compact(d, codec(), 0, 6, l) else {
+        fail("published a rewrite over damaged data")
+    }
+    assert(result.unwrap(catalog(d, l)) == good)
+    result.unwrap(std.file.remove(d, file))
+    let Error(BadPart(0)) = pin(d, l) else {
+        fail("opened a missing part")
+    }
+    check_rows(mut a, 6)
+    drop(take a)
+    drop(take bad)
+    result.unwrap(store.close(take writer))
+    result.unwrap(std.dir.remove_all(root, path))
+    Ok(())
+}
+
+type Disk {
+    d: Dir,
+    server: Task[std.sim.fs.Fs],
+    gate: Sender[std.sim.fs.ServeGate],
+}
+
+fn serve(
+    take image: std.sim.fs.Fs,
+    c: Clock,
+    take port: Served[DirOp],
+    take commands: Receiver[std.sim.fs.ServeGate],
+) -> std.sim.fs.Fs waits {
+    let mut fs = take image
+    let (
+        tap,
+        hits,
+    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(1)
+    let counter = latest
+        .new(arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
+    let mut plan = std.sim.world.plan(42)
+    std.sim.fs.serve_tapped_gated(
+        mut fs,
+        mut plan,
+        c,
+        take port,
+        take tap,
+        take commands,
+        latest.handle(counter),
+    )
+    assert(std.sim.fs.receipts_dropped(fs) == 0)
+    drop(take hits)
+    take fs
+}
+
+fn mount(tasks: Tasks, c: Clock, take fs: std.sim.fs.Fs) -> Disk {
+    let (d, port) = provide.dir(bytes 262144)
+    let (
+        gate,
+        commands,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(1)
+    let server = task.spawn(tasks, bytes 16777216, take fs, c, take port, take commands, serve)
+    Disk(d, server: take server, gate: take gate)
+}
+
+fn unmount(take disk: Disk) -> std.sim.fs.Fs waits {
+    let Disk(d, gate: take gate, server: take server) = take disk
+    result.unwrap(channel.send(gate, Unmount))
+    let Error(Closed) = host.stat(d, MANIFEST) else {
+        fail("mount survived unmount")
+    }
+    result.unwrap(task.join(take server))
+}
+
+fn crash(fs: std.sim.fs.Fs, keep: bool) -> std.sim.fs.Fs {
+    let mut image = clone(fs)
+    let draws: List[u64] = if keep {
+        [0xffffffffffffffffu64, 0x8000000000000000u64]
+    } else {
+        [0u64]
+    }
+    let mut plan = std.sim.world.plan_from(
+        std.sim.world.Script(tail: None, streams: [take draws]),
+        0,
+    )
+    std.sim.fs.crash(mut image, mut plan)
+    for edit in std.sim.fs.name_changes(image) {
+        assert(edit.kept == keep)
+    }
+    take image
+}
+
+fn attempt(
+    d: Dir,
+    rewrite: bool,
+    mut db: store.Db,
+    log: store.Log[Event],
+) -> Result[Catalog, Fault] waits {
+    if rewrite {
+        compact(d, codec(), 0, 4, limits())
+    } else {
+        advance(d, current(mut db, log), limits())
+    }
+}
+
+fn interrupt_recovery(
+    tasks: Tasks,
+    c: Clock,
+    take image: std.sim.fs.Fs,
+    before: Catalog,
+    after: Catalog,
+) waits {
+    let retry = mount(tasks, c, take image)
+    let (fired, hit): (Sender[bool], Receiver[bool]) = channel.new(1)
+    result
+        .unwrap(channel.send(
+        retry.gate,
+        ArmStop(after: 2, scope: BarriersAndRenames, fired: take fired),
+    ))
+    let Error(CatalogWrite(failure)) = collect(retry.d, limits()) else {
+        fail("cleanup skipped recovery of an uncertain catalog")
+    }
+    let Unsynced(Closed) = failure.primary else {
+        fail("second crash did not interrupt the replacement barrier")
+    }
+    let stopped = unmount(take retry)
+    let Ok(true) = channel.try_receive(hit) else {
+        fail("missing stop")
+    }
+    for keep in [false, true] {
+        let restored = mount(tasks, c, crash(stopped, keep))
+        let Error(Unsettled) = catalog(restored.d, limits()) else {
+            fail("recovery advanced before its directory sync")
+        }
+        for part in before.parts {
+            assert(result.is_ok(std.dir.stat(restored.d, name(part))))
+        }
+        let _ = result.unwrap(collect(restored.d, limits()))
+        assert(result.unwrap(catalog(restored.d, limits())) == after)
+        verify(restored.d, after.next)
+        drop(unmount(take restored))
+    }
+}
+
+@test
+fn publication_power_cuts(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+    let (path, _, _, take db, log) = fixture(root, c, r, tasks)
+    let mut writer = take db
+    add(mut writer, log, 0, 4)
+    let prepared = mount(tasks, c, std.sim.fs.new())
+    let _ = project(prepared.d, mut writer, log, 2)
+    let base = project(prepared.d, mut writer, log, 2)
+    let disk = unmount(take prepared)
+    add(mut writer, log, 4, 7)
+    for rewrite in [false, true] {
+        let normal = mount(tasks, c, clone(disk))
+        let expected = result.unwrap(attempt(normal.d, rewrite, mut writer, log))
+        let committed = unmount(take normal)
+        let acked = mount(tasks, c, crash(committed, false))
+        assert(result.unwrap(catalog(acked.d, limits())) == expected)
+        verify(acked.d, expected.next)
+        drop(unmount(take acked))
+        for site in 0u64 .. 8 {
+            let trial = mount(tasks, c, clone(disk))
+            let (fired, hit): (Sender[bool], Receiver[bool]) = channel.new(1)
+            result
+                .unwrap(channel.send(
+                trial.gate,
+                ArmStop(after: site, scope: BarriersAndRenames, fired: take fired),
+            ))
+            let failure = attempt(trial.d, rewrite, mut writer, log)
+            if site == 3 {
+                let Error(Io(Closed)) = failure else {
+                    fail("marker barrier did not fail")
+                }
+            } else if site < 3 {
+                let Error(PartWrite(detail)) = failure else {
+                    fail("part write failure lost its phase")
+                }
+                assert((detail.effect == Committed) == (site == 2))
+            } else if site == 7 {
+                let Error(Finalize(Closed)) = failure else {
+                    fail("marker cleanup failure lost its phase")
+                }
+            } else {
+                let Error(CatalogWrite(detail)) = failure else {
+                    fail("catalog write failure lost its phase")
+                }
+                assert((detail.effect == Committed) == (site == 6))
+            }
+            let stopped = unmount(take trial)
+            let Ok(true) = channel.try_receive(hit) else {
+                fail("stop missed the requested barrier")
+            }
+            let at = option.unwrap(std.sim.fs.stopped_at(stopped))
+            assert(at.index == site)
+            if site == 5 {
+                assert(at.path == "/catalog")
+            }
+            if site == 6 {
+                interrupt_recovery(tasks, c, crash(stopped, true), base, expected)
+            }
+            for keep in [false, true] {
+                let restored = mount(tasks, c, crash(stopped, keep))
+                let unsettled = (site == 3 && keep)
+                    || (site >= 4 && site < 7)
+                    || (site == 7 && !keep)
+                if unsettled {
+                    let Error(Unsettled) = pin(restored.d, limits()) else {
+                        fail("a reader saw a watermark before recovery")
+                    }
+                }
+                let pre = result.unwrap(recover(restored.d, limits()))
+                if (site == 6 && keep) || site == 7 {
+                    assert(pre == expected)
+                } else {
+                    assert(pre == base)
+                }
+                verify(restored.d, pre.next)
+                let actual = result.unwrap(attempt(restored.d, rewrite, mut writer, log))
+                assert(actual == expected)
+                assert(result.unwrap(attempt(restored.d, rewrite, mut writer, log)) == actual)
+                let _ = result.unwrap(collect(restored.d, limits()))
+                assert(result.unwrap(collect(restored.d, limits())) == 0)
+                let mut entries: List[std.dir.Entry] = list.new()
+                result.unwrap(std.dir.list(restored.d, mut entries, None))
+                assert(list.len(entries) == list.len(actual.parts) + 2)
+                verify(restored.d, actual.next)
+                drop(unmount(take restored))
+            }
+        }
+    }
+    result.unwrap(store.close(take writer))
+    result.unwrap(std.dir.remove_all(root, path))
+    Ok(())
+}
