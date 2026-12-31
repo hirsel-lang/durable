@@ -40,7 +40,7 @@ pub fn page(
     take directory: String,
     take running: List[Bytes],
     after: Option[Bytes],
-) -> Result[Page, places.Refused] waits {
+) -> Result[Page, places.Refused] {
     let Some(class) = map.get(grant.classes, directory) else {
         return Error(Denied)
     }

@@ -10,7 +10,7 @@ fn enable_former_tally(mut tx: store.Tx, h: Local) -> Result[(), store.Error] {
     store.put(mut tx, h.business, b"adopt", 1u64)
 }
 
-fn tally_enable_former(w: faults.World, tasks: Tasks, dir: Dir) waits {
+fn tally_enable_former(w: faults.World, tasks: Tasks, dir: Dir) {
     let mut db = result.unwrap(store.open(tasks, dir, w.clock, w.random, faults.settings()))
     let h = result.unwrap(store.bind_declaration(mut db, Open, local_schema))
     let done = store.run(mut db, None, h, enable_former_tally)
@@ -18,7 +18,7 @@ fn tally_enable_former(w: faults.World, tasks: Tasks, dir: Dir) waits {
     result.unwrap(store.close(take db))
 }
 
-fn tally_now(w: faults.World, tasks: Tasks, dir: Dir) -> Option[u64] waits {
+fn tally_now(w: faults.World, tasks: Tasks, dir: Dir) -> Option[u64] {
     let mut db = result.unwrap(store.open(tasks, dir, w.clock, w.random, faults.settings()))
     let h = result.unwrap(store.bind_declaration(mut db, Open, local_schema))
     let total = tally_total(db, h)
@@ -35,7 +35,7 @@ fn upgraded_receiver(
     tasks: Tasks,
     n: Net,
     trace_sink: Telemetry,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let w = faults.World(clock: c, random: r, net: n, telemetry: trace_sink)
     let (auth_time, take hand) = provide.clock(0, 1500000)
     let valid = verifier(auth_time)
@@ -50,7 +50,7 @@ fn upgraded_receiver(
         r,
         tasks,
         n,
-        jwtbind.public_grant(valid),
+        runner.jwtbind.public_grant(valid),
         trace_sink,
         code.describe(tally_place),
         code.describe(local_schema),
@@ -69,7 +69,7 @@ fn upgraded_receiver(
         r,
         tasks,
         n,
-        jwtbind.public_grant(valid),
+        runner.jwtbind.public_grant(valid),
         trace_sink,
         code.describe(tally_place),
         code.describe(local_schema),
@@ -93,7 +93,7 @@ fn upgraded_receiver(
         r,
         tasks,
         n,
-        jwtbind.public_grant(valid),
+        runner.jwtbind.public_grant(valid),
         trace_sink,
         code.describe(tally_place),
         code.describe(local_schema),

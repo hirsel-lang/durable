@@ -46,7 +46,7 @@ pub fn config[G: send, H: shareable + inert + send, S: send](
     place: StaticFn[fn(mut runner.Registry[G, H]) -> Result[(), runner.RegisterError]],
     schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
     wire: StaticFn[
-        fn(G, Bytes) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal] waits,
+        fn(G, Bytes) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal],
     ],
     take grants: runner.Grants[G, H, S],
     take entries: runner.triggers.Entries,
@@ -93,7 +93,7 @@ pub fn connect[G: send, H: shareable + inert + send](
     address: Addr,
     who: Bytes,
     place: StaticFn[fn(mut runner.Registry[G, H]) -> Result[(), runner.RegisterError]],
-) -> runner.client.Client waits {
+) -> runner.client.Client {
     result
         .unwrap(runner.client.client_at(
         w.tasks,
@@ -116,7 +116,7 @@ pub fn call[A: codec, R: codec](
     mut c: runner.client.Client,
     e: runner.client.Callee[A, R],
     take a: A,
-) -> (R, u64) waits {
+) -> (R, u64) {
     match runner.client.call(mut c, e, take a, CALL_MS) {
         Ok(runner.client.Replied(answer: Returned(take answer), version)) => (take answer, version),
         Ok(runner.client.Replied(answer: Failed(take why), ..)) => match why {
@@ -166,7 +166,7 @@ pub fn call[A: codec, R: codec](
 }
 
 /// The number after `name: ` in a `/proc` file.
-pub fn field(w: World, file: String, name: String) -> u64 waits {
+pub fn field(w: World, file: String, name: String) -> u64 {
     let mut text = string.new()
     result.unwrap(std.file.read_string(w.proc, mut text, file))
     let mut at = 0u64
@@ -186,7 +186,7 @@ pub fn field(w: World, file: String, name: String) -> u64 waits {
 }
 
 /// Bytes of the files below `d`.
-pub fn stored_bytes(d: Dir) -> u64 waits {
+pub fn stored_bytes(d: Dir) -> u64 {
     let mut walk = std.dir.walk(d, None)
     let mut total = 0u64
     while let Some(entry) = result.unwrap(std.dir.next(mut walk)) {
@@ -197,7 +197,7 @@ pub fn stored_bytes(d: Dir) -> u64 waits {
     total
 }
 
-pub fn counters(w: World, out: Stdout, label: String) -> Result[(), WriteError] waits {
+pub fn counters(w: World, out: Stdout, label: String) -> Result[(), WriteError] {
     let wrote = field(w, "io", "write_bytes: ")
     let read = field(w, "io", "read_bytes: ")
     let asked = field(w, "io", "rchar: ")
@@ -217,7 +217,7 @@ pub fn finish(
     first: String,
     second: String,
     own: List[String],
-) -> Result[(), WriteError] waits {
+) -> Result[(), WriteError] {
     let mut json = string.from(
         "hirsel-perf {\"helpers\":[\"workloads\"],\"cache_hit\":false,\"prior_ops\":0",
     )

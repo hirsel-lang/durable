@@ -29,19 +29,23 @@ fn digit_handler(mut tx: store.Tx, h: Local, n: u64) -> Result[u64, command.Fail
 
 fn job_worker(
     _g: (),
+    _reader: store.Reader,
+    _snapshot: store.Snapshot,
     _ctx: runner.TriggerContext,
     _caller: runner.Caller,
     take _job: command.Job,
-) -> Result[(), Capacity] waits {
+) -> Result[(), Capacity] {
     Ok(())
 }
 
 fn other_worker(
     _g: (),
+    _reader: store.Reader,
+    _snapshot: store.Snapshot,
     _ctx: runner.TriggerContext,
     _caller: runner.Caller,
     take _job: command.Job,
-) -> Result[(), Capacity] waits {
+) -> Result[(), Capacity] {
     Ok(())
 }
 
@@ -104,7 +108,7 @@ fn queue_change(mut tx: store.Tx, h: Local) -> Result[command.Ticket, command.Er
     command.send(mut tx, local_sender(h), 7u64)
 }
 
-fn usage(db: store.Db, h: Local) -> command.Usage waits {
+fn usage(db: store.Db, h: Local) -> command.Usage {
     let got = result
         .unwrap(store.look(
         result.unwrap(store.reader(db)),
@@ -368,7 +372,7 @@ fn restored_writer(
     r: Random,
     tasks: Tasks,
     run: runner.triggers.Id,
-) -> Result[(), store.Error] waits {
+) -> Result[(), store.Error] {
     let capture = directory(root)
     let branch = directory(root)
     let _ = result
@@ -407,7 +411,7 @@ fn restored_writer(
 }
 
 @test
-fn ordered_commands(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Error] waits {
+fn ordered_commands(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Error] {
     let dir = directory(root)
     let mut db = store.open(tasks, dir, c, r, faults.settings())?
     let h = store.bind_declaration(mut db, Migrate, local_schema)?

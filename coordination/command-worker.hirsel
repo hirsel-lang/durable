@@ -201,7 +201,14 @@ pub fn register[G: send, H: shareable + inert + send](
     mut reg: runner.Registry[G, H],
     select: fn(H) -> Tables,
     worker: StaticFn[
-        fn(G, runner.TriggerContext, runner.Caller, take Job) -> Result[(), Capacity] waits,
+        fn(
+            G,
+            store.Reader,
+            store.Snapshot,
+            runner.TriggerContext,
+            runner.Caller,
+            take Job,
+        ) -> Result[(), Capacity],
     ],
     target: fn() -> Target,
     fold: StaticFn[fn(mut store.Tx, H, Completion) -> Result[Applied, store.Error]],
@@ -222,7 +229,7 @@ fn exchange(
     name: String,
     key: Bytes,
     decode_bytes: u64,
-) -> Answer waits {
+) -> Answer {
     let to = effect.place.PlaceRef(
         place: clone(req.route.stream.destination),
         operation: string.from(name),
@@ -263,10 +270,10 @@ fn exchange(
 
 fn deliver(
     context: runner.TriggerContext,
-    exchange_with: scoped fn(Request, bool, Bytes) -> Answer waits,
+    exchange_with: scoped fn(Request, bool, Bytes) -> Answer,
     req: Request,
     lookup: bool,
-) -> Result[Answer, Error] waits {
+) -> Result[Answer, Error] {
     if lookup {
         let attempt = runner.trigger_attempt(context)
         let identity = (runner.triggers.run_id(attempt), runner.triggers.number(attempt))
@@ -288,10 +295,10 @@ fn deliver(
 
 fn drive_with[H](
     context: runner.TriggerContext,
-    exchange_with: scoped fn(Request, bool, Bytes) -> Answer waits,
+    exchange_with: scoped fn(Request, bool, Bytes) -> Answer,
     job: Job,
     fold: StaticFn[fn(mut store.Tx, H, Completion) -> Result[Applied, store.Error]],
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     let args: std.codec.Codec[Action] = std.codec.of()
     let result: std.codec.Codec[Dispatch] = std.codec.of()
     let key = runner.attempt_key(fold, args, result) ?=> |_| Invalid
@@ -330,10 +337,10 @@ pub fn drive[H](
     job: Job,
     fold: StaticFn[fn(mut store.Tx, H, Completion) -> Result[Applied, store.Error]],
     decode_bytes: u64,
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     drive_with(
         context,
-        scoped fn(req: Request, lookup: bool, key: Bytes) -> Answer waits {
+        scoped fn(req: Request, lookup: bool, key: Bytes) -> Answer {
             if lookup {
                 return exchange(routes, req, req.route.lookup, key, decode_bytes)
             }

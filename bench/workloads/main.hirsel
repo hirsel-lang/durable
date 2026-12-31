@@ -15,7 +15,7 @@ pub fn main(
     input: Stdin,
     out: Stdout,
     err: Stderr,
-) -> Result[(), WriteError] waits {
+) -> Result[(), WriteError] {
     let began = host.mono_ns(clock)
     let phase = option.unwrap(args.get(argv, 1))
     let case = option.unwrap(args.get(argv, 2))

@@ -1,4 +1,4 @@
-fn directory(root: Dir) -> Dir waits {
+fn directory(root: Dir) -> Dir {
     let mut name = string.with_capacity(64)
     string.push(mut name, "coordination-")
     result.unwrap(host.mkdtemp(root, mut name))
@@ -14,7 +14,7 @@ fn write(
     table: store.Table[Bytes, u64],
     key: Bytes,
     value: Option[u64],
-) -> u64 waits {
+) -> u64 {
     let data: (store.Table[Bytes, u64], Bytes, Option[u64]) = (clone(table), clone(key), value)
     let edit = store.run(
         mut db,
@@ -46,7 +46,7 @@ fn derived(
     sources: List[Upstream],
     followers: store.FollowerOwner,
     c: Clock,
-) -> Result[List[rollup.Source[u64]], store.Error] waits {
+) -> Result[List[rollup.Source[u64]], store.Error] {
     let mut d = store.declare(db, mode)?
     let tables: rollup.Tables[u64] = rollup.declare_tables(mut d, "image")?
     let mut ids = store.followers()
@@ -83,7 +83,7 @@ fn derived(
 
 // Tends until `name` takes a projector quantum, or nothing is owed (its step
 // would be Idle).
-fn step(mut db: store.Db, name: String) -> store.Stepped waits {
+fn step(mut db: store.Db, name: String) -> store.Stepped {
     loop {
         let debt = result
             .unwrap(store.tend(mut db, store.Limits(rows: 1, byte_limit: 4096, postings: 4096)))
@@ -100,7 +100,7 @@ fn step(mut db: store.Db, name: String) -> store.Stepped waits {
     }
 }
 
-fn idle(mut db: store.Db, c: Clock, name: String, h: rollup.Source[u64], target: u64) waits {
+fn idle(mut db: store.Db, c: Clock, name: String, h: rollup.Source[u64], target: u64) {
     loop {
         if let Idle = step(mut db, name) {
             let seen = result
@@ -126,7 +126,7 @@ fn idle(mut db: store.Db, c: Clock, name: String, h: rollup.Source[u64], target:
     }
 }
 
-fn published(db: store.Db, h: rollup.Source[u64]) -> Option[u64] waits {
+fn published(db: store.Db, h: rollup.Source[u64]) -> Option[u64] {
     let seen = result
         .unwrap(store.look(
         result.unwrap(store.reader(db)),
@@ -159,7 +159,7 @@ fn publish_both(
     h: List[rollup.Source[u64]],
     left: u64,
     right: u64,
-) waits {
+) {
     let mut split = false
     loop {
         let debt = result
@@ -184,7 +184,7 @@ fn publish_both(
     faults.require(split, "no read saw one source published and the other not")
 }
 
-fn read(db: store.Db, handles: List[rollup.Source[u64]]) -> rollup.Read[u64] waits {
+fn read(db: store.Db, handles: List[rollup.Source[u64]]) -> rollup.Read[u64] {
     let observed = result
         .unwrap(store.look(
         result.unwrap(store.reader(db)),
@@ -208,7 +208,7 @@ type Direct {
     held: Option[u64]
 }
 
-fn snapshot(db: store.Db, table: store.Table[Bytes, u64]) -> Direct waits {
+fn snapshot(db: store.Db, table: store.Table[Bytes, u64]) -> Direct {
     let s = store.snapshot(db)
     let r = result.unwrap(store.reader(db))
     Direct(
@@ -245,7 +245,7 @@ fn check_image(image: rollup.Image[u64], direct: Direct) {
     )
 }
 
-fn compare(db: store.Db, h: List[rollup.Source[u64]], a: Direct, b: Direct) waits {
+fn compare(db: store.Db, h: List[rollup.Source[u64]], a: Direct, b: Direct) {
     let Ready(images) = read(db, h) else {
         fail("source missing after catch-up")
     }
@@ -257,7 +257,7 @@ fn compare(db: store.Db, h: List[rollup.Source[u64]], a: Direct, b: Direct) wait
 /// bug: a rebuilt or partially merged follower image leaks old positions, resurrects a deletion or sums the same row twice.
 /// oracle: direct writer reads at each named position in the two-source vector.
 @test
-fn derived_reads(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Error] waits {
+fn derived_reads(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Error] {
     let left = directory(root)
     let right = directory(root)
     let destination = directory(root)

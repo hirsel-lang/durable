@@ -18,7 +18,7 @@ fn peers(peer: Bytes) -> List[runner.CutChannel] {
     take channels
 }
 
-fn open_ledger(take db: store.Db, c: Clock, h: CutSink) -> runner.CutMember waits {
+fn open_ledger(take db: store.Db, c: Clock, h: CutSink) -> runner.CutMember {
     result
         .unwrap(runner.cut_member_open(
         b"ledger",
@@ -31,7 +31,7 @@ fn open_ledger(take db: store.Db, c: Clock, h: CutSink) -> runner.CutMember wait
     ))
 }
 
-fn cut_memory(c: Clock, r: Random) -> store.Db waits {
+fn cut_memory(c: Clock, r: Random) -> store.Db {
     result
         .unwrap(store.memory(
         c,
@@ -40,7 +40,7 @@ fn cut_memory(c: Clock, r: Random) -> store.Db waits {
     ))
 }
 
-fn source_member(c: Clock, r: Random) -> runner.CutMember waits {
+fn source_member(c: Clock, r: Random) -> runner.CutMember {
     let mut db = cut_memory(c, r)
     let tables = result
         .unwrap(store.bind_declaration(mut db, Migrate, runner.declare_cut_member_tables))
@@ -56,7 +56,7 @@ fn source_member(c: Clock, r: Random) -> runner.CutMember waits {
     ))
 }
 
-fn enable_ledger(mut db: store.Db, h: CutSink, source: runner.CutMember) -> command.Route waits {
+fn enable_ledger(mut db: store.Db, h: CutSink, source: runner.CutMember) -> command.Route {
     let mut route = tally_route(store.identity(db))
     route.writer = store.identity(source.db)
     let done = store.run_scoped(
@@ -70,7 +70,7 @@ fn enable_ledger(mut db: store.Db, h: CutSink, source: runner.CutMember) -> comm
     take route
 }
 
-fn no_marker(_to: Bytes, take _marker: runner.CutMarker) waits {
+fn no_marker(_to: Bytes, take _marker: runner.CutMarker) {
     fail("duplicate cut propagation")
 }
 
@@ -78,7 +78,7 @@ fn ledger_receive(
     mut ledger: runner.CutMember,
     h: CutSink,
     take frame: cut.Frame,
-) -> Result[Option[cut.Frame], places.CallError] waits {
+) -> Result[Option[cut.Frame], places.CallError] {
     cut.serve(
         mut ledger,
         store.Caller(issuer: 9, subject: b"checkout"),
@@ -123,7 +123,7 @@ fn cut_data(frame: cut.Frame) -> runner.Epoched[Bytes] {
     result.unwrap(runner.epoched_decode_wire(bytes_in))
 }
 
-fn cut_apply(mut ledger: runner.CutMember, h: CutSink, frame: cut.Frame) -> cut.Message waits {
+fn cut_apply(mut ledger: runner.CutMember, h: CutSink, frame: cut.Frame) -> cut.Message {
     let answer = option.unwrap(result.unwrap(ledger_receive(mut ledger, h, clone(frame))))
     result.unwrap(std.codec.decode(std.codec.of(), cut_data(answer).body))
 }
@@ -132,12 +132,12 @@ fn cut_digit(route: command.Route, number: u64) -> cut.Message {
     Command(tally_request(route, command.pin(tally_binding()), number, number), false)
 }
 
-fn send_ledger(source: runner.CutMember, msg: cut.Message) -> cut.Frame waits {
+fn send_ledger(source: runner.CutMember, msg: cut.Message) -> cut.Frame {
     result.unwrap(cut.send(source, b"ledger", msg))
 }
 
 @test
-fn multicut_power_loss(c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Error] waits {
+fn multicut_power_loss(c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Error] {
     let source = source_member(c, r)
     let (dir, disk) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 262144, bytes 33554432)
     let mut db = store.open(tasks, dir, c, r, faults.settings())?
@@ -153,7 +153,7 @@ fn multicut_power_loss(c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Er
     let SlotPending = runner.cut_slot_answer(
         mut ledger,
         SlotCut(clone(req)),
-        scoped fn(to: Bytes, take m: runner.CutMarker) -> () waits {
+        scoped fn(to: Bytes, take m: runner.CutMarker) -> () {
             assert(to == b"checkout")
             list.push(mut marks, take m)
         },
@@ -206,7 +206,7 @@ fn wave_id(
     key: Bytes,
     at: places.ForkAt,
     _mode: places.CutMode,
-) -> Result[places.CutId, places.ForkRefused] waits {
+) -> Result[places.CutId, places.ForkRefused] {
     let Version(v) = at else {
         return Error(Unsupported)
     }
@@ -227,7 +227,7 @@ fn wave_id(
     ))
 }
 
-fn stage_wave(mut db: store.Db, producer: Producer, version: u64) -> delivery.Row waits {
+fn stage_wave(mut db: store.Db, producer: Producer, version: u64) -> delivery.Row {
     let staged = store.run_scoped(
         mut db,
         None,
@@ -264,7 +264,7 @@ fn wave_reply(
     mut source: runner.CutMember,
     msg: cut.Message,
     take frame: cut.Frame,
-) -> cut.Message waits {
+) -> cut.Message {
     let (reply, answers): (Sender[cut.Message], Receiver[cut.Message]) = channel.new(1)
     let call = cut.Call(to: b"ledger", message: clone(msg), reply: take reply)
     let _ = result.unwrap(cut.complete(mut source, call, take frame, no_marker))
@@ -276,7 +276,7 @@ fn source_schema(mut d: store.Declare) -> Result[(Producer, runner.CutMemberTabl
 }
 
 @test
-fn multicut_conservation(c: Clock, r: Random) -> Result[(), store.Error] waits {
+fn multicut_conservation(c: Clock, r: Random) -> Result[(), store.Error] {
     let mut owner = cut_memory(c, r)
     let _ = store.bind_declaration(mut owner, Migrate, runner.declare_cut_owner_tables)?
     let mut writer = cut_memory(c, r)
@@ -318,7 +318,7 @@ fn multicut_conservation(c: Clock, r: Random) -> Result[(), store.Error] waits {
             5000,
             scoped fn(
                 op: runner.CutMemberOp,
-            ) -> Result[runner.CutSlotAnswer, places.CallError] waits {
+            ) -> Result[runner.CutSlotAnswer, places.CallError] {
                 let CutMemberCall(key, req, _) = view op else {
                     fail("unexpected abandonment")
                 }
@@ -326,7 +326,7 @@ fn multicut_conservation(c: Clock, r: Random) -> Result[(), store.Error] waits {
                     return Ok(runner.cut_slot_answer(
                         mut ledger,
                         SlotCut(clone(req)),
-                        scoped fn(to: Bytes, take m: runner.CutMarker) -> () waits {
+                        scoped fn(to: Bytes, take m: runner.CutMarker) -> () {
                             assert(to == b"checkout" && m.from == b"ledger")
                             to_source = Some(take m)
                         },
@@ -335,7 +335,7 @@ fn multicut_conservation(c: Clock, r: Random) -> Result[(), store.Error] waits {
                 let SlotPending = runner.cut_slot_answer(
                     mut source,
                     SlotCut(clone(req)),
-                    scoped fn(to: Bytes, take m: runner.CutMarker) -> () waits {
+                    scoped fn(to: Bytes, take m: runner.CutMarker) -> () {
                         assert(to == b"ledger" && m.from == b"checkout")
                         to_ledger = Some(take m)
                     },
@@ -359,7 +359,7 @@ fn multicut_conservation(c: Clock, r: Random) -> Result[(), store.Error] waits {
                     scoped fn(
                         mut _db: store.Db,
                         _msg: cut.Message,
-                    ) -> Result[(), store.Error] waits {
+                    ) -> Result[(), store.Error] {
                         fail("marker reached business logic")
                     },
                 )? else {

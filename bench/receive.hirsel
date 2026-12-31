@@ -182,7 +182,7 @@ type Hosted[G: send, H: shareable + inert + send, S: send, A: shareable + send]:
 
 fn host_place[G: send, H: shareable + inert + send, S: send, A: shareable + send](
     take job: Hosted[G, H, S, A],
-) -> Result[runner.Ended, runner.StartError] waits {
+) -> Result[runner.Ended, runner.StartError] {
     let Hosted(
         config: take config,
         stop: take stop,
@@ -200,7 +200,7 @@ type Server {
 
 fn start_place[G: send, H: shareable + inert + send, S: send, A: shareable + send](
     take config: runner.PlaceConfig[G, H, S, A],
-) -> Server waits {
+) -> Server {
     let tasks = config.tasks
     let (stop, ending): (Sender[()], Receiver[()]) = channel.new(1)
     let (
@@ -214,7 +214,7 @@ fn start_place[G: send, H: shareable + inert + send, S: send, A: shareable + sen
     }
     let run: fn(
         take Hosted[G, H, S, A],
-    ) -> Result[runner.Ended, runner.StartError] waits = host_place
+    ) -> Result[runner.Ended, runner.StartError] = host_place
     let head = task.spawn(
         tasks,
         bytes need,
@@ -244,7 +244,7 @@ fn start_place[G: send, H: shareable + inert + send, S: send, A: shareable + sen
     Server(addr: option.unwrap(latest.read(status).addr), stop: take stop, head: take head)
 }
 
-fn stop_place(take server: Server) waits {
+fn stop_place(take server: Server) {
     let Server(stop: take stop, head: take head, ..) = take server
     result.unwrap(channel.send(stop, ()))
     let Ok(Ok(Stopped(_))) = task.join(take head) else {
@@ -261,7 +261,7 @@ fn start_plain[H: shareable + inert + send](
     tasks: Tasks,
     place: StaticFn[fn(mut runner.Registry[(), H]) -> Result[(), runner.RegisterError]],
     schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
-) -> Server waits {
+) -> Server {
     let grants: runner.Grants[
         (),
         H,
@@ -357,7 +357,7 @@ type Knock: send {
     status: u16
 }
 
-fn knock(take job: Knock) -> Bytes waits {
+fn knock(take job: Knock) -> Bytes {
     let mut headers: List[std.http_client.Header] = list.new()
     for pair in [
         ("Content-Type", b"application/json"),
@@ -416,7 +416,7 @@ pub fn run(
     tasks: Tasks,
     count: u64,
     bare: bool,
-) -> u64 waits {
+) -> u64 {
     let place = if bare {
         code.describe(bare_register)
     } else {
@@ -493,7 +493,7 @@ fn order_binding() -> coordination.command.Binding[Orders, u64, u64, u64] {
     result.unwrap(coordination.command.bind(types, code.describe(add_order), b"order"))
 }
 
-fn claim_order(_g: (), request: runner.ClaimRequest) -> Result[runner.Claimed, ()] waits {
+fn claim_order(_g: (), request: runner.ClaimRequest) -> Result[runner.Claimed, ()] {
     for field in request.headers {
         if field.0 == "idempotency-key" {
             return Ok(runner.Claimed(
@@ -561,7 +561,7 @@ fn order_route(
     clock: Clock,
     random: Random,
     tasks: Tasks,
-) -> coordination.command.Route waits {
+) -> coordination.command.Route {
     let opening = store.writer_opening(Directory, 268435456, store.default_settings())
     let mut db = result.unwrap(store.open(tasks, dir, clock, random, opening))
     let h = result.unwrap(store.bind_declaration(mut db, Migrate, orders_schema))
@@ -623,7 +623,7 @@ pub fn run_commands(
     telemetry: Telemetry,
     tasks: Tasks,
     count: u64,
-) -> u64 waits {
+) -> u64 {
     let route = order_route(dir, clock, random, tasks)
     let pin = coordination.command.pin(order_binding())
     let server = start_plain(

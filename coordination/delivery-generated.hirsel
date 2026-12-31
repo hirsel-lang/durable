@@ -89,7 +89,7 @@ fn delivery_cases() -> std.prop.Gen[DeliveryCase] {
 }
 
 fn patient_register(
-    mut reg: runner.Registry[jwtbind.PublicGrant, ReceiverTables],
+    mut reg: runner.Registry[runner.jwtbind.PublicGrant, ReceiverTables],
 ) -> Result[(), runner.RegisterError] {
     receiver_routes(mut reg, 3600000, 4096)
 }
@@ -101,7 +101,7 @@ type RealReceiver: send {
     gate: u64
 }
 
-fn turn_gate(mut peer: RealReceiver, shut: bool) waits {
+fn turn_gate(mut peer: RealReceiver, shut: bool) {
     peer.gate += 1
     let mark: (Bytes, u64) = (b"gate", peer.gate)
     let reply = post(
@@ -124,7 +124,7 @@ fn forward(
     body: Bytes,
     fault: faults.PeerFault,
     _notes: Sender[faults.Note],
-) -> (u64, Bytes) waits {
+) -> (u64, Bytes) {
     let text = result.unwrap(string.from_utf8(clone(head)))
     let mut key: Bytes = list.new()
     faults.require(
@@ -163,7 +163,7 @@ fn forward(
     ((int.widen(first.status) : u64), clone(first.body))
 }
 
-fn real_peer(take job: faults.FaultPeer[RealReceiver]) -> faults.PeerEnd[RealReceiver] waits {
+fn real_peer(take job: faults.FaultPeer[RealReceiver]) -> faults.PeerEnd[RealReceiver] {
     faults.pump(take job, forward)
 }
 
@@ -468,7 +468,7 @@ fn count_asked(mut asked: u64, note: faults.Note) -> Result[(), String] {
 
 fn delivery_case(
     take input: std.prop.Case[DeliveryCase, faults.World],
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let w = input.context
     let tasks = input.tasks
     let (notes, seen): (Sender[faults.Note], Receiver[faults.Note]) = channel.new(4096)
@@ -545,7 +545,7 @@ fn delivery_case(
             w.random,
             tasks,
             w.net,
-            jwtbind.public_grant(valid),
+            runner.jwtbind.public_grant(valid),
             w.telemetry,
             code.describe(patient_register),
         )
@@ -659,7 +659,7 @@ fn generated_deliveries(
     tasks: Tasks,
     n: Net,
     trace_sink: Telemetry,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let mut cfg = std.prop.config()
     cfg.seed = 4127
     cfg.cases = 24

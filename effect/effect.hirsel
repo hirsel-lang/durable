@@ -6,7 +6,7 @@ pub opaque type Op[A] {
 }
 
 pub fn operation[G, A: codec, R](
-    f: StaticFn[fn(G, runner.Caller, take A) -> Result[R, Capacity] waits],
+    f: StaticFn[fn(G, store.Reader, store.Snapshot, runner.Caller, take A) -> Result[R, Capacity]],
 ) -> Result[Op[A], std.codec.EncodeError] {
     Ok(Op(target: runner.triggers.granted(f)?))
 }
@@ -32,9 +32,9 @@ pub fn deliver[G: send, A: codec, R: codec, E: codec](
     route: runner.TriggerContext,
     grant: G,
     take arg: A,
-    send: StaticFn[fn(G, Bytes, take A) -> Option[Result[R, E]] waits],
+    send: StaticFn[fn(G, Bytes, take A) -> Option[Result[R, E]]],
     horizon_ms: Option[u64],
-) -> Result[R, runner.steps.StepError[E]] waits {
+) -> Result[R, runner.steps.StepError[E]] {
     runner.steps.deliver(route, grant, take arg, send, horizon_ms)
 }
 
@@ -50,7 +50,7 @@ pub fn status(
     snap: store.Snapshot,
     tables: runner.triggers.Tables,
     id: runner.triggers.Id,
-) -> Result[Status, store.Error] waits {
+) -> Result[Status, store.Error] {
     if let Some(take terminal) = runner.triggers.outcome(reader, snap, tables, id)? {
         return Ok(Finished(take terminal))
     }

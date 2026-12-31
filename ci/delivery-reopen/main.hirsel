@@ -17,9 +17,11 @@ fn schema(mut d: store.Declare) -> Result[Probe, store.Error] {
 
 fn worker(
     _g: u64,
+    _reader: store.Reader,
+    _snapshot: store.Snapshot,
     _caller: runner.Caller,
     take _job: coordination.delivery.Job,
-) -> Result[(), Capacity] waits {
+) -> Result[(), Capacity] {
     Ok(())
 }
 
@@ -116,7 +118,7 @@ fn verify(tx: store.Tx, p: Probe, id: String, confirmed: bool) -> Result[(), sto
     Ok(())
 }
 
-pub fn main(d: Dir, r: Random, tasks: Tasks, argv: Args, out: Stdout) -> Result[(), Exit] waits {
+pub fn main(d: Dir, r: Random, tasks: Tasks, argv: Args, out: Stdout) -> Result[(), Exit] {
     let phase = option.unwrap(args.get(argv, 0))
     let (clock, take wall) = provide.clock(0, 1000000)
     let mut options = store.writer_opening(Directory, 268435456, store.default_settings())

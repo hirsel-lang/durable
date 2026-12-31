@@ -17,7 +17,7 @@ pub fn settings() -> store.Opening {
 pub fn committed[R, E](
     mut db: store.Db,
     take change: Result[store.Outcome[R, E], store.Error],
-) -> R waits {
+) -> R {
     let Ok(Committed(store.Done(value: take value, ticket, ..))) = take change else {
         fail("transaction did not commit")
     }
@@ -34,7 +34,7 @@ type Hosted[G: send, H: shareable + inert + send, S: send, A: shareable + send]:
 
 fn host_place[G: send, H: shareable + inert + send, S: send, A: shareable + send](
     take job: Hosted[G, H, S, A],
-) -> Result[runner.Ended, runner.StartError] waits {
+) -> Result[runner.Ended, runner.StartError] {
     let Hosted(
         config: take config,
         stop: take stop,
@@ -52,7 +52,7 @@ pub type Server {
 
 pub fn start_place[G: send, H: shareable + inert + send, S: send, A: shareable + send](
     take config: runner.PlaceConfig[G, H, S, A],
-) -> Server waits {
+) -> Server {
     let tasks = config.tasks
     let (stop, ending): (Sender[()], Receiver[()]) = channel.new(1)
     let (
@@ -66,7 +66,7 @@ pub fn start_place[G: send, H: shareable + inert + send, S: send, A: shareable +
     }
     let run: fn(
         take Hosted[G, H, S, A],
-    ) -> Result[runner.Ended, runner.StartError] waits = host_place
+    ) -> Result[runner.Ended, runner.StartError] = host_place
     let head = task.spawn(
         tasks,
         bytes need,
@@ -96,7 +96,7 @@ pub fn start_place[G: send, H: shareable + inert + send, S: send, A: shareable +
     Server(addr: option.unwrap(latest.read(status).addr), stop: take stop, head: take head)
 }
 
-pub fn stop_receiver(take server: Server) waits {
+pub fn stop_receiver(take server: Server) {
     let Server(stop: take stop, head: take head, ..) = take server
     result.unwrap(channel.send(stop, ()))
     let Ok(Ok(Stopped(_))) = task.join(take head) else {
@@ -157,7 +157,7 @@ pub fn encode[T: codec](v: T) -> Bytes {
     take raw
 }
 
-pub fn read[T: codec](d: Dir, name: String) -> T waits {
+pub fn read[T: codec](d: Dir, name: String) -> T {
     let mut raw: Bytes = list.new()
     result.unwrap(std.file.read(d, mut raw, name))
     result.unwrap(std.codec.decode(std.codec.of(), raw))
@@ -175,7 +175,7 @@ pub fn value(tx: store.Tx, t: store.Table[Bytes, u64], key: Bytes) -> Result[u64
     }
 }
 
-pub fn print_count(db: store.Db, t: store.Table[Bytes, u64], key: Bytes, out: Stdout) waits {
+pub fn print_count(db: store.Db, t: store.Table[Bytes, u64], key: Bytes, out: Stdout) {
     let n = match result
         .unwrap(store.get(result.unwrap(store.reader(db)), store.snapshot(db), t, key)) {
         Some(x) => x,
@@ -184,7 +184,7 @@ pub fn print_count(db: store.Db, t: store.Table[Bytes, u64], key: Bytes, out: St
     result.unwrap(stdout.write(out, "\(n) "))
 }
 
-pub fn inventory(db: store.Db, out: Stdout) waits {
+pub fn inventory(db: store.Db, out: Stdout) {
     let a = store.accounts(db)
     result
         .unwrap(stdout.write(out, "logical=\(a.logical) version=\(store.main_commit_version(db))"))

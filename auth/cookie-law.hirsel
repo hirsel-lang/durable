@@ -56,7 +56,7 @@ fn cookie_law_route(
     Ok(Reply(take res))
 }
 
-fn serve_cookie_law(take job: (Listener, Clock, Tasks, Receiver[u64])) waits {
+fn serve_cookie_law(take job: (Listener, Clock, Tasks, Receiver[u64])) {
     let (take listener, clock, tasks, take stop) = take job
     let mut routes: std.router.Builder[()] = std.router.builder()
     result.unwrap(std.router.add(mut routes, "GET", "/{case}", std.router.raw(cookie_law_route)))
@@ -76,7 +76,7 @@ fn serve_cookie_law(take job: (Listener, Clock, Tasks, Receiver[u64])) waits {
     ))
 }
 
-fn cookie_law_start(n: Net, c: Clock, tasks: Tasks) -> (Addr, Sender[u64], Task[()]) waits {
+fn cookie_law_start(n: Net, c: Clock, tasks: Tasks) -> (Addr, Sender[u64], Task[()]) {
     let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
     let (stop, ending): (Sender[u64], Receiver[u64]) = channel.new(1)
     let server = task.spawn(
@@ -94,7 +94,7 @@ fn cookie_law_get(
     addr: Addr,
     path: String,
     values: List[Bytes],
-) -> std.http_client.ResponseHead waits {
+) -> std.http_client.ResponseHead {
     let mut headers: List[std.http_client.Header] = list.new()
     for value in values {
         list.push(mut headers, std.http_client.Header(name: "Cookie", value: Public(clone(value))))
@@ -111,7 +111,7 @@ fn cookie_law_get(
     std.http_client.close_response(take conn)
 }
 
-fn cookie_law_stop(c: Clock, stop: Sender[u64], take server: Task[()]) waits {
+fn cookie_law_stop(c: Clock, stop: Sender[u64], take server: Task[()]) {
     result.unwrap(channel.send(stop, std.clock.deadline_after_ms(host.mono_ns(c), 4000)))
     result.unwrap(task.join(take server))
 }
@@ -121,7 +121,7 @@ fn law_cookie_clear_emits_max_age_zero_and_epoch(
     n: Net,
     c: Clock,
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (addr, stop, take server) = cookie_law_start(n, c, tasks)
     let head = cookie_law_get(n, c, addr, "/clear", [])
     let expected =
@@ -145,7 +145,7 @@ fn law_cookie_http2_multi_header_and_duplicate_tossing(
     n: Net,
     c: Clock,
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (addr, stop, take server) = cookie_law_start(n, c, tasks)
     let cases: List[
         (List[Bytes], u16),
@@ -194,7 +194,7 @@ fn law_cookie_auto_host_and_secure_prefixes() -> Result[(), ()] {
 }
 
 @test
-fn law_redirect_refuses_307_and_crlf(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+fn law_redirect_refuses_307_and_crlf(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] {
     for code in [307u16, 308u16] {
         let Error(Rejected) = cookie.redirect_no_store(code, "/a") else {
             fail("redirect would replay request body")

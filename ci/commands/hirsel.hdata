@@ -1,7 +1,7 @@
 pkg_v1.Package(
     name: "local/commands",
     version: "1.0.0",
-    min_hirsel: "0.5.2",
+    min_hirsel: "0.6.0",
     charge: ChargeV1,
     sources: [
         ("producer.hirsel", "producer"),
@@ -60,7 +60,6 @@ pkg_v1.Package(
                 ],
             ),
         ),
-        ("jwtbind", Toolchain(package: "jwtbind", major: 1, authority: [])),
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("store", Toolchain(package: "store", major: 1, authority: [])),
         ("runner", Toolchain(package: "runner", major: 1, authority: [])),

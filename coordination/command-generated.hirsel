@@ -115,7 +115,7 @@ fn decide(
     lookup: bool,
     fault: faults.PeerFault,
     notes: Sender[faults.Note],
-) -> (u64, Bytes) waits {
+) -> (u64, Bytes) {
     if let Busy = fault {
         return (409, b"null")
     }
@@ -151,7 +151,7 @@ fn handle(
     body: Bytes,
     fault: faults.PeerFault,
     notes: Sender[faults.Note],
-) -> (u64, Bytes) waits {
+) -> (u64, Bytes) {
     let text = result.unwrap(string.from_utf8(clone(head)))
     let lookup = std.string.starts_with(text, "POST /lookup ")
     let mut key: Bytes = if lookup {
@@ -174,7 +174,7 @@ fn handle(
     (status, take reply)
 }
 
-fn model_peer(take job: faults.FaultPeer[ReceiverModel]) -> faults.PeerEnd[ReceiverModel] waits {
+fn model_peer(take job: faults.FaultPeer[ReceiverModel]) -> faults.PeerEnd[ReceiverModel] {
     faults.pump(take job, handle)
 }
 
@@ -253,10 +253,12 @@ fn book_mint(s: BookLink, _h: Books, ctx: runner.TriggerContext) -> Result[BookG
 
 fn book_worker(
     g: BookGrant,
+    _reader: store.Reader,
+    _snapshot: store.Snapshot,
     ctx: runner.TriggerContext,
     _caller: runner.Caller,
     take job: command.Job,
-) -> Result[(), Capacity] waits {
+) -> Result[(), Capacity] {
     let mut limits = std.http_client.limits(4096)
     limits.redirects = Return
     limits.conns_max = 1
@@ -519,7 +521,8 @@ fn audit(
                                     | runner.triggers.Gone
                                     | runner.triggers.Cancelled
                                     | runner.triggers.Cap
-                                    | runner.triggers.ReplyMax(..),
+                                    | runner.triggers.ReplyMax(..)
+                                    | runner.triggers.ArgumentLimit(..),
                             ) => fail("worker refused at launch"),
                     }
                 }
@@ -566,7 +569,7 @@ fn absorb(mut want: Expected, note: faults.Note) -> Result[(), String] {
     Ok(())
 }
 
-fn open_books(w: faults.World, dir: Dir, tasks: Tasks, first: bool) -> (store.Db, Books) waits {
+fn open_books(w: faults.World, dir: Dir, tasks: Tasks, first: bool) -> (store.Db, Books) {
     let mut db = result.unwrap(store.open(tasks, dir, w.clock, w.random, faults.settings()))
     let mode: store.Mode = if first {
         Migrate
@@ -603,7 +606,7 @@ fn fresh_course() -> Course {
     )
 }
 
-fn command_case(take input: std.prop.Case[CommandCase, faults.World]) -> Result[(), String] waits {
+fn command_case(take input: std.prop.Case[CommandCase, faults.World]) -> Result[(), String] {
     let _ = run_course(input.context, input.tasks, input.world_seed, input.value, fresh_course())?
     Ok(())
 }
@@ -615,7 +618,7 @@ fn run_course(
     seed: u64,
     plan: CommandCase,
     take from: Course,
-) -> Result[Course, String] waits {
+) -> Result[Course, String] {
     let Course(
         image: take saved,
         model: take receiver,
@@ -746,7 +749,7 @@ fn generated_commands(
     tasks: Tasks,
     n: Net,
     trace_sink: Telemetry,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let mut cfg = std.prop.config()
     cfg.seed = 7301
     cfg.cases = 24

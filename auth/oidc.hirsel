@@ -51,7 +51,7 @@ pub fn load_provider_jwks(
     snap: store.Snapshot,
     t: Tables,
     issuer: String,
-) -> Result[ProviderJwks, Error] waits {
+) -> Result[ProviderJwks, Error] {
     let row = store.get(reader, snap, t.providers, issuer) ?=> |_| Unavailable
     let Some(p) = view row else {
         return Error(Rejected)

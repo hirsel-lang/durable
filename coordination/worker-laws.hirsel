@@ -37,7 +37,7 @@ fn start_producer(
     outside: Net,
     trace_sink: Telemetry,
     take finished: Sender[faults.Note],
-) -> ProducerHostRun waits {
+) -> ProducerHostRun {
     let auth = runner.Mint(
         seed: AttemptLink(net: outside, clock: c, tasks, finished: take finished),
         mint: worker_mint,
@@ -96,7 +96,7 @@ type HeldReply: send {
     reply: Receiver[Bytes]
 }
 
-fn serve_reply(take job: HeldReply) waits {
+fn serve_reply(take job: HeldReply) {
     let HeldReply(port: take incoming, seen: take seen, reply: take reply) = take job
     let mut port = take incoming
     let mut headers: Bytes = list.with_capacity(4096)
@@ -188,7 +188,7 @@ fn serve_reply(take job: HeldReply) waits {
     }
 }
 
-fn request_at(c: Clock, from: Receiver[Bytes], path: String) -> bool waits {
+fn request_at(c: Clock, from: Receiver[Bytes], path: String) -> bool {
     let Ok(
         take raw,
     ) = channel.receive_until(
@@ -217,7 +217,7 @@ fn worker_recovery(
     n: Net,
     verified: delivery.Proof,
     trace_sink: Telemetry,
-) -> Result[(), store.Error] waits {
+) -> Result[(), store.Error] {
     let dir = directory(root)
     let mut db = store.open(tasks, dir, c, r, faults.settings())?
     let h = store.bind_declaration(mut db, Migrate, producer_schema)?
@@ -292,7 +292,8 @@ fn worker_recovery(
                         | runner.triggers.Gone
                         | runner.triggers.Cancelled
                         | runner.triggers.Cap
-                        | runner.triggers.ReplyMax(..),
+                        | runner.triggers.ReplyMax(..)
+                        | runner.triggers.ArgumentLimit(..),
                 ) => fail("worker stopped before request"),
                 None => fail("pending worker never reached receiver"),
             }

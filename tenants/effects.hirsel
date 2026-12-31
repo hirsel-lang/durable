@@ -41,7 +41,9 @@ pub opaque type Worker {
 /// `worker` is the Hub's granted entry that calls `run`.
 pub fn worker[G, R](
     steps: runner.steps.Tables,
-    entry: StaticFn[fn(G, runner.Caller, take Job) -> Result[R, Capacity] waits],
+    entry: StaticFn[
+        fn(G, store.Reader, store.Snapshot, runner.Caller, take Job) -> Result[R, Capacity],
+    ],
 ) -> Result[Worker, directory.Error] {
     let target = runner.triggers.granted(entry) ?=> |_| Name
     let mut entries = runner.triggers.empty_entries()
@@ -62,7 +64,9 @@ pub fn register[G: send, H: shareable + inert + send, App: inert + send, R: code
     triggers: fn(H) -> runner.triggers.Tables,
     steps: fn(H) -> runner.steps.Tables,
     app: fn(H) -> App,
-    entry: StaticFn[fn(G, runner.Caller, take Job) -> Result[R, Capacity] waits],
+    entry: StaticFn[
+        fn(G, store.Reader, store.Snapshot, runner.Caller, take Job) -> Result[R, Capacity],
+    ],
     fold: StaticFn[fn(mut store.Tx, App, Ack) -> Result[(), ()]],
     encoded: u64,
     budget: u64,
@@ -189,7 +193,7 @@ fn intent(generation: u64, step: Bytes, part: u8) -> places.Intent {
     places.Intent(generation, operation)
 }
 
-fn generation_of(grant: Grant, take label: String) -> Result[Option[u64], ()] waits {
+fn generation_of(grant: Grant, take label: String) -> Result[Option[u64], ()] {
     Ok(
         match map.get(grant.classes, label) {
             Some(class) => Some(places.generation(class)),
@@ -198,7 +202,7 @@ fn generation_of(grant: Grant, take label: String) -> Result[Option[u64], ()] wa
     )
 }
 
-fn send(grant: Grant, step: Bytes, take request: Request) -> Result[Answer, ()] waits {
+fn send(grant: Grant, step: Bytes, take request: Request) -> Result[Answer, ()] {
     let Request(generation, job: take job) = take request
     let Some(class) = map.get(grant.classes, job.directory) else {
         return Ok(Refused(Denied))
@@ -243,7 +247,7 @@ pub fn drive[H: inert + send](
     mut ctx: runner.steps.Ctx[Grant],
     take job: Job,
     fold: StaticFn[fn(mut store.Tx, H, Ack) -> Result[(), ()]],
-) -> Result[(), runner.steps.StepError[()]] waits {
+) -> Result[(), runner.steps.StepError[()]] {
     let label = clone(job.directory)
     let read = match runner.steps.step(mut ctx, clone(label), code.describe(generation_of)) {
         Ok(known) => known,
@@ -284,8 +288,8 @@ pub fn run(
     context: runner.TriggerContext,
     take grant: Grant,
     take job: Job,
-    body: fn(mut runner.steps.Ctx[Grant], take Job) -> Result[(), runner.steps.StepError[()]] waits,
-) -> Result[(), runner.steps.StepError[()]] waits {
+    body: fn(mut runner.steps.Ctx[Grant], take Job) -> Result[(), runner.steps.StepError[()]],
+) -> Result[(), runner.steps.StepError[()]] {
     let mut grants: Map[u64, Grant] = map.new()
     let mut again: Map[String, places.Places] = map.new()
     for (label, class) in grant.classes {

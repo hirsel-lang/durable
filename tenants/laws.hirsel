@@ -397,7 +397,7 @@ fn state_of(
 /// bug: The answer to a step settles another entry or another membership epoch, or a slug is repointed at another id.
 /// oracle: TEN-2 and TEN-4, by hand: A and B added at epoch 1; `Gone` for A's key removes A only; A added again is epoch 2 under the same key; a late `Gone` for A's first membership changes nothing.
 @test
-fn an_answer_settles_the_entry_and_epoch_its_key_names(r: Random) -> Result[(), store.Error] waits {
+fn an_answer_settles_the_entry_and_epoch_its_key_names(r: Random) -> Result[(), store.Error] {
     let (time, _) = provide.clock(0u64, 0u64)
     let mut db = result
         .unwrap(store.memory(
@@ -461,7 +461,7 @@ fn an_answer_settles_the_entry_and_epoch_its_key_names(r: Random) -> Result[(), 
 /// Re-adding the same application key and seed while its first ensure is outstanding
 /// must wait for the first birth and fence that birth before staging the next ensure.
 @test
-fn readd_while_ensure_is_outstanding(r: Random) -> Result[(), store.Error] waits {
+fn readd_while_ensure_is_outstanding(r: Random) -> Result[(), store.Error] {
     let mut db = memory_db(r)
     let h = store.bind_declaration(mut db, Migrate, hub_schema)?
     let done = store.run(
@@ -548,7 +548,7 @@ fn observed(entry: lifecycle.Entry) -> String {
 // Vary the old and current answers independently, on either side of the
 // current answer. An old success must not install a reach or clear a refusal.
 @test
-fn incarnation_answer_traces(out: Stdout) -> Result[(), ()] waits {
+fn incarnation_answer_traces(out: Stdout) -> Result[(), ()] {
     for old in 0u64 .. 2 {
         for current in 0u64 .. 2 {
             for early in 0u64 .. 2 {

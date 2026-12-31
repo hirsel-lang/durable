@@ -49,7 +49,7 @@ pub type Ack: codec {
 pub type Error: codec = NoRoute | InvalidKey | Refused(Ack)
 
 /// Encode the typed request once. A resend uses the bytes committed by emit.
-pub fn command[A: codec](
+pub fn command[A: codec + readable](
     take to: PlaceRef,
     format: std.json.Format[A],
     value: A,
@@ -63,7 +63,7 @@ pub fn send(
     r: Resolver,
     key: Bytes,
     take request_body: Command,
-) -> Option[Result[Ack, Error]] waits {
+) -> Option[Result[Ack, Error]] {
     let Command(to: take to, body: take body) = take request_body
     let Some(route) = map.get(r.routes, to) else {
         return Some(Error(NoRoute))

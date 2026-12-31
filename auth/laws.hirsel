@@ -19,7 +19,7 @@ fn expiry_now(
     mut db: store.Db,
     take t: auth.Tables,
     take cookie: String,
-) -> Result[Option[u64], store.Error] waits {
+) -> Result[Option[u64], store.Error] {
     let out = store.run(
         mut db,
         None,
@@ -41,7 +41,7 @@ fn expiry_now(
 /// 13 d + 1. A second renew at 6 d for 1 d leaves 13 d. B has a 10 d lifetime, so the same renew
 /// caps at 10 d. C is revoked inside its renewing transaction, so the renew refuses.
 @test
-fn session_lifecycle(r: Random) -> Result[(), store.Error] waits {
+fn session_lifecycle(r: Random) -> Result[(), store.Error] {
     let (time, take h) = provide.clock(0u64, 0u64)
     let mut hand = take h
     let mut db = result
@@ -157,7 +157,7 @@ fn session_lifecycle(r: Random) -> Result[(), store.Error] waits {
 /// the dot. Created at 0 with a 1 min TTL; at 30 s the 10 s renewal interval has passed, so
 /// `verify_and_renew` renews (true). Revoking the returned id refuses the cookie.
 @test
-fn create_returns_the_cookie_session_id(r: Random) -> Result[(), store.Error] waits {
+fn create_returns_the_cookie_session_id(r: Random) -> Result[(), store.Error] {
     let (time, take h) = provide.clock(0u64, 0u64)
     let mut hand = take h
     let mut db = result
@@ -214,14 +214,14 @@ fn create_returns_the_cookie_session_id(r: Random) -> Result[(), store.Error] wa
     Ok(())
 }
 
-fn scratch(d: Dir) -> Dir waits {
+fn scratch(d: Dir) -> Dir {
     let mut name = string.with_capacity(64)
     string.push(mut name, "session-")
     result.unwrap(host.mkdtemp(d, mut name))
 }
 
 @test
-fn restored_cookie(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Error] waits {
+fn restored_cookie(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Error] {
     let parent = scratch(d)
     let backup = scratch(d)
     let child = scratch(d)
@@ -415,7 +415,7 @@ fn scoped_credential_binding(
     tasks: Tasks,
     net: Net,
     trace_sink: Telemetry,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (time, take h) = provide.clock(0u64, 2000u64)
     let mut hand = take h
     let signer = scoped_signer(r, ED_PRIVATE)

@@ -53,7 +53,7 @@ fn corpus_token(entry: IdTokenCase, nonce: String, r: Random) -> String {
 fn law_id_token_policy_store_and_waiting_verifier_agree(
     r: Random,
     tasks: Tasks,
-) -> Result[(), store.Error] waits {
+) -> Result[(), store.Error] {
     let (c, take wall) = provide.clock(0, 1000000)
     let mut db = store.memory(
         c,
@@ -180,7 +180,7 @@ fn law_id_token_policy_store_and_waiting_verifier_agree(
 fn law_signed_access_client_binding_and_opaque_reply(
     r: Random,
     tasks: Tasks,
-) -> Result[(), auth.Error] waits {
+) -> Result[(), auth.Error] {
     let (c, take wall) = provide.clock(0, 1000000)
     let mut spec = test_oidc(PublicPkceOnly)
     spec.verification = SignedTokens
@@ -296,7 +296,7 @@ fn user_info_case(
     selector: oidc_client.UserInfoSubject,
     profile: String,
     want: Option[String],
-) -> Result[(), auth.Error] waits {
+) -> Result[(), auth.Error] {
     let (api, take service) = provide.net(bytes 65536)
     let mut spec = test_oidc(PublicPkceOnly)
     spec.verification = OAuth2UserInfo("https://issuer.test/user", "issuer.test", clone(selector))
@@ -357,7 +357,7 @@ fn user_info_case(
 fn law_user_info_subject_is_explicit_and_bearer_is_protected(
     r: Random,
     tasks: Tasks,
-) -> Result[(), auth.Error] waits {
+) -> Result[(), auth.Error] {
     let (c, take wall) = provide.clock(0, 1000000)
     let sub: oidc_client.UserInfoSubject = TextField("sub")
     let id: oidc_client.UserInfoSubject = TextOrUnsignedField("id")
@@ -401,7 +401,7 @@ fn law_oauth_token_error_precedence_and_duplicate_members(
     real: Clock,
     r: Random,
     tasks: Tasks,
-) -> Result[(), auth.Error] waits {
+) -> Result[(), auth.Error] {
     let (c, take wall) = provide.clock(0, 1000000)
     let (
         take base,
@@ -513,7 +513,7 @@ fn law_oauth_token_error_precedence_and_duplicate_members(
 fn law_logout_modes_validate_decoded_names_and_encode_once(
     r: Random,
     tasks: Tasks,
-) -> Result[(), auth.Error] waits {
+) -> Result[(), auth.Error] {
     let (c, take wall) = provide.clock(0, 1000000)
     let (n, take unused) = provide.net(bytes 0)
     let mut spec = test_oidc(PublicPkceOnly)
@@ -576,7 +576,7 @@ fn law_logout_modes_validate_decoded_names_and_encode_once(
 fn law_client_id_token_leeway_bounds_wall_clock_skew(
     r: Random,
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, take wall) = provide.clock(0, 1000000)
     let mut spec = test_oidc(PublicPkceOnly)
     spec.leeway_secs = 1

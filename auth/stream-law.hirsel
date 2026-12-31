@@ -6,7 +6,7 @@ type StreamServer: send {
     stop: Receiver[u64]
 }
 
-fn output_item(mut state: (bool, Clock)) -> Result[Option[Bytes], ()] waits {
+fn output_item(mut state: (bool, Clock)) -> Result[Option[Bytes], ()] {
     if state.0 {
         host.sleep_until(state.1, std.clock.deadline_after_ms(host.mono_ns(state.1), 60000))
     }
@@ -14,7 +14,7 @@ fn output_item(mut state: (bool, Clock)) -> Result[Option[Bytes], ()] waits {
     Ok(Some(b"private"))
 }
 
-fn body_source(take seed: std.stream.Seed, c: Clock) waits {
+fn body_source(take seed: std.stream.Seed, c: Clock) {
     std.stream.produce_owned(take seed, (false, c), output_item)
 }
 
@@ -29,7 +29,7 @@ fn private_route(
     Ok(Stream(take spec))
 }
 
-fn serve_stream(take job: StreamServer) waits {
+fn serve_stream(take job: StreamServer) {
     let (budget_log, _) = provide.stderr(bytes 0, None)
     let StreamServer(
         listener: take listener,
@@ -89,7 +89,7 @@ fn revoke_open_response(
     r: Random,
     tasks: Tasks,
     n: Net,
-) -> Result[(), store.Error] waits {
+) -> Result[(), store.Error] {
     let mut db = result
         .unwrap(store.memory(
         c,
@@ -176,7 +176,7 @@ fn revoke_open_response(
 }
 
 @test
-fn idle_revocation_with_clock_rollback(real: Clock, tasks: Tasks) -> Result[(), ()] waits {
+fn idle_revocation_with_clock_rollback(real: Clock, tasks: Tasks) -> Result[(), ()] {
     let (c, take hand) = provide.clock(0u64, 10000u64)
     let mut time = take hand
     let (

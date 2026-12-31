@@ -12,7 +12,7 @@ pub fn law_rows(mut tx: store.Tx, t: Tables) -> Result[u64, store.Error] {
 }
 
 /// Count changed or inserted rows and deleted rows across the whole Store.
-pub fn law_changes(db: store.Db, before: store.Snapshot) -> Result[(u64, u64), store.Error] waits {
+pub fn law_changes(db: store.Db, before: store.Snapshot) -> Result[(u64, u64), store.Error] {
     let delta = store.changes(store.reader(db)?, before, store.snapshot(db))?
     let mut deleted = 0u64
     for row in delta.rows {
@@ -27,7 +27,7 @@ fn law_enroll(
     mut db: store.Db,
     t: Tables,
     client_id: String,
-) -> Result[store.Outcome[Reply, auth.Error], store.Error] waits {
+) -> Result[store.Outcome[Reply, auth.Error], store.Error] {
     let step = EnrollClient(Enrollment(
         client: Client(
             client_id: clone(client_id),
@@ -65,7 +65,7 @@ fn law_enroll(
 fn law_oauth_duplicate_enrollment_preserves_store(
     c: Clock,
     r: Random,
-) -> Result[(), store.Error] waits {
+) -> Result[(), store.Error] {
     let mut db = store.memory(
         c,
         r,

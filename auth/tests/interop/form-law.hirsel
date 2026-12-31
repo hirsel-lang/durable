@@ -3,7 +3,7 @@ fn form_route(
     _scratch: Region,
     mut responder: std.http.Responder,
     _state: (),
-) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+) -> Result[std.http.Outcome, std.http.HandlerError] {
     assert(std.http.inline_body(req) == None)
     let data = result.unwrap(passkey_body(mut responder))
     let ok = match (
@@ -31,7 +31,7 @@ fn form_route(
     ))
 }
 
-fn form_server(take job: (Listener, Clock, Tasks, Receiver[u64])) waits {
+fn form_server(take job: (Listener, Clock, Tasks, Receiver[u64])) {
     let (take listener, c, tasks, take stop) = take job
     let mut routes: std.router.Builder[()] = std.router.builder()
     result.unwrap(std.router.add(mut routes, "POST", "/", std.router.raw(form_route)))
@@ -52,7 +52,7 @@ fn form_server(take job: (Listener, Clock, Tasks, Receiver[u64])) waits {
 }
 
 @test
-fn streamed_passkey_form(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+fn streamed_passkey_form(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] {
     let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
     let (stop, ending): (Sender[u64], Receiver[u64]) = channel.new(1)
     let server = task.spawn(

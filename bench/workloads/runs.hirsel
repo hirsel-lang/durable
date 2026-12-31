@@ -139,7 +139,7 @@ fn front(_s: Unit, _h: Handles, _input: ()) -> Result[Unit, Capacity] {
     Ok(Unit())
 }
 
-fn serve(w: base.World) -> (runner.fixture.Fixture, Addr) waits {
+fn serve(w: base.World) -> (runner.fixture.Fixture, Addr) {
     let grants: runner.Grants[
         Unit,
         Handles,
@@ -156,7 +156,7 @@ fn serve(w: base.World) -> (runner.fixture.Fixture, Addr) waits {
         )),
     )
     let wire: StaticFn[
-        fn(Unit, Bytes) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal] waits,
+        fn(Unit, Bytes) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal],
     ] = code.describe(base.binding)
     let cfg = base.config(
         w,
@@ -172,11 +172,11 @@ fn serve(w: base.World) -> (runner.fixture.Fixture, Addr) waits {
     (take place, address)
 }
 
-fn connect(w: base.World, address: Addr, who: String) -> runner.client.Client waits {
+fn connect(w: base.World, address: Addr, who: String) -> runner.client.Client {
     base.connect(w, address, string.as_bytes(who), code.describe(register))
 }
 
-fn send(mut c: runner.client.Client, take s: Sample) -> Result[u64, RunError] waits {
+fn send(mut c: runner.client.Client, take s: Sample) -> Result[u64, RunError] {
     let (answer, _) = base.call(mut c, runner.client.transact_entry(code.describe(append)), take s)
     answer
 }
@@ -189,7 +189,7 @@ type Input: send {
     items: u64,
 }
 
-fn evaluate(take input: Input) waits {
+fn evaluate(take input: Input) {
     let Input(w: take w, out, address, run, items) = take input
     let mut c = connect(w, address, "run-\(run)")
     for item in 1u64 .. items + 1 {
@@ -202,7 +202,7 @@ fn evaluate(take input: Input) waits {
     runner.client.close(take c)
 }
 
-fn read(mut c: runner.client.Client, out: Stdout) -> u64 waits {
+fn read(mut c: runner.client.Client, out: Stdout) -> u64 {
     let (answer, _) = base.call(mut c, runner.client.transact_entry(code.describe(snapshot)), ())
     let now = result.unwrap(take answer)
     let digest = result.unwrap(string.from_utf8(clone(now.digest)))
@@ -211,7 +211,7 @@ fn read(mut c: runner.client.Client, out: Stdout) -> u64 waits {
 }
 
 /// `items` is the number of results of each run.
-pub fn run(w: base.World, out: Stdout, items: u64, began: u64) -> Result[(), WriteError] waits {
+pub fn run(w: base.World, out: Stdout, items: u64, began: u64) -> Result[(), WriteError] {
     stdout.write(out, "BEGAN \(began)\n")?
     let (take place, address) = serve(w)
     base.counters(w, out, "OPENED")?
@@ -235,7 +235,7 @@ pub fn run(w: base.World, out: Stdout, items: u64, began: u64) -> Result[(), Wri
     Ok(())
 }
 
-pub fn recover(w: base.World, out: Stdout, items: u64, began: u64) -> Result[(), WriteError] waits {
+pub fn recover(w: base.World, out: Stdout, items: u64, began: u64) -> Result[(), WriteError] {
     stdout.write(out, "BEGAN \(began)\n")?
     let (take place, address) = serve(w)
     let mut c = connect(w, address, "run-1")
@@ -281,7 +281,7 @@ pub fn verify(
     items: u64,
     first: String,
     second: String,
-) -> Result[(), WriteError] waits {
+) -> Result[(), WriteError] {
     let mut appended: Map[(u64, u64), u64] = map.new()
     let mut snapshots: List[(u64, String)] = list.new()
     let mut kept = string.new()

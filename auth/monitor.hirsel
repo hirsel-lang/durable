@@ -53,7 +53,7 @@ pub fn revoke_and_notify(
     Ok(effect.emit(mut tx, steps, entries, push, notice) ?=> |_| Unavailable)
 }
 
-fn permitted(m: Monitor, raw: Bytes) -> Result[bool, Error] waits {
+fn permitted(m: Monitor, raw: Bytes) -> Result[bool, Error] {
     let codec: std.codec.Codec[Access] = std.codec.of()
     let access = std.codec.decode(codec, raw) ?=> |_| Rejected
     let snap = latest.read(m.head)
@@ -82,7 +82,7 @@ fn permitted(m: Monitor, raw: Bytes) -> Result[bool, Error] waits {
     }
 }
 
-fn serve_monitor(take m: Monitor) waits {
+fn serve_monitor(take m: Monitor) {
     while let Ok(take probe) = channel.receive(m.requests) {
         let allowed = match permitted(m, probe.key) {
             Ok(value) => value,
@@ -122,7 +122,7 @@ fn watched(
     access: Access,
     take caller: runner.BoundCaller,
     clock: Clock,
-) -> Result[runner.LiveBinding, runner.BindRefusal] waits {
+) -> Result[runner.LiveBinding, runner.BindRefusal] {
     let mut raw: Bytes = list.new()
     let codec: std.codec.Codec[Access] = std.codec.of()
     std.codec.encode(codec, mut raw, access) ?=> |_| Unavailable

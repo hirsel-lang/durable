@@ -161,7 +161,7 @@ fn start_fuzz_inbox(
     trace_sink: Telemetry,
     dir: Dir,
     reopen: bool,
-) -> runner.fixture.Fixture waits {
+) -> runner.fixture.Fixture {
     let (budget_log, _) = provide.stderr(bytes 0, None)
     let claim_mint = runner.Mint(
         seed: (),
@@ -258,7 +258,7 @@ fn send_http(
     who: Option[Bytes],
     bad_issuer: bool,
     body: Bytes,
-) -> (u16, Bytes, bool) waits {
+) -> (u16, Bytes, bool) {
     let mut headers: List[std.http_client.Header] = list.new()
     list.push(
         mut headers,
@@ -343,7 +343,7 @@ fn fuzz_inbox_adversarial_http_idempotency_and_reopen(
     tasks: Tasks,
     n: Net,
     trace_sink: Telemetry,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (dir, disk) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 262144, bytes 33554432)
     let served = start_fuzz_inbox(c, r, tasks, n, trace_sink, dir, false)
     let addr = option.unwrap(runner.fixture.status(served).addr)

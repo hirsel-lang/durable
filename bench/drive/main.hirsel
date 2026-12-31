@@ -19,7 +19,7 @@ fn lines(take from: ReadHalf) -> Lines {
     Lines(from: take from, chunk: list.with_capacity(65536), at: 0)
 }
 
-fn next_line(mut l: Lines) -> Option[String] waits {
+fn next_line(mut l: Lines) -> Option[String] {
     let mut line: Bytes = list.new()
     loop {
         while l.at < list.len(l.chunk) {
@@ -38,7 +38,7 @@ fn next_line(mut l: Lines) -> Option[String] waits {
     }
 }
 
-fn say(out: Stdout, line: String) waits {
+fn say(out: Stdout, line: String) {
     result.unwrap(stdout.write(out, "\(line)\n"))
 }
 
@@ -49,7 +49,7 @@ type Relay: send {
 }
 
 // Copies a worker's lines and keeps whether it holds a lease.
-fn relay(take r: Relay) waits {
+fn relay(take r: Relay) {
     let Relay(from: take from, out, held: take held) = take r
     let mut from = lines(take from)
     while let Some(take line) = next_line(mut from) {
@@ -76,7 +76,7 @@ fn launch(
     words: List[String],
     take input: HostStdio,
     take output: HostStdio,
-) -> Spawned waits {
+) -> Spawned {
     let mut args: List[Bytes] = list.new()
     for word in words {
         list.push(mut args, clone(string.as_bytes(word)))
@@ -99,7 +99,7 @@ fn launch(
     ))
 }
 
-fn client(l: Launcher, roles: List[String], take output: HostStdio) -> Spawned waits {
+fn client(l: Launcher, roles: List[String], take output: HostStdio) -> Spawned {
     let mut words: List[
         String,
     ] = ["queue", "client", string.from(l.arm), string.from(l.port), "\(l.start)"]
@@ -115,7 +115,7 @@ type Worker {
     held: Latest[bool],
 }
 
-fn start_worker(l: Launcher, tasks: Tasks, out: Stdout, worker: u64) -> Worker waits {
+fn start_worker(l: Launcher, tasks: Tasks, out: Stdout, worker: u64) -> Worker {
     let Spawned(take process, _, Some(take from), _) = client(l, ["\(worker)"], Pipe) else {
         fail("worker \(worker) has no output")
     }
@@ -125,7 +125,7 @@ fn start_worker(l: Launcher, tasks: Tasks, out: Stdout, worker: u64) -> Worker w
     Worker(process: take process, output: take output, held: take held)
 }
 
-fn ended_well(take process: Proc) waits {
+fn ended_well(take process: Proc) {
     let mut p = take process
     match result.unwrap(exec.wait(mut p, Never)) {
         Exited(0) => (),
@@ -133,7 +133,7 @@ fn ended_well(take process: Proc) waits {
     }
 }
 
-fn kill(take process: Proc) waits {
+fn kill(take process: Proc) {
     let mut p = take process
     result.unwrap(exec.signal(mut p, SigKill))
     match result.unwrap(exec.wait(mut p, Never)) {
@@ -157,7 +157,7 @@ fn kill_workers(
     count: u64,
     warm: u64,
     kills: u64,
-) waits {
+) {
     let Spawned(take producer, ..) = client(l, ["producer"], Inherited)
     let mut workers: List[Worker] = list.new()
     for i in 0u64 .. count {
@@ -205,7 +205,7 @@ fn queue_clients(
     program: String,
     arm: String,
     serving: String,
-) waits {
+) {
     let mut words: List[String] = list.new()
     let mut at = 0u64
     while let Some((word, after)) = string.next_split(serving, at, " ") {
@@ -243,7 +243,7 @@ fn load(
     program: String,
     workload: String,
     case: String,
-) waits {
+) {
     let words: List[String] = [string.from(workload), "run", string.from(case)]
     let Spawned(
         take place,
@@ -282,7 +282,7 @@ pub fn main(
     run_: HostExec,
     tasks: Tasks,
     out: Stdout,
-) -> Result[(), WriteError] waits {
+) -> Result[(), WriteError] {
     let word = fn(at: u64) -> String {
         string.from(option.unwrap(args.get(argv, at)))
     }

@@ -40,7 +40,7 @@ fn serve_json(
     Ok(Reply(take reply))
 }
 
-fn serve_json_peer(take job: (Listener, Clock, Tasks, JsonPeer, Receiver[u64])) waits {
+fn serve_json_peer(take job: (Listener, Clock, Tasks, JsonPeer, Receiver[u64])) {
     let (take listener, clock, tasks, take state, take stop) = take job
     let mut routes: std.router.Builder[JsonPeer] = std.router.builder()
     result.unwrap(std.router.add(mut routes, "GET", "/jwks", std.router.raw(serve_json)))
@@ -91,7 +91,7 @@ fn json_peer(
     c: Clock,
     tasks: Tasks,
     text: String,
-) -> (String, Latest[JsonPeerReply], Receiver[JsonPeerSeen], Sender[u64], Task[()]) waits {
+) -> (String, Latest[JsonPeerReply], Receiver[JsonPeerSeen], Sender[u64], Task[()]) {
     json_peer_with_claim(n, c, tasks, text, None)
 }
 
@@ -101,7 +101,7 @@ fn json_peer_with_claim(
     tasks: Tasks,
     text: String,
     take claim: Option[Latest[ClaimNotice]],
-) -> (String, Latest[JsonPeerReply], Receiver[JsonPeerSeen], Sender[u64], Task[()]) waits {
+) -> (String, Latest[JsonPeerReply], Receiver[JsonPeerSeen], Sender[u64], Task[()]) {
     let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 16))
     let root = latest.new(arc.new(JsonPeerReply(status: 200, text: clone(text))))
     let (to, seen): (Sender[JsonPeerSeen], Receiver[JsonPeerSeen]) = channel.new(16)
@@ -118,7 +118,7 @@ fn json_peer_with_claim(
     (take url, take root, take seen, take stop, take server)
 }
 
-fn json_peer_stop(c: Clock, stop: Sender[u64], take server: Task[()]) waits {
+fn json_peer_stop(c: Clock, stop: Sender[u64], take server: Task[()]) {
     result.unwrap(channel.send(stop, std.clock.deadline_after_ms(host.mono_ns(c), 4000)))
     result.unwrap(task.join(take server))
 }
@@ -154,7 +154,7 @@ fn cache_rules() -> std.jwt.Rules {
     )
 }
 
-fn verify_rotated(take job: (jwks.JwksHandle, String)) -> bool waits {
+fn verify_rotated(take job: (jwks.JwksHandle, String)) -> bool {
     let (take keys, take token) = take job
     match jwks.verify_jwt(keys, token, cache_rules(), EDGE_DEADLINE) {
         Ok(jwt) => jwt.claims.sub == Some("rotating"),
@@ -168,7 +168,7 @@ fn law_jwks_singleflight_rotation_and_dos_cooldown(
     real: Clock,
     r: Random,
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, take wall) = provide.clock(0, 1000000)
     let mut hand = take wall
     let (
@@ -252,7 +252,7 @@ fn law_oidc_discovery_issuer_mismatch_and_alg_filter(
     real: Clock,
     r: Random,
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, take wall) = provide.clock(0, 1000000)
     let (
         take base,

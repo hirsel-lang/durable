@@ -34,7 +34,7 @@ const V_A2: String = "v=4ieaiW38ey2iXZpZXLxUPtwMhFdxN2TE/0vmHGh8v04="
 
 const V_R2: String = "v=8u+j9SJ2on7TMlQ2zlUuDyF4SmAxzqH/8TZxOIXzP/M="
 
-fn scram_peer(take port: Served[NetOp]) -> () waits {
+fn scram_peer(take port: Served[NetOp]) -> () {
     let mut service = take port
     while let Some(take call) = provide.next(mut service) {
         let mut c = take call
@@ -93,7 +93,7 @@ fn scram_peer(take port: Served[NetOp]) -> () waits {
 
 // True when `s` may be sent to `name` and holds the password `server_final` was
 // computed from.
-fn holds(s: Secret[Bytes], name: String, server_final: String, tasks: Tasks) -> bool waits {
+fn holds(s: Secret[Bytes], name: String, server_final: String, tasks: Tasks) -> bool {
     let (n, port) = provide.net(bytes 65536)
     let peer = task.spawn(tasks, bytes 1048576, take port, scram_peer)
     let socket = result.unwrap(host.connect(n, Addr(ip: V4(127, 0, 0, 1), port: 443), Never))
@@ -159,7 +159,7 @@ type Begun {
     url: String
 }
 
-fn begun(c: Clock, r: Random, seeds: Random) -> Result[Begun, store.Error] waits {
+fn begun(c: Clock, r: Random, seeds: Random) -> Result[Begun, store.Error] {
     let mut db = result
         .unwrap(store.memory(
         c,
@@ -190,7 +190,7 @@ fn state_of(url: String) -> String {
     string.from(string.slice(url, at + 7, at + 50))
 }
 
-fn claimed(mut b: Begun) -> Result[Result[auth.Claim, auth.Error], store.Error] waits {
+fn claimed(mut b: Begun) -> Result[Result[auth.Claim, auth.Error], store.Error] {
     let env: (auth.Tables, String, String) = (clone(b.t), state_of(b.url), clone(b.browser))
     let out = store.run(
         mut b.db,
@@ -214,7 +214,7 @@ fn claimed(mut b: Begun) -> Result[Result[auth.Claim, auth.Error], store.Error] 
 }
 
 @test
-fn oauth2_code_exchange_pkce(r: Random, tasks: Tasks) -> Result[(), store.Error] waits {
+fn oauth2_code_exchange_pkce(r: Random, tasks: Tasks) -> Result[(), store.Error] {
     let (c, take hand) = provide.clock(0, 1000000)
     let mut b = begun(c, r, rfc7636_tape())?
     if b.browser != "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk" {
@@ -286,7 +286,7 @@ fn oauth2_code_exchange_pkce(r: Random, tasks: Tasks) -> Result[(), store.Error]
 }
 
 @test
-fn oauth2_state_is_one_shot(r: Random) -> Result[(), store.Error] waits {
+fn oauth2_state_is_one_shot(r: Random) -> Result[(), store.Error] {
     let (c, take hand) = provide.clock(0, 1000000)
     let mut b = begun(c, r, r)?
     let Ok(_) = claimed(mut b)? else {
@@ -300,7 +300,7 @@ fn oauth2_state_is_one_shot(r: Random) -> Result[(), store.Error] waits {
 }
 
 @test
-fn oauth2_invalid_grant_is_typed(r: Random, tasks: Tasks) -> Result[(), store.Error] waits {
+fn oauth2_invalid_grant_is_typed(r: Random, tasks: Tasks) -> Result[(), store.Error] {
     let (c, take hand) = provide.clock(0, 1000000)
     let mut b = begun(c, r, r)?
     let claim = result.unwrap(claimed(mut b)?)
@@ -336,7 +336,7 @@ fn oauth2_invalid_grant_is_typed(r: Random, tasks: Tasks) -> Result[(), store.Er
 }
 
 @test
-fn oauth2_refresh_rotates(tasks: Tasks) -> Result[(), store.Error] waits {
+fn oauth2_refresh_rotates(tasks: Tasks) -> Result[(), store.Error] {
     let r1 = result.unwrap(secret.seal(clone(b"r1"), "tls_send(issuer.test)"))
     let (c, take hand) = provide.clock(0, 1000000)
     let reply = http_reply(

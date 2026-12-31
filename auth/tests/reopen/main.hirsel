@@ -3,7 +3,7 @@ const ISSUER: String = "https://issuer.test"
 const JWKS: String =
     "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}]}"
 
-fn seed_store(mut db: store.Db, tables: auth.Tables, r: Random, out: Stdout) waits {
+fn seed_store(mut db: store.Db, tables: auth.Tables, r: Random, out: Stdout) {
     let (take cookie, take reg) = auth.fresh(r)
     let (take verifier, take seed) = auth.fresh_challenge(r)
     let keys = result.unwrap(auth.parse_provider_jwks(JWKS))
@@ -53,7 +53,7 @@ fn seed_store(mut db: store.Db, tables: auth.Tables, r: Random, out: Stdout) wai
     result.unwrap(stdout.write(out, "\n"))
 }
 
-fn verify_store(mut db: store.Db, tables: auth.Tables, d: Dir) waits {
+fn verify_store(mut db: store.Db, tables: auth.Tables, d: Dir) {
     let reader = result.unwrap(store.reader(db))
     let keys = result.unwrap(auth.load_provider_jwks(reader, store.snapshot(db), tables, ISSUER))
     assert(std.jwt.public_len(auth.provider_public_keys(keys)) == 1)
@@ -98,7 +98,7 @@ fn verify_store(mut db: store.Db, tables: auth.Tables, d: Dir) waits {
     }
 }
 
-pub fn main(d: Dir, r: Random, tasks: Tasks, argv: Args, out: Stdout) -> Result[(), Exit] waits {
+pub fn main(d: Dir, r: Random, tasks: Tasks, argv: Args, out: Stdout) -> Result[(), Exit] {
     let phase = option.unwrap(args.get(argv, 0))
     let (clock, take wall) = provide.clock(0, 1000000)
     let mut options = store.writer_opening(Directory, 268435456, store.default_settings())

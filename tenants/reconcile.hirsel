@@ -73,7 +73,7 @@ const PAGE: u32 = 256
 pub fn census(
     grant: effects.Grant,
     take directory: String,
-) -> Result[List[places.Child], places.Refused] waits {
+) -> Result[List[places.Child], places.Refused] {
     let Some(class) = map.get(grant.classes, directory) else {
         return Error(Denied)
     }

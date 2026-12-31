@@ -1,5 +1,5 @@
 @test
-fn sequenced_push(c: Clock, r: Random) -> Result[(), ()] waits {
+fn sequenced_push(c: Clock, r: Random) -> Result[(), ()] {
     let mut db = result
         .unwrap(store.memory(
         c,
@@ -118,11 +118,17 @@ fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
     ))
 }
 
-fn sink(_grant: (), _author: runner.Caller, take _arg: u64) -> Result[u64, Capacity] {
+fn sink(
+    _grant: (),
+    _reader: store.Reader,
+    _snapshot: store.Snapshot,
+    _author: runner.Caller,
+    take _arg: u64,
+) -> Result[u64, Capacity] {
     fail("inherited work ran")
 }
 
-fn scratch(d: Dir) -> Dir waits {
+fn scratch(d: Dir) -> Dir {
     let mut name = string.with_capacity(64)
     string.push(mut name, "origin-")
     result.unwrap(host.mkdtemp(d, mut name))
@@ -134,7 +140,7 @@ fn restored_op_is_inert(
     c: Clock,
     r: Random,
     tasks: Tasks,
-) -> Result[(), store.Error] waits {
+) -> Result[(), store.Error] {
     let parent = scratch(d)
     let backup = scratch(d)
     let child = scratch(d)
@@ -200,7 +206,7 @@ fn restored_op_is_inert(
 }
 
 @test
-fn preview_command_without_grant(c: Clock) -> Result[(), ()] waits {
+fn preview_command_without_grant(c: Clock) -> Result[(), ()] {
     let routes = place.resolver(c, 1000)
     let input: std.json.Format[u64] = result.unwrap(std.json.typed())
     let cmd = result

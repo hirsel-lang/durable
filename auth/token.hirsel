@@ -151,7 +151,7 @@ pub fn bind_scoped(
     issuer: u8,
     service: Sender[std.stream_watch.Probe],
     clock: Clock,
-) -> Result[runner.LiveBinding, runner.BindRefusal] waits {
+) -> Result[runner.LiveBinding, runner.BindRefusal] {
     if issuer < 2 || host.wall_ms(clock) >= access.expires_at_ms {
         return Error(Rejected)
     }

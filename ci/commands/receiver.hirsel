@@ -65,19 +65,19 @@ fn notes_binding() -> coordination.command.Binding[ReceiverTables, Bytes, Bytes,
 }
 
 type Grant: send {
-    keys: jwtbind.PublicGrant,
+    keys: runner.jwtbind.PublicGrant,
     route: coordination.command.Route
 }
 
 fn share(g: Grant) -> Grant {
-    Grant(keys: jwtbind.share_public(g.keys), route: clone(g.route))
+    Grant(keys: runner.jwtbind.share_public(g.keys), route: clone(g.route))
 }
 
 fn bind_public(
     g: Grant,
     token: Bytes,
-) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal] waits {
-    jwtbind.bind_public(g.keys, token)
+) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal] {
+    runner.jwtbind.bind_public(g.keys, token)
 }
 
 fn claim(g: Grant, req: runner.ClaimRequest) -> Result[runner.Claimed, ()] {
@@ -225,6 +225,7 @@ fn http_config() -> std.http.Config {
         ip_sockets_max: 2u64,
         refuse_max: 1u64,
         refuse_ms: 1000u64,
+        retry_after_s: Some(1),
         inbox_cap: 8u64,
         head_max: 8192u64,
         fields_max: 64u64,
@@ -258,7 +259,7 @@ fn start_receiver(
     n: Net,
     g: Grant,
     trace_sink: Telemetry,
-) -> shared.Server waits {
+) -> shared.Server {
     let grants: runner.Grants[
         Grant,
         ReceiverTables,
@@ -338,9 +339,9 @@ fn start_receiver(
     shared.start_place(take config)
 }
 
-fn verifier(c: Clock, authority: u8) -> jwtbind.PublicVerifier {
-    let issuer = jwtbind.issuer_defaults("kit.test", "merchant", authority, std.jwt.allow(EdDsa))
-    result.unwrap(jwtbind.static_verifier(take issuer, shared.PUBLIC_KEYS, c))
+fn verifier(c: Clock, authority: u8) -> runner.jwtbind.PublicVerifier {
+    let issuer = runner.jwtbind.issuer_defaults("kit.test", "merchant", authority, std.jwt.allow(EdDsa))
+    result.unwrap(runner.jwtbind.static_verifier(take issuer, shared.PUBLIC_KEYS, c))
 }
 
 pub fn main(
@@ -352,7 +353,7 @@ pub fn main(
     trace_sink: Telemetry,
     argv: Args,
     out: Stdout,
-) -> Result[(), Exit] waits {
+) -> Result[(), Exit] {
     let mode = option.unwrap(args.get(argv, 0))
     let mut opening = shared.settings()
     opening.settings.resident_limit = Some(16777216)
@@ -452,9 +453,9 @@ pub fn main(
             9u8
         }
         let state = verifier(auth, authority)
-        let grant = jwtbind.public_grant(state)
+        let grant = runner.jwtbind.public_grant(state)
         let identity = result
-            .unwrap(jwtbind.verify_public(grant, string.as_bytes(shared.SESSION_TWO)))
+            .unwrap(runner.jwtbind.verify_public(grant, string.as_bytes(shared.SESSION_TWO)))
         shared.require(
             identity.caller.issuer == authority && identity.caller.subject == b"checkout",
             "fixture authority",

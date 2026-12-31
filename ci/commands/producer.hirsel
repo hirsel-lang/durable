@@ -128,10 +128,12 @@ fn target() -> coordination.command.Target {
 
 fn worker(
     g: Link,
+    _reader: store.Reader,
+    _snapshot: store.Snapshot,
     ctx: runner.TriggerContext,
     caller: runner.Caller,
     take job: coordination.command.Job,
-) -> Result[(), Capacity] waits {
+) -> Result[(), Capacity] {
     shared.require(caller.issuer == 0 && caller.subject == b"worker", "unexpected trigger author")
     let mut limits = std.http_client.limits(4096)
     limits.redirects = Return
@@ -368,7 +370,7 @@ fn serve(
     trace_sink: Telemetry,
     url: String,
     count: u64,
-) waits {
+) {
     let mut roots: Bytes = list.new()
     result.unwrap(std.file.read(dir, mut roots, "ca.pem"))
     let (finished, seen): (Sender[bool], Receiver[bool]) = channel.new(32)
@@ -441,7 +443,7 @@ fn serve(
     shared.stop_receiver(take server)
 }
 
-fn inspect(db: store.Db, h: Producer, out: Stdout) waits {
+fn inspect(db: store.Db, h: Producer, out: Stdout) {
     for k in [b"intents", b"callbacks", b"result", b"declined", b"notes", b"rejections"] {
         shared.print_count(db, h.values, k, out)
     }
@@ -545,7 +547,7 @@ pub fn main(
     trace_sink: Telemetry,
     argv: Args,
     out: Stdout,
-) -> Result[(), Exit] waits {
+) -> Result[(), Exit] {
     let mode = option.unwrap(args.get(argv, 0))
     let mut count = 0u64
     if let Some(text) = args.get(argv, 1) {

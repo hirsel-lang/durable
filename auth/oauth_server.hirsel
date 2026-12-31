@@ -836,7 +836,7 @@ fn bounded[S: send](
         Region,
         mut std.http.Responder,
         S,
-    ) -> Result[std.http.Outcome, std.http.HandlerError] waits,
+    ) -> Result[std.http.Outcome, std.http.HandlerError],
 ) -> std.router.Route[S] {
     let mut route = std.router.raw(handler)
     route.body_max = Some(BODY_MAX)
@@ -853,7 +853,7 @@ pub fn mount[S: send](
         Region,
         mut std.http.Responder,
         S,
-    ) -> Result[std.http.Outcome, std.http.HandlerError] waits,
+    ) -> Result[std.http.Outcome, std.http.HandlerError],
 ) -> Result[(), std.router.AddError] {
     std.router.add(mut routes, "GET", s.data.metadata_path, std.router.raw(handler))?
     std.router.add(mut routes, "OPTIONS", s.data.metadata_path, std.router.raw(handler))?
@@ -1008,7 +1008,7 @@ fn record(mut field: Field, take value: String) {
     }
 }
 
-fn read_form(mut body: std.http.Responder) -> Result[Fields, u16] waits {
+fn read_form(mut body: std.http.Responder) -> Result[Fields, u16] {
     let mut data: Bytes = list.new()
     if let Error(e) = std.http.read_body(mut body, mut data) {
         return Error(e.status)
@@ -1093,10 +1093,10 @@ pub fn serve(
     s: Server,
     random: Random,
     signer: std.jwt.Signer,
-    session: scoped fn(std.http.Request) -> Result[Option[String], auth.Error] waits,
-    consent: scoped fn(std.http.Request, ConsentAsk) -> Result[Consent, auth.Error] waits,
-    run: scoped fn(take Step) -> Result[Reply, auth.Error] waits,
-) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    session: scoped fn(std.http.Request) -> Result[Option[String], auth.Error],
+    consent: scoped fn(std.http.Request, ConsentAsk) -> Result[Consent, auth.Error],
+    run: scoped fn(take Step) -> Result[Reply, auth.Error],
+) -> Result[std.http.Outcome, std.http.HandlerError] {
     let method = std.http.method(req)
     let path = std.http.path(req)
     if path == string.as_bytes(s.data.metadata_path) {
@@ -1132,10 +1132,10 @@ fn authorize(
     req: std.http.Request,
     s: Server,
     random: Random,
-    session: scoped fn(std.http.Request) -> Result[Option[String], auth.Error] waits,
-    consent: scoped fn(std.http.Request, ConsentAsk) -> Result[Consent, auth.Error] waits,
-    run: scoped fn(take Step) -> Result[Reply, auth.Error] waits,
-) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    session: scoped fn(std.http.Request) -> Result[Option[String], auth.Error],
+    consent: scoped fn(std.http.Request, ConsentAsk) -> Result[Consent, auth.Error],
+    run: scoped fn(take Step) -> Result[Reply, auth.Error],
+) -> Result[std.http.Outcome, std.http.HandlerError] {
     // OAuth 2.1 §4.1.2.1: without a known client and a registered redirect, never redirect.
     let Ok(Some(client_id)) = query_field(req, "client_id") else {
         return error_page(400, "missing or repeated client_id")
@@ -1330,9 +1330,9 @@ fn decide_post(
     mut body: std.http.Responder,
     s: Server,
     random: Random,
-    session: scoped fn(std.http.Request) -> Result[Option[String], auth.Error] waits,
-    run: scoped fn(take Step) -> Result[Reply, auth.Error] waits,
-) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    session: scoped fn(std.http.Request) -> Result[Option[String], auth.Error],
+    run: scoped fn(take Step) -> Result[Reply, auth.Error],
+) -> Result[std.http.Outcome, std.http.HandlerError] {
     if let Error(_) = auth.check_login_csrf(req, s.data.cfg.origin) {
         return error_page(403, "cross-site consent refused")
     }
@@ -1367,12 +1367,12 @@ fn decide_post(
 fn decide(
     s: Server,
     random: Random,
-    run: scoped fn(take Step) -> Result[Reply, auth.Error] waits,
+    run: scoped fn(take Step) -> Result[Reply, auth.Error],
     id: String,
     digest: Bytes,
     principal: String,
     approve: bool,
-) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+) -> Result[std.http.Outcome, std.http.HandlerError] {
     let (code, code_id, code_digest) = fresh(random)
     let decided = run(DecideConsent(Decision(
         id: clone(id),
@@ -1409,8 +1409,8 @@ fn token_endpoint(
     s: Server,
     random: Random,
     signer: std.jwt.Signer,
-    run: scoped fn(take Step) -> Result[Reply, auth.Error] waits,
-) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    run: scoped fn(take Step) -> Result[Reply, auth.Error],
+) -> Result[std.http.Outcome, std.http.HandlerError] {
     let mut fields = match read_form(mut body) {
         Ok(f) => f,
         Error(_) => return token_error(InvalidRequest),
@@ -1653,8 +1653,8 @@ fn register(
     mut body: std.http.Responder,
     s: Server,
     random: Random,
-    run: scoped fn(take Step) -> Result[Reply, auth.Error] waits,
-) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    run: scoped fn(take Step) -> Result[Reply, auth.Error],
+) -> Result[std.http.Outcome, std.http.HandlerError] {
     let mut data: Bytes = list.new()
     if let Error(e) = std.http.read_body(mut body, mut data) {
         return registration_error("invalid_client_metadata")

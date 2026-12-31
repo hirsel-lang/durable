@@ -259,7 +259,7 @@ pkg fn exchange_cut(
     destination: String,
     job: delivery.Job,
     query: bool,
-) -> delivery.Proof waits {
+) -> delivery.Proof {
     let Publish(item) = view job.op else {
         return NoProof
     }

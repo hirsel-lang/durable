@@ -84,7 +84,7 @@ fn afz_csrf_route(
     }
 }
 
-fn afz_serve_csrf(take job: (Listener, Clock, Tasks, auth.OriginPolicy, Receiver[u64])) waits {
+fn afz_serve_csrf(take job: (Listener, Clock, Tasks, auth.OriginPolicy, Receiver[u64])) {
     let (take listener, clock, tasks, take policy, take stop) = take job
     let mut routes: std.router.Builder[auth.OriginPolicy] = std.router.builder()
     result.unwrap(std.router.add(mut routes, "POST", "/csrf", std.router.raw(afz_csrf_route)))
@@ -113,7 +113,7 @@ fn afz_http_status(
     method: String,
     path: String,
     fields: List[(String, Bytes)],
-) -> u16 waits {
+) -> u16 {
     let mut headers: List[std.http_client.Header] = list.with_capacity(list.len(fields) + 1)
     for (name, value) in fields {
         list.push(
@@ -156,7 +156,7 @@ fn fuzz_auth_parsers_cookies_origin_redirect_and_csrf(
     c: Clock,
     r: Random,
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let mut rng = 0xa07f123456789abcu64
 
     // 1. Origin parsers: explicit bad-origin rejections + canonicalization idempotence (200 cases).
@@ -607,7 +607,7 @@ fn fuzz_auth_parsers_cookies_origin_redirect_and_csrf(
 /// oracle: 250 PRNG + structured mutations against `finish_registration` and `finish_assertion`
 /// for both Ed25519 and ES256, plus recovery & removal isolation checks.
 @test
-fn fuzz_passkey_cbor_cose_and_assertion_adversarial(r: Random) -> Result[(), store.Error] waits {
+fn fuzz_passkey_cbor_cose_and_assertion_adversarial(r: Random) -> Result[(), store.Error] {
     let (time, take hand) = provide.clock(0u64, 1000000u64)
     let mut _ticks = take hand
     let mut db = result
@@ -1160,7 +1160,7 @@ fn fuzz_session_ceremony_and_scoped_state_machine(
     d: Dir,
     r: Random,
     tasks: Tasks,
-) -> Result[(), store.Error] waits {
+) -> Result[(), store.Error] {
     let dir = scratch(d)
     let (time, take hand) = provide.clock(0u64, 1000000u64)
     let mut ticks = take hand
@@ -1625,7 +1625,7 @@ type AfzRefreshModel {
     rotated: bool
 }
 
-fn afz_oa_store_dir(take env: (Receiver[OaCall], Dir, Tasks, Clock, Random, bool)) waits {
+fn afz_oa_store_dir(take env: (Receiver[OaCall], Dir, Tasks, Clock, Random, bool)) {
     let (take calls, dir, tasks, clock, random, migrate) = take env
     let options = store.writer_opening(Directory, 134217728, store.default_settings())
     let mut db = result.unwrap(store.open(tasks, dir, clock, random, options))
@@ -1686,7 +1686,7 @@ fn afz_oa_start_dir(
     tasks: Tasks,
     r: Random,
     migrate: bool,
-) -> OaRig waits {
+) -> OaRig {
     let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 16))
     let ip_b = result.unwrap(std.net.parse_ip("::1"))
     let (take listener_b, peer_b) = result.unwrap(host.listen(n, Addr(ip: ip_b, port: 0), 16))
@@ -1778,7 +1778,7 @@ fn fuzz_oauth_server_http_and_state_machine(
     real: Clock,
     r: Random,
     tasks: Tasks,
-) -> Result[(), store.Error] waits {
+) -> Result[(), store.Error] {
     // Part A: Live HTTP server adversarial & regression suite.
     let (c, take h_clk) = provide.clock(0u64, OA_START_MS)
     let mut _hand = take h_clk

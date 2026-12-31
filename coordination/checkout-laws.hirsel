@@ -86,7 +86,7 @@ fn submit_call(
     h: Producer,
     p: reservation.order.Plan,
     rollback: bool,
-) -> bool waits {
+) -> bool {
     let args: (Producer, reservation.order.Plan, bool) = (clone(h), clone(p), rollback)
     let outcome = result
         .unwrap(store.run(
@@ -118,7 +118,7 @@ fn inspect_order(
     db: store.Db,
     h: Producer,
     id: u64,
-) -> Option[coordination.reservation.Checkout] waits {
+) -> Option[coordination.reservation.Checkout] {
     let got = result
         .unwrap(store.look(
         result.unwrap(store.reader(db)),
@@ -140,7 +140,7 @@ fn phase_work(
     h: Producer,
     terms: reservation.Terms,
     phase: reservation.Phase,
-) -> Option[delivery.Row] waits {
+) -> Option[delivery.Row] {
     let args: (Producer, reservation.Terms, reservation.Phase) = (clone(h), clone(terms), phase)
     let got = result
         .unwrap(store.look(
@@ -158,13 +158,13 @@ fn phase_work(
     take saved
 }
 
-fn observe(mut db: store.Db, h: Producer, row: delivery.Row, receipt: delivery.Proof) waits {
+fn observe(mut db: store.Db, h: Producer, row: delivery.Row, receipt: delivery.Proof) {
     act(mut db, h, Acknowledge(evidence(row, receipt)))
 }
 
 type Mark: codec + send = Doubt | Fingerprint | Revision
 
-fn park(mut db: store.Db, h: Producer, row: delivery.Row, mark: Mark) waits {
+fn park(mut db: store.Db, h: Producer, row: delivery.Row, mark: Mark) {
     let args: (Producer, runner.triggers.Id, Mark) = (clone(h), row.run, mark)
     let done = store.run(
         mut db,
@@ -200,7 +200,7 @@ fn check_park(
     h: Producer,
     id: runner.triggers.Id,
     take expected: Option[Mark],
-) waits {
+) {
     let result = result
         .unwrap(store.look(
         result.unwrap(store.reader(db)),
@@ -224,7 +224,7 @@ fn check_park(
     }
 }
 
-fn supervise_row(mut db: store.Db, h: Producer, row: delivery.Row) waits {
+fn supervise_row(mut db: store.Db, h: Producer, row: delivery.Row) {
     let wake = delivery.Wake(
         slot: clone(row.job.slot),
         generation: row.job.generation,
@@ -258,12 +258,12 @@ fn checkout_persistence(
     tasks: Tasks,
     net: Net,
     trace_sink: Telemetry,
-) -> Result[(), store.Error] waits {
+) -> Result[(), store.Error] {
     let dir = directory(root)
     let receiver = directory(root)
     let (auth_time, take auth_hand) = provide.clock(0, 1500000)
     let valid = verifier(auth_time)
-    let g = jwtbind.public_grant(valid)
+    let g = runner.jwtbind.public_grant(valid)
     let server = start_receiver(
         receiver,
         c,

@@ -191,7 +191,7 @@ pub fn bind_session(
     issuer: u8,
     clock: Clock,
     service: Sender[std.stream_watch.Probe],
-) -> Result[runner.LiveBinding, runner.BindRefusal] waits {
+) -> Result[runner.LiveBinding, runner.BindRefusal] {
     if issuer < 2 {
         return Error(Rejected)
     }

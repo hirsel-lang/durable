@@ -50,9 +50,11 @@ fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
 
 fn worker(
     _g: (),
+    _reader: store.Reader,
+    _snapshot: store.Snapshot,
     _caller: runner.Caller,
     take _job: coordination.delivery.Job,
-) -> Result[(), Capacity] waits {
+) -> Result[(), Capacity] {
     Ok(())
 }
 
@@ -67,10 +69,12 @@ fn supervisor(
 
 fn sender(
     _g: (),
+    _reader: store.Reader,
+    _snapshot: store.Snapshot,
     _ctx: runner.TriggerContext,
     _caller: runner.Caller,
     take _job: coordination.command.Job,
-) -> Result[(), Capacity] waits {
+) -> Result[(), Capacity] {
     Ok(())
 }
 
@@ -82,7 +86,13 @@ fn applied(
     Ok(list.len(n))
 }
 
-fn job_step(_g: (), _caller: runner.Caller, take _arg: Bytes) -> Result[(), Capacity] waits {
+fn job_step(
+    _g: (),
+    _reader: store.Reader,
+    _snapshot: store.Snapshot,
+    _caller: runner.Caller,
+    take _arg: Bytes,
+) -> Result[(), Capacity] {
     Ok(())
 }
 
@@ -527,7 +537,7 @@ fn number(argv: Args, i: u64) -> u64 {
     result.unwrap(int.parse(option.unwrap(args.get(argv, i))))
 }
 
-fn raw_sync(dir: Dir, clock: Clock, count: u64, size: u64) -> u64 waits {
+fn raw_sync(dir: Dir, clock: Clock, count: u64, size: u64) -> u64 {
     let mut f = result.unwrap(host.open(dir, "raw", Write))
     let mut block: Bytes = list.new()
     for _ in 0u64 .. size {
@@ -548,7 +558,7 @@ fn run_rollup(
     tasks: Tasks,
     count: u64,
     size: u64,
-) -> u64 waits {
+) -> u64 {
     let mut up_name = string.with_capacity(64)
     string.push(mut up_name, "up-")
     let up_dir = result.unwrap(host.mkdtemp(dir, mut up_name))
@@ -674,7 +684,7 @@ pub fn main(
     net: Net,
     telemetry: Telemetry,
     out: Stdout,
-) -> Result[(), WriteError] waits {
+) -> Result[(), WriteError] {
     let label = option.unwrap(args.get(argv, 0))
     let count = number(argv, 1)
     let size = number(argv, 2)

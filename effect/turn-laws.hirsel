@@ -57,7 +57,7 @@ fn issue_next(
 fn replay_reply(
     db: store.Db,
     h: Tables,
-) -> (List[Recorded], List[Bytes], Option[List[Recorded]]) waits {
+) -> (List[Recorded], List[Bytes], Option[List[Recorded]]) {
     let reader = result.unwrap(store.reader(db))
     let snap = store.snapshot(db)
     let reply = option.unwrap(result.unwrap(store.get(reader, snap, h.turns, 1)))
@@ -90,7 +90,7 @@ fn ordered_reply_power_cuts(
     tasks: Tasks,
     n: Net,
     trace_sink: Telemetry,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let w = faults.World(clock: c, random: r, net: n, telemetry: trace_sink)
     let (dir, disk) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 262144, bytes 33554432)
     let mut db = result.unwrap(store.open(tasks, dir, c, r, faults.settings()))

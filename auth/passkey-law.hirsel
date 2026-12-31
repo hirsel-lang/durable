@@ -174,7 +174,7 @@ fn check_vectors(mut tx: store.Tx, env: AssertionInput) -> Result[(), auth.Error
     Ok(())
 }
 
-fn passkey(c: Clock, r: Random, ed: bool) -> Result[(), store.Error] waits {
+fn passkey(c: Clock, r: Random, ed: bool) -> Result[(), store.Error] {
     let mut db = result
         .unwrap(store.memory(
         c,
@@ -339,11 +339,11 @@ fn passkey(c: Clock, r: Random, ed: bool) -> Result[(), store.Error] waits {
 }
 
 @test
-fn passkey_es256(c: Clock, r: Random) -> Result[(), store.Error] waits {
+fn passkey_es256(c: Clock, r: Random) -> Result[(), store.Error] {
     passkey(c, r, false)
 }
 
 @test
-fn passkey_ed25519(c: Clock, r: Random) -> Result[(), store.Error] waits {
+fn passkey_ed25519(c: Clock, r: Random) -> Result[(), store.Error] {
     passkey(c, r, true)
 }

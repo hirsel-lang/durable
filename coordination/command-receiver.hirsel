@@ -195,7 +195,7 @@ fn apply_request[H, A, R, E](
 }
 
 pub fn claim(
-    grant: jwtbind.PublicGrant,
+    grant: runner.jwtbind.PublicGrant,
     request: runner.ClaimRequest,
     decode_bytes: u64,
     authorize: scoped fn(runner.Caller, Request) -> bool,
@@ -232,7 +232,7 @@ pub fn claim(
     let Some(key) = take id else {
         return Error(())
     }
-    let identity = jwtbind.verify_public(grant, token) ?=> |_| ()
+    let identity = runner.jwtbind.verify_public(grant, token) ?=> |_| ()
     let format: std.json.Format[Wire] = std.json.typed() ?=> |_| ()
     let wire = std.json.decode_typed(format, clone(request.body), decode_bytes) ?=> |_| ()
     let unpacked: Request = std.codec.decode(std.codec.of(), wire.data) ?=> |_| ()
@@ -245,7 +245,7 @@ pub fn claim(
 pub fn endpoint[G: send, H: shareable + inert + send](
     mut reg: runner.Registry[G, H],
     endpoint: delivery.EndpointPolicy,
-    authenticate: StaticFn[fn(G, runner.ClaimRequest) -> Result[runner.Claimed, ()] waits],
+    authenticate: StaticFn[fn(G, runner.ClaimRequest) -> Result[runner.Claimed, ()]],
     verify: StaticFn[fn(store.Tx, H, runner.Caller, Wire) -> Result[(), ()]],
     accept: StaticFn[fn(mut store.Tx, H, inbox.Verified, take Wire) -> Result[Wire, ()]],
 ) -> Result[(), runner.RegisterError] {

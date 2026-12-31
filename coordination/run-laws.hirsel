@@ -93,7 +93,7 @@ fn run_server(
     tasks: Tasks,
     dir: Dir,
     take mode: runner.Selection,
-) -> faults.Server waits {
+) -> faults.Server {
     let mut session = runner.wire_defaults(65536, std.http_origin.native_origin())
     session.n_pool = 4194304
     let cfg: runner.PlaceConfig[
@@ -129,7 +129,7 @@ fn run_server(
     faults.start_place(take cfg)
 }
 
-fn run_client(w: faults.World, tasks: Tasks, addr: Addr, id: Bytes) -> runner.fixture.Client waits {
+fn run_client(w: faults.World, tasks: Tasks, addr: Addr, id: Bytes) -> runner.fixture.Client {
     result
         .unwrap(runner.fixture.client_at(
         tasks,
@@ -149,7 +149,7 @@ fn run_client(w: faults.World, tasks: Tasks, addr: Addr, id: Bytes) -> runner.fi
 fn run_write(
     mut client: runner.fixture.Client,
     take sample: Sample,
-) -> Result[u64, RunError] waits {
+) -> Result[u64, RunError] {
     let entry = runner.fixture.transact_entry(code.describe(append_sample))
     let Returned(
         take answer,
@@ -159,7 +159,7 @@ fn run_write(
     take answer
 }
 
-fn run_read(mut client: runner.fixture.Client) -> List[Sample] waits {
+fn run_read(mut client: runner.fixture.Client) -> List[Sample] {
     let entry = runner.fixture.transact_entry(code.describe(read_samples))
     let Returned(
         Ok(take rows),
@@ -179,7 +179,7 @@ type RunWorker: send {
     resume: Receiver[()]
 }
 
-fn run_pair(take worker: RunWorker) -> u64 waits {
+fn run_pair(take worker: RunWorker) -> u64 {
     let RunWorker(
         w,
         tasks,
@@ -212,7 +212,7 @@ fn concurrent_runs(
     tasks: Tasks,
     n: Net,
     trace_sink: Telemetry,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let w = faults.World(clock: c, random: r, net: n, telemetry: trace_sink)
     let (dir, mount) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 262144, bytes 33554432)
     let server = run_server(w, tasks, dir, Current(0))

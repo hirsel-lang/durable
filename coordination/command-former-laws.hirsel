@@ -7,7 +7,7 @@ type SavedStore: codec {
     request: Bytes
 }
 
-fn saved_course(w: faults.World, tasks: Tasks, saved: SavedStore) -> Course waits {
+fn saved_course(w: faults.World, tasks: Tasks, saved: SavedStore) -> Course {
     let mut start = fresh_course()
     let (dir, mount) = std.sim.fs.mount(tasks, w.clock, std.sim.fs.new(), 262144, bytes 33554432)
     for file in saved.files {
@@ -38,7 +38,7 @@ type CutMount: send {
     gates: Receiver[std.sim.fs.ServeGate]
 }
 
-fn serve_cut(take job: CutMount) -> std.sim.fs.Fs waits {
+fn serve_cut(take job: CutMount) -> std.sim.fs.Fs {
     let CutMount(image: take saved, clock, port: take port, gates: take gates) = take job
     let mut image = take saved
     let mut plan = std.sim.world.plan(0)
@@ -62,7 +62,7 @@ fn serve_cut(take job: CutMount) -> std.sim.fs.Fs waits {
 
 // The upgrade a producer goes through: Runner migrates the Store, records the
 // new release and ends without serving.
-fn install_books(w: faults.World, tasks: Tasks, dir: Dir) -> Option[String] waits {
+fn install_books(w: faults.World, tasks: Tasks, dir: Dir) -> Option[String] {
     let (notes, _seen): (Sender[faults.Note], Receiver[faults.Note]) = channel.new(1)
     let mut cfg = books_config(w, dir, tasks, w.net, notes)
     // A worker run cut short is held across releases until the install releases it.
@@ -136,7 +136,7 @@ fn adopt_others(mut tx: store.Tx, env: (Books, Bytes)) -> Result[(), command.Err
 }
 
 // The new callback adopts the waiting commands. Returns why it did not finish.
-fn adopt_all(w: faults.World, tasks: Tasks, dir: Dir, old: Bytes) -> Option[String] waits {
+fn adopt_all(w: faults.World, tasks: Tasks, dir: Dir, old: Bytes) -> Option[String] {
     let Ok(take opened) = store.open(tasks, dir, w.clock, w.random, faults.settings()) else {
         return Some("the Store did not open")
     }
@@ -165,7 +165,7 @@ fn look_books[T: send](
     mut course: Course,
     old: Bytes,
     f: fn(mut store.Tx, (Books, Bytes)) -> Result[T, command.Error],
-) -> T waits {
+) -> T {
     let (
         dir,
         mount,
@@ -195,7 +195,7 @@ fn upgrade_cut(
     tasks: Tasks,
     take image: std.sim.fs.Fs,
     after: u64,
-) -> (std.sim.fs.Fs, bool) waits {
+) -> (std.sim.fs.Fs, bool) {
     cut_step(w, tasks, take image, after, None)
 }
 
@@ -207,7 +207,7 @@ fn cut_step(
     take image: std.sim.fs.Fs,
     after: u64,
     old: Option[Bytes],
-) -> (std.sim.fs.Fs, bool) waits {
+) -> (std.sim.fs.Fs, bool) {
     let (dir, port) = provide.dir(bytes 262144)
     let (
         gate,
@@ -237,7 +237,7 @@ fn cut_step(
     (take after_cut, cut)
 }
 
-fn upgraded(w: faults.World, tasks: Tasks, mut course: Course) -> bool waits {
+fn upgraded(w: faults.World, tasks: Tasks, mut course: Course) -> bool {
     let (
         dir,
         mount,
@@ -324,7 +324,7 @@ fn full_queue(mut tx: store.Tx, env: (Books, u64)) -> Result[List[u64], command.
     submit_all(mut tx, ((clone(h) : Books), [Submit(value: 1, broken: false, abort: false)]))
 }
 
-fn check_full(w: faults.World, tasks: Tasks, mut course: Course, charged: u64) waits {
+fn check_full(w: faults.World, tasks: Tasks, mut course: Course, charged: u64) {
     let (
         dir,
         mount,
@@ -351,7 +351,7 @@ fn upgrade_course(
     tasks: Tasks,
     saved: SavedStore,
     power: bool,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let later = CommandCase(
         batches: [
             Batch(
@@ -410,7 +410,7 @@ fn upgrade_course(
     Ok(())
 }
 
-fn upgraded_course(w: faults.World, tasks: Tasks, saved: SavedStore) -> Course waits {
+fn upgraded_course(w: faults.World, tasks: Tasks, saved: SavedStore) -> Course {
     let mut course = saved_course(w, tasks, saved)
     let (
         take image,
@@ -427,7 +427,7 @@ fn adopt_course(
     tasks: Tasks,
     saved: SavedStore,
     power: bool,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let drained = CommandCase(batches: list.new(), faults: list.new())
     let mut course = upgraded_course(w, tasks, saved)
     let old = option.unwrap(look_books(w, tasks, mut course, b"", pin_of))
@@ -504,7 +504,7 @@ fn upgraded_lost_reply_stop(
     tasks: Tasks,
     n: Net,
     trace_sink: Telemetry,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let w = faults.World(clock: c, random: r, net: n, telemetry: trace_sink)
     upgrade_course(w, tasks, saved_store(REPLY_LOST), false)
 }
@@ -516,7 +516,7 @@ fn upgraded_lost_reply_power_cut(
     tasks: Tasks,
     n: Net,
     trace_sink: Telemetry,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let w = faults.World(clock: c, random: r, net: n, telemetry: trace_sink)
     upgrade_course(w, tasks, saved_store(REPLY_LOST), true)
 }
@@ -528,7 +528,7 @@ fn upgraded_failed_callback_stop(
     tasks: Tasks,
     n: Net,
     trace_sink: Telemetry,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let w = faults.World(clock: c, random: r, net: n, telemetry: trace_sink)
     upgrade_course(w, tasks, saved_store(CALLBACK_FAILED), false)
 }
@@ -540,7 +540,7 @@ fn upgraded_failed_callback_power_cut(
     tasks: Tasks,
     n: Net,
     trace_sink: Telemetry,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let w = faults.World(clock: c, random: r, net: n, telemetry: trace_sink)
     upgrade_course(w, tasks, saved_store(CALLBACK_FAILED), true)
 }
@@ -552,7 +552,7 @@ fn adopted_lost_reply_stop(
     tasks: Tasks,
     n: Net,
     trace_sink: Telemetry,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let w = faults.World(clock: c, random: r, net: n, telemetry: trace_sink)
     adopt_course(w, tasks, saved_store(REPLY_LOST), false)
 }
@@ -564,7 +564,7 @@ fn adopted_lost_reply_power_cut(
     tasks: Tasks,
     n: Net,
     trace_sink: Telemetry,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let w = faults.World(clock: c, random: r, net: n, telemetry: trace_sink)
     adopt_course(w, tasks, saved_store(REPLY_LOST), true)
 }
@@ -576,7 +576,7 @@ fn adopted_failed_callback_stop(
     tasks: Tasks,
     n: Net,
     trace_sink: Telemetry,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let w = faults.World(clock: c, random: r, net: n, telemetry: trace_sink)
     adopt_course(w, tasks, saved_store(CALLBACK_FAILED), false)
 }
@@ -588,7 +588,7 @@ fn adopted_failed_callback_power_cut(
     tasks: Tasks,
     n: Net,
     trace_sink: Telemetry,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let w = faults.World(clock: c, random: r, net: n, telemetry: trace_sink)
     adopt_course(w, tasks, saved_store(CALLBACK_FAILED), true)
 }

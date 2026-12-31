@@ -68,7 +68,7 @@ fn intake_observe(
     staged: List[store.BlobInfo],
     published: bool,
     cleaned: bool,
-) waits {
+) {
     let reader = result.unwrap(store.reader(db))
     for k in 0u64 .. list.len(staged) {
         let job = result.unwrap(store.get(reader, s, h.jobs, k))
@@ -91,7 +91,7 @@ fn intake_observe(
 }
 
 @test
-fn intake_power_cut(c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+fn intake_power_cut(c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] {
     let (dir, mount) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 262144, bytes 33554432)
     let mut db = result.unwrap(store.open(tasks, dir, c, r, faults.settings()))
     let h = result.unwrap(store.bind_declaration(mut db, Migrate, intake_schema))

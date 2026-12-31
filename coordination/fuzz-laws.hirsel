@@ -73,7 +73,7 @@ fn fuzz_fanout_outbox_delivery_fencing_and_clock_rollback(
     root: Dir,
     r: Random,
     tasks: Tasks,
-) -> Result[(), store.Error] waits {
+) -> Result[(), store.Error] {
     let dir = directory(root)
     let (time, take hand) = provide.clock(0u64, 500000u64)
     let mut ticks = take hand
@@ -818,7 +818,7 @@ fn fuzz_reservation_quota_and_checkout_state_machine(
     root: Dir,
     r: Random,
     tasks: Tasks,
-) -> Result[(), store.Error] waits {
+) -> Result[(), store.Error] {
     let dir = directory(root)
     let (time, take hand) = provide.clock(0u64, 50000u64)
     let mut ticks = take hand
@@ -1240,7 +1240,7 @@ fn fuzz_command_stream_fencing_quota_and_claim_parser(
     root: Dir,
     r: Random,
     tasks: Tasks,
-) -> Result[(), store.Error] waits {
+) -> Result[(), store.Error] {
     let dir = directory(root)
     let (time, take hand) = provide.clock(0u64, 10000u64)
     let mut _ticks = take hand
@@ -1482,7 +1482,7 @@ fn fuzz_command_stream_fencing_quota_and_claim_parser(
     // Part B: Adversarial parser fuzzing of `delivery.claim` and `command.claim` (250 cases).
     let (auth_time, take auth_hand) = provide.clock(0u64, 1500000u64)
     let vstate = verifier(auth_time)
-    let grant = jwtbind.public_grant(vstate)
+    let grant = runner.jwtbind.public_grant(vstate)
     let valid_op = reservation_op(1, Reserve)
     let d_fmt: std.json.Format[delivery.Wire] = result.unwrap(std.json.typed())
     let mut d_txt = string.new()

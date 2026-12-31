@@ -310,7 +310,7 @@ fn token_call(
     take form: Form,
     take access: Option[String],
     deadline_ns: u64,
-) -> Result[Reply, OAuth2Error] waits {
+) -> Result[Reply, OAuth2Error] {
     let refresh: String = clone(form.uses)
     let sealing = match take access {
         Some(take a) => Some(Sealing(access: take a, refresh: take refresh)),
@@ -465,7 +465,7 @@ fn code_grant(
     client_secret: Option[Secret[Bytes]],
     take access: Option[String],
     deadline_ns: u64,
-) -> Result[Reply, OAuth2Error] waits {
+) -> Result[Reply, OAuth2Error] {
     if code_text == "" {
         return Error(Local(Rejected))
     }
@@ -490,7 +490,7 @@ pub fn exchange_oidc(
     code_text: String,
     client_secret: Option[Secret[Bytes]],
     deadline_ns: u64,
-) -> Result[String, Error] waits {
+) -> Result[String, Error] {
     let now = host.wall_ms(x.clock)
     let found = store.get(reader, snap, t.ceremonies, state) ?=> |_| Unavailable
     let row = bound_ceremony(found, store.snapshot_identity(snap), now, browser)?

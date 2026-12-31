@@ -45,12 +45,18 @@ fn send(
     g: Delivery,
     key: Bytes,
     take command: Command,
-) -> Option[Result[effect.place.Ack, effect.place.Error]] waits {
+) -> Option[Result[effect.place.Ack, effect.place.Error]] {
     result.unwrap(channel.send(g.notices, Sent(clone(key))))
     effect.place.send(g.routes, key, take command)
 }
 
-fn execute(g: Grant, _caller: runner.Caller, take command: Command) -> Result[u64, Capacity] waits {
+fn execute(
+    g: Grant,
+    _reader: store.Reader,
+    _snapshot: store.Snapshot,
+    _caller: runner.Caller,
+    take command: Command,
+) -> Result[u64, Capacity] {
     match g {
         Front => fail("attempt grant"),
         Attempt(ctx, delivery) => {
@@ -225,7 +231,7 @@ fn response_status(head: std.http_client.ResponseHead) -> (u16, bool) {
     (std.http_client.status(head), false)
 }
 
-fn post(n: Net, c: Clock, addr: Addr, key: Bytes, data: Bytes) -> (u16, Bytes, bool) waits {
+fn post(n: Net, c: Clock, addr: Addr, key: Bytes, data: Bytes) -> (u16, Bytes, bool) {
     let mut headers: List[std.http_client.Header] = list.new()
     list.push(
         mut headers,
@@ -268,7 +274,7 @@ fn start_inbox(
     seen: Sender[Notice],
     take backing: runner.Backing,
     reopen: bool,
-) -> runner.fixture.Fixture waits {
+) -> runner.fixture.Fixture {
     let (budget_log, _) = provide.stderr(bytes 0, None)
     let bind = runner.Mint(
         seed: seed(pool, c, seen),
@@ -310,6 +316,7 @@ fn start_inbox(
         ip_sockets_max: 2u64,
         refuse_max: 1u64,
         refuse_ms: 1000u64,
+        retry_after_s: Some(1),
         inbox_cap: 8u64,
         head_max: 8192u64,
         fields_max: 64u64,
@@ -405,7 +412,7 @@ fn keyed_delivery(
     tasks: Tasks,
     n: Net,
     trace_sink: Telemetry,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (seen, events): (Sender[Notice], Receiver[Notice]) = channel.new(8)
     let (peer_net, peer_port) = provide.net(bytes 65536)
     let remote = task.spawn(tasks, bytes 1048576, take peer_port, peer)
@@ -496,7 +503,7 @@ fn lost_ack_reopen(
     tasks: Tasks,
     n: Net,
     trace_sink: Telemetry,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let mut name = string.with_capacity(64)
     string.push(mut name, "retry-")
     let dir = result.unwrap(host.mkdtemp(root, mut name))

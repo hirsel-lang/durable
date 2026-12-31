@@ -37,7 +37,13 @@ fn address(place: Bytes, op: String) -> effect.place.PlaceRef {
     )
 }
 
-fn worker(g: Seed, _caller: runner.Caller, take job: delivery.Job) -> Result[(), Capacity] waits {
+fn worker(
+    g: Seed,
+    _reader: store.Reader,
+    _snapshot: store.Snapshot,
+    _caller: runner.Caller,
+    take job: delivery.Job,
+) -> Result[(), Capacity] {
     let mut limits = std.http_client.limits(4096)
     limits.redirects = Return
     limits.conns_max = 1
@@ -81,7 +87,7 @@ fn worker(g: Seed, _caller: runner.Caller, take job: delivery.Job) -> Result[(),
 fn work_body(
     mut ctx: runner.steps.Ctx[delivery.Grant],
     take job: delivery.Job,
-) -> Result[(), runner.steps.StepError[()]] waits {
+) -> Result[(), runner.steps.StepError[()]] {
     delivery.drive(mut ctx, take job, code.describe(fold))
 }
 
@@ -231,14 +237,14 @@ fn action(mut tx: store.Tx, env: (Producer, Action)) -> Result[(), ()] {
     Ok(())
 }
 
-fn act(mut db: store.Db, h: Producer, take cmd: Action) waits {
+fn act(mut db: store.Db, h: Producer, take cmd: Action) {
     let performed = store.run(mut db, None, ((clone(h) : Producer), take cmd), action)
     faults.committed(mut db, take performed)
 }
 
 type ReadWork: codec + send = Target(Bytes) | Version(u64)
 
-fn work(db: store.Db, h: Producer, take which: ReadWork) -> delivery.Row waits {
+fn work(db: store.Db, h: Producer, take which: ReadWork) -> delivery.Row {
     let looked = result
         .unwrap(store.look(
         result.unwrap(store.reader(db)),
@@ -262,7 +268,7 @@ fn evidence(row: delivery.Row, observation: delivery.Proof) -> delivery.Ack {
     delivery.Ack(job: clone(row.job), run: row.run, proof: clone(observation))
 }
 
-fn summary(db: store.Db, h: Producer) -> (fanout.Status, outbox.State) waits {
+fn summary(db: store.Db, h: Producer) -> (fanout.Status, outbox.State) {
     let observed = result
         .unwrap(store.look(
         result.unwrap(store.reader(db)),
@@ -292,7 +298,7 @@ fn fanout_publication(
     tasks: Tasks,
     net: Net,
     trace_sink: Telemetry,
-) -> Result[(), store.Error] waits {
+) -> Result[(), store.Error] {
     let producer_dir = directory(root)
     let sink_dir = directory(root)
     let (auth_time, take auth_hand) = provide.clock(0, 1500000)
@@ -303,7 +309,7 @@ fn fanout_publication(
         r,
         tasks,
         net,
-        jwtbind.public_grant(valid),
+        runner.jwtbind.public_grant(valid),
         trace_sink,
         code.describe(receiver_register),
     )

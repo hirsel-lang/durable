@@ -72,7 +72,7 @@ fn effect_cases() -> std.prop.Gen[EffectCase] {
     )
 }
 
-type Errand: codec {
+type Errand: codec + readable + buildable {
     number: u64,
     value: u64
 }
@@ -101,7 +101,7 @@ fn take_errand(
     body: Bytes,
     fault: faults.PeerFault,
     notes: Sender[faults.Note],
-) -> (u64, Bytes) waits {
+) -> (u64, Bytes) {
     let key = faults.request_key(head)
     let errand = result.unwrap(std.json.decode_typed(errand_format(), clone(body), 4096))
     list.push(mut far.order, errand.number)
@@ -131,7 +131,7 @@ fn take_errand(
     take reply
 }
 
-fn far_side(take job: faults.FaultPeer[FarSide]) -> faults.PeerEnd[FarSide] waits {
+fn far_side(take job: faults.FaultPeer[FarSide]) -> faults.PeerEnd[FarSide] {
     faults.pump(take job, take_errand)
 }
 
@@ -167,7 +167,7 @@ fn run_errand(
     g: ErrandGrant,
     take job: place.Command,
     horizon_ms: Option[u64],
-) -> Result[place.Ack, Capacity] waits {
+) -> Result[place.Ack, Capacity] {
     let mut limits = std.http_client.limits(4096)
     limits.redirects = Return
     limits.conns_max = 1
@@ -201,25 +201,31 @@ fn run_errand(
 
 fn never_again(
     g: ErrandGrant,
+    _reader: store.Reader,
+    _snapshot: store.Snapshot,
     _caller: runner.Caller,
     take job: place.Command,
-) -> Result[place.Ack, Capacity] waits {
+) -> Result[place.Ack, Capacity] {
     run_errand(g, take job, None)
 }
 
 fn already_closed(
     g: ErrandGrant,
+    _reader: store.Reader,
+    _snapshot: store.Snapshot,
     _caller: runner.Caller,
     take job: place.Command,
-) -> Result[place.Ack, Capacity] waits {
+) -> Result[place.Ack, Capacity] {
     run_errand(g, take job, Some(0))
 }
 
 fn within_hour(
     g: ErrandGrant,
+    _reader: store.Reader,
+    _snapshot: store.Snapshot,
     _caller: runner.Caller,
     take job: place.Command,
-) -> Result[place.Ack, Capacity] waits {
+) -> Result[place.Ack, Capacity] {
     run_errand(g, take job, Some(3600000))
 }
 
@@ -269,7 +275,7 @@ fn errand_register(
     runner.granted(mut reg, code.describe(within_hour), 131072, runner.DEFAULT_STEPS)
 }
 
-fn start_errands(w: faults.World, dir: Dir, tasks: Tasks, outside: Net) -> faults.Server waits {
+fn start_errands(w: faults.World, dir: Dir, tasks: Tasks, outside: Net) -> faults.Server {
     let mint = runner.Mint(
         seed: ErrandLink(net: outside, clock: w.clock, tasks),
         mint: errand_mint,
@@ -383,7 +389,7 @@ fn audit_effects(
     sent: List[Emitted],
     far: FarSide,
     poke: bool,
-) -> Result[EffectAudit, String] waits {
+) -> Result[EffectAudit, String] {
     let reader = result.unwrap(store.reader(db))
     let snap = store.snapshot(db)
     let mut parked: List[runner.triggers.Id] = list.new()
@@ -442,7 +448,8 @@ fn audit_effects(
                         | runner.triggers.Gone
                         | runner.triggers.Cancelled
                         | runner.triggers.Cap
-                        | runner.triggers.ReplyMax(..),
+                        | runner.triggers.ReplyMax(..)
+                        | runner.triggers.ArgumentLimit(..),
                 )
                 | effect.Inherited
                 | effect.Unknown => return Error("errand \(number) ended in an impossible state"),
@@ -484,7 +491,7 @@ fn serve_errands(
     faults_to_apply: List[faults.PeerFault],
     ending: faults.Ending,
     owed: bool,
-) -> Result[PeerHistory, String] waits {
+) -> Result[PeerHistory, String] {
     let (notes, seen): (Sender[faults.Note], Receiver[faults.Note]) = channel.new(4096)
     let PeerHistory(far: take far, line: take line, asked: previous) = take history
     let mut asked = previous
@@ -524,7 +531,7 @@ fn serve_errands(
     Ok(PeerHistory(far: take after, line: take next, asked))
 }
 
-fn effect_case(take input: std.prop.Case[EffectCase, faults.World]) -> Result[(), String] waits {
+fn effect_case(take input: std.prop.Case[EffectCase, faults.World]) -> Result[(), String] {
     let w = input.context
     let tasks = input.tasks
     let mut history = fresh_peer()
@@ -598,7 +605,7 @@ fn generated_effects(
     tasks: Tasks,
     n: Net,
     trace_sink: Telemetry,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let mut cfg = std.prop.config()
     cfg.seed = 5519
     cfg.cases = 96

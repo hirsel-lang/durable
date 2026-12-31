@@ -95,7 +95,7 @@ fn oa_tx(
     )
 }
 
-fn oa_store(take env: (Receiver[OaCall], Clock, Random)) waits {
+fn oa_store(take env: (Receiver[OaCall], Clock, Random)) {
     let (take calls, clock, random) = take env
     let mut db = result
         .unwrap(store.memory(
@@ -190,7 +190,7 @@ fn oa_route(
     arena: Region,
     mut body: std.http.Responder,
     state: OaState,
-) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+) -> Result[std.http.Outcome, std.http.HandlerError] {
     let signer = std.jwt.signer(EdDsa, state.random, secret.share(state.key))
     oauth_server.serve(
         req,
@@ -222,7 +222,7 @@ fn oa_route(
                 take app,
             ))
         },
-        scoped fn(take step: oauth_server.Step) -> Result[oauth_server.Reply, auth.Error] waits {
+        scoped fn(take step: oauth_server.Step) -> Result[oauth_server.Reply, auth.Error] {
             let (
                 answer,
                 replies,
@@ -236,7 +236,7 @@ fn oa_route(
     )
 }
 
-fn oa_serve(take args: (List[Listener], Clock, Tasks, OaState, Receiver[u64])) waits {
+fn oa_serve(take args: (List[Listener], Clock, Tasks, OaState, Receiver[u64])) {
     let (take sockets, c, tasks, take state, take stop) = take args
     let mut routes: std.router.Builder[OaState] = std.router.builder()
     result.unwrap(oauth_server.mount(mut routes, state.server, oa_route))
@@ -273,19 +273,19 @@ type OaRig {
     calls: Sender[OaCall],
     server: Task[()],
     db: Task[()],
-    mcp: jwtbind.PublicVerifier,
-    other: jwtbind.PublicVerifier
+    mcp: runner.jwtbind.PublicVerifier,
+    other: runner.jwtbind.PublicVerifier
 }
 
-fn oa_verifier(issuer: String, audience: String, c: Clock) -> jwtbind.PublicVerifier {
-    let i = jwtbind.issuer_defaults(clone(issuer), clone(audience), 9u8, std.jwt.allow(EdDsa))
-    match jwtbind.static_verifier(take i, JWKS, c) {
+fn oa_verifier(issuer: String, audience: String, c: Clock) -> runner.jwtbind.PublicVerifier {
+    let i = runner.jwtbind.issuer_defaults(clone(issuer), clone(audience), 9u8, std.jwt.allow(EdDsa))
+    match runner.jwtbind.static_verifier(take i, JWKS, c) {
         Ok(take v) => take v,
         Error(_) => fail("the law issuer was refused"),
     }
 }
 
-fn oa_start(n: Net, real: Clock, c: Clock, tasks: Tasks, r: Random) -> OaRig waits {
+fn oa_start(n: Net, real: Clock, c: Clock, tasks: Tasks, r: Random) -> OaRig {
     oa_start_with(
         n,
         real,
@@ -311,7 +311,7 @@ fn oa_start_with(
     refresh_ttl_ms: u64,
     used_client_idle_ms: u64,
     take trusted_proxy: Option[oauth_server.TrustedProxy],
-) -> OaRig waits {
+) -> OaRig {
     let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 16))
     let ip_b = result.unwrap(std.net.parse_ip("::1"))
     let (take listener_b, peer_b) = result.unwrap(host.listen(n, Addr(ip: ip_b, port: 0), 16))
@@ -384,7 +384,7 @@ fn oa_start_with(
     )
 }
 
-fn oa_end(take rig: OaRig) waits {
+fn oa_end(take rig: OaRig) {
     let OaRig(
         stop: take stop,
         calls: take calls,
@@ -415,7 +415,7 @@ fn oa_http(
     target: String,
     headers: List[(String, String)],
     body: String,
-) -> (std.http_client.ResponseHead, String) waits {
+) -> (std.http_client.ResponseHead, String) {
     oa_http_at(rig, rig.addr, method, target, headers, body)
 }
 
@@ -426,7 +426,7 @@ fn oa_http_at(
     target: String,
     headers: List[(String, String)],
     body: String,
-) -> (std.http_client.ResponseHead, String) waits {
+) -> (std.http_client.ResponseHead, String) {
     let mut fields: List[std.http_client.Header] = list.new()
     let mut typed = false
     for (k, v) in headers {
@@ -471,7 +471,7 @@ fn oa_http_at(
 
 fn oa_finish_http(
     take connection: std.http_client.Connection,
-) -> (std.http_client.ResponseHead, String) waits {
+) -> (std.http_client.ResponseHead, String) {
     let mut client = take connection
     result.unwrap(std.http_client.finish_request(mut client, 4096))
     let mut reply: Bytes = list.with_capacity(4096)
@@ -526,8 +526,8 @@ fn oa_json(body: String, pointer: String) -> Option[String] {
     }
 }
 
-fn oa_subject(v: jwtbind.PublicVerifier, token: String) -> Option[String] {
-    match jwtbind.verify_public(jwtbind.public_grant(v), string.as_bytes(token)) {
+fn oa_subject(v: runner.jwtbind.PublicVerifier, token: String) -> Option[String] {
+    match runner.jwtbind.verify_public(runner.jwtbind.public_grant(v), string.as_bytes(token)) {
         Ok(bound) => Some(result.unwrap(string.from_utf8(clone(bound.caller.subject)))),
         Error(_) => None,
     }
@@ -589,12 +589,12 @@ fn oa_intent(
     client_id: String,
     redirect: String,
     audience: String,
-) -> (String, String) waits {
+) -> (String, String) {
     oa_page(rig, oa_authorize_target(client_id, redirect, "S256", audience), oa_as(principal))
 }
 
 /// The intent and POST Origin of a consent page for OA_CLI that the hook binds to `app`.
-fn oa_rendered(rig: OaRig, principal: String, app: String) -> (String, String) waits {
+fn oa_rendered(rig: OaRig, principal: String, app: String) -> (String, String) {
     let mut value = string.from("=")
     string.push(mut value, app)
     oa_page(
@@ -604,7 +604,7 @@ fn oa_rendered(rig: OaRig, principal: String, app: String) -> (String, String) w
     )
 }
 
-fn oa_page(rig: OaRig, target: String, headers: List[(String, String)]) -> (String, String) waits {
+fn oa_page(rig: OaRig, target: String, headers: List[(String, String)]) -> (String, String) {
     let (head, page) = oa_http(rig, "GET", target, headers, "")
     assert(std.http_client.status(head) == 200)
     assert(oa_header(head, b"X-Frame-Options") == Some("DENY"))
@@ -620,7 +620,7 @@ fn oa_approve(
     principal: String,
     intent: String,
     origin: String,
-) -> std.http_client.ResponseHead waits {
+) -> std.http_client.ResponseHead {
     let (
         head,
         _,
@@ -641,7 +641,7 @@ fn oa_code(
     client_id: String,
     redirect: String,
     audience: String,
-) -> String waits {
+) -> String {
     let (intent, origin) = oa_intent(rig, principal, client_id, redirect, audience)
     let head = oa_approve(rig, principal, intent, origin)
     assert(std.http_client.status(head) == 302)
@@ -656,7 +656,7 @@ fn oa_approve_now(
     rig: OaRig,
     principal: String,
     app: String,
-) -> std.http_client.ResponseHead waits {
+) -> std.http_client.ResponseHead {
     let mut value = string.from("=")
     string.push(mut value, app)
     let (
@@ -673,11 +673,11 @@ fn oa_approve_now(
 }
 
 /// A dynamic registration of a client redirecting to https://app.example/cb.
-fn oa_register(rig: OaRig) -> (std.http_client.ResponseHead, String) waits {
+fn oa_register(rig: OaRig) -> (std.http_client.ResponseHead, String) {
     oa_register_at(rig, rig.addr)
 }
 
-fn oa_register_at(rig: OaRig, addr: Addr) -> (std.http_client.ResponseHead, String) waits {
+fn oa_register_at(rig: OaRig, addr: Addr) -> (std.http_client.ResponseHead, String) {
     oa_register_with(rig, addr, [])
 }
 
@@ -685,7 +685,7 @@ fn oa_register_with(
     rig: OaRig,
     addr: Addr,
     extra: List[(String, String)],
-) -> (std.http_client.ResponseHead, String) waits {
+) -> (std.http_client.ResponseHead, String) {
     let mut headers: List[(String, String)] = [("Content-Type", "application/json")]
     for (k, v) in extra {
         list.push(mut headers, (clone(k), clone(v)))
@@ -707,7 +707,7 @@ fn oa_exchange(
     redirect: String,
     verifier: String,
     audience: Option[String],
-) -> (std.http_client.ResponseHead, String) waits {
+) -> (std.http_client.ResponseHead, String) {
     let mut pairs: List[
         (String, String),
     ] = [
@@ -727,7 +727,7 @@ fn oa_refresh(
     rig: OaRig,
     token: String,
     client_id: String,
-) -> (std.http_client.ResponseHead, String) waits {
+) -> (std.http_client.ResponseHead, String) {
     oa_http(
         rig,
         "POST",
@@ -749,14 +749,14 @@ fn oa_refused(reply: (std.http_client.ResponseHead, String), error: String) -> b
 }
 
 /// Rows in the consent, code, refresh-token and family tables and the sweep's queue.
-fn oa_rows(rig: OaRig) -> u64 waits {
+fn oa_rows(rig: OaRig) -> u64 {
     let (answer, replies): (Sender[u64], Receiver[u64]) = channel.new(1)
     result.unwrap(channel.try_send(rig.calls, Rows(take answer)))
     result.unwrap(channel.receive(replies))
 }
 
 /// Marks the law's `redeem` wrote and a transaction committed.
-fn oa_marks(rig: OaRig) -> u64 waits {
+fn oa_marks(rig: OaRig) -> u64 {
     let (answer, replies): (Sender[u64], Receiver[u64]) = channel.new(1)
     result.unwrap(channel.try_send(rig.calls, Marks(take answer)))
     result.unwrap(channel.receive(replies))
@@ -766,7 +766,7 @@ fn oa_checkpoint(rig: OaRig) {
     result.unwrap(channel.try_send(rig.calls, Checkpoint))
 }
 
-fn oa_changes(rig: OaRig) -> (u64, u64) waits {
+fn oa_changes(rig: OaRig) -> (u64, u64) {
     let (answer, replies): (Sender[(u64, u64)], Receiver[(u64, u64)]) = channel.new(1)
     result.unwrap(channel.try_send(rig.calls, Changes(take answer)))
     result.unwrap(channel.receive(replies))
@@ -785,7 +785,7 @@ fn oa_posted_code(
     intent: String,
     origin: String,
     stray: String,
-) -> String waits {
+) -> String {
     let (
         head,
         _,
@@ -801,7 +801,7 @@ fn oa_posted_code(
 }
 
 /// The access token's subject from exchanging an OA_CLI code.
-fn oa_exchanged(rig: OaRig, code: String) -> (Option[String], String) waits {
+fn oa_exchanged(rig: OaRig, code: String) -> (Option[String], String) {
     let (head, grant) = oa_exchange(rig, code, OA_CLI, OA_CLI_REDIRECT, OA_VERIFIER, None)
     assert(std.http_client.status(head) == 200)
     (
@@ -811,7 +811,7 @@ fn oa_exchanged(rig: OaRig, code: String) -> (Option[String], String) waits {
 }
 
 /// One Store step: an authorization request for an unknown client, refused after `apply`.
-fn oa_sweep(rig: OaRig) waits {
+fn oa_sweep(rig: OaRig) {
     let target = oa_authorize_target("unknown-client", OA_CLI_REDIRECT, "S256", OA_MCP)
     let (head, _) = oa_http(rig, "GET", target, [], "")
     assert(std.http_client.status(head) == 400)
@@ -827,7 +827,7 @@ fn law_oauth_round_trip_registers_consents_exchanges_and_refreshes(
     real: Clock,
     tasks: Tasks,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, _hand) = oa_clock()
     let rig = oa_start(n, real, c, tasks, r)
     let (meta, doc) = oa_http(rig, "GET", "/.well-known/oauth-authorization-server", [], "")
@@ -889,7 +889,7 @@ fn law_oauth_pkce_refuses_a_wrong_verifier_and_plain(
     real: Clock,
     tasks: Tasks,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, _hand) = oa_clock()
     let rig = oa_start(n, real, c, tasks, r)
     let (
@@ -925,7 +925,7 @@ fn law_oauth_redirect_must_match_except_a_loopback_port(
     real: Clock,
     tasks: Tasks,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, _hand) = oa_clock()
     let rig = oa_start(n, real, c, tasks, r)
     let (
@@ -1030,7 +1030,7 @@ fn law_oauth_replayed_code_is_refused_and_revokes_its_refresh(
     real: Clock,
     tasks: Tasks,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, _hand) = oa_clock()
     let rig = oa_start(n, real, c, tasks, r)
     let code = oa_code(rig, "alice", OA_CLI, OA_CLI_REDIRECT, OA_MCP)
@@ -1062,7 +1062,7 @@ fn law_oauth_code_expires_after_its_lifetime(
     real: Clock,
     tasks: Tasks,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, take wall) = oa_clock()
     let mut hand = take wall
     let rig = oa_start(n, real, c, tasks, r)
@@ -1086,7 +1086,7 @@ fn law_oauth_delayed_code_request_expires_before_redemption(
     real: Clock,
     tasks: Tasks,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, take wall) = oa_clock()
     let mut hand = take wall
     let rig = oa_start(n, real, c, tasks, r)
@@ -1149,7 +1149,7 @@ fn oa_token_refused_without_changes(
     field: String,
     replacement: Option[String],
     error: String,
-) waits {
+) {
     let mut pairs: List[(String, String)] = list.new()
     for (name, value) in valid {
         if name != field {
@@ -1169,7 +1169,7 @@ fn oa_exchange_after_missing_fields(
     client: String,
     redirect: String,
     audience: String,
-) -> String waits {
+) -> String {
     let code = oa_code(rig, principal, client, redirect, audience)
     let exchange: List[
         (String, String),
@@ -1199,7 +1199,7 @@ fn law_oauth_token_binding_and_required_fields_preserve_store(
     real: Clock,
     tasks: Tasks,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, _wall) = oa_clock()
     let rig = oa_start(n, real, c, tasks, r)
     let (head, registration) = oa_register(rig)
@@ -1261,7 +1261,7 @@ fn law_oauth_missing_session_redirects_to_sign_in(
     real: Clock,
     tasks: Tasks,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, _hand) = oa_clock()
     let rig = oa_start(n, real, c, tasks, r)
     let target = oa_authorize_target(OA_CLI, OA_CLI_REDIRECT, "S256", OA_MCP)
@@ -1281,7 +1281,7 @@ fn law_oauth_resource_must_be_configured_and_match_the_code(
     real: Clock,
     tasks: Tasks,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, _hand) = oa_clock()
     let rig = oa_start(n, real, c, tasks, r)
     let (
@@ -1314,7 +1314,7 @@ fn law_oauth_reused_refresh_token_revokes_its_family(
     real: Clock,
     tasks: Tasks,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, _hand) = oa_clock()
     let rig = oa_start(n, real, c, tasks, r)
     let code = oa_code(rig, "alice", OA_CLI, OA_CLI_REDIRECT, OA_MCP)
@@ -1344,7 +1344,7 @@ fn law_oauth_consent_post_needs_same_origin_and_its_own_intent(
     real: Clock,
     tasks: Tasks,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, _hand) = oa_clock()
     let rig = oa_start(n, real, c, tasks, r)
     let (intent, origin) = oa_rendered(rig, "alice", "cid.A")
@@ -1427,7 +1427,7 @@ fn law_oauth_sweep_deletes_expired_consents_codes_and_families(
     real: Clock,
     tasks: Tasks,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, take wall) = oa_clock()
     let mut hand = take wall
     let rig = oa_start(n, real, c, tasks, r)
@@ -1482,7 +1482,7 @@ fn law_oauth_sweep_keeps_a_live_family_refusable(
     real: Clock,
     tasks: Tasks,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, take wall) = oa_clock()
     let mut hand = take wall
     let rig = oa_start(n, real, c, tasks, r)
@@ -1525,7 +1525,7 @@ fn law_oauth_sweep_holds_a_rotating_family_steady(
     real: Clock,
     tasks: Tasks,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, take wall) = oa_clock()
     let mut hand = take wall
     let rig = oa_start(n, real, c, tasks, r)
@@ -1561,7 +1561,7 @@ fn law_oauth_approval_app_data_reaches_redeem_on_exchange_and_every_refresh(
     real: Clock,
     tasks: Tasks,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, take wall) = oa_clock()
     let mut hand = take wall
     let rig = oa_start(n, real, c, tasks, r)
@@ -1652,7 +1652,7 @@ fn law_oauth_refresh_family_reaches_redeem_and_a_refusal_ends_it(
     real: Clock,
     tasks: Tasks,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, take wall) = oa_clock()
     let mut hand = take wall
     let rig = oa_start(n, real, c, tasks, r)
@@ -1708,7 +1708,7 @@ fn law_oauth_a_redeem_refusal_commits_none_of_its_writes_and_ends_the_grant(
     real: Clock,
     tasks: Tasks,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, take wall) = oa_clock()
     let mut hand = take wall
     let rig = oa_start(n, real, c, tasks, r)
@@ -1775,7 +1775,7 @@ fn law_oauth_unused_registrations_expire_and_are_capped(
     real: Clock,
     tasks: Tasks,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, take wall) = oa_clock()
     let mut hand = take wall
     let rig = oa_start(n, real, c, tasks, r)
@@ -1825,7 +1825,7 @@ fn law_oauth_per_source_dcr_budget_caps_one_peer_without_blocking_another(
     real: Clock,
     tasks: Tasks,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, _hand) = oa_clock()
     let rig = oa_start_with(
         n,
@@ -1877,7 +1877,7 @@ fn law_oauth_idle_used_client_is_swept_unless_family_lives_or_static(
     real: Clock,
     tasks: Tasks,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, take wall) = oa_clock()
     let mut hand = take wall
     let idle_ms = 3600000u64
@@ -2009,7 +2009,7 @@ fn law_oauth_idle_client_stays_retired_after_clock_regression(
     real: Clock,
     tasks: Tasks,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, take wall) = oa_clock()
     let mut hand = take wall
     let idle_ms = 120000u64
@@ -2071,7 +2071,7 @@ fn law_oauth_trusted_proxy_attributes_source_and_ignores_untrusted_header(
     real: Clock,
     tasks: Tasks,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, _hand) = oa_clock()
     let proxy = oauth_server.TrustedProxy(
         peers: [option.unwrap(std.net.parse_prefix("127.0.0.1/32"))],
@@ -2129,7 +2129,7 @@ fn law_oauth_ipv6_source_key_groups_by_64_prefix(
     real: Clock,
     tasks: Tasks,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, _hand) = oa_clock()
     let proxy = oauth_server.TrustedProxy(
         peers: [option.unwrap(std.net.parse_prefix("127.0.0.1/32"))],
@@ -2248,7 +2248,7 @@ fn law_oauth_trusted_proxy_refuses_missing_repeated_or_malformed_client_header(
     real: Clock,
     tasks: Tasks,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, _hand) = oa_clock()
     let proxy = oauth_server.TrustedProxy(
         peers: [option.unwrap(std.net.parse_prefix("127.0.0.1/32"))],

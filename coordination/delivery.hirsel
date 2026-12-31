@@ -115,7 +115,9 @@ pub fn declare_tables(
 }
 
 pub fn targets[G, H, R, V, E](
-    worker: StaticFn[fn(G, runner.Caller, take Job) -> Result[R, Capacity] waits],
+    worker: StaticFn[
+        fn(G, store.Reader, store.Snapshot, runner.Caller, take Job) -> Result[R, Capacity],
+    ],
     supervisor: StaticFn[fn(mut store.Tx, H, runner.Caller, take Wake) -> Result[V, E]],
 ) -> Result[Targets, Error] {
     let work_entry = runner.triggers.granted(worker) ?=> |_| Invalid
@@ -389,7 +391,7 @@ fn http_exchange(
     key: Bytes,
     address: effect.place.PlaceRef,
     job: Job,
-) -> Proof waits {
+) -> Proof {
     let Ok(format) = (std.json.typed() : Result[std.json.Format[Wire], std.json.TypedError]) else {
         return NoProof
     }
@@ -416,7 +418,7 @@ fn exchange(
     address: effect.place.PlaceRef,
     job: Job,
     query: bool,
-) -> Proof waits {
+) -> Proof {
     let proof = match view grant.routes {
         Http(routes) => http_exchange(routes, grant.reply_bytes, key, address, job),
         Ordered(link) => outbox.exchange_cut(link, address.place, job, query),
@@ -452,13 +454,13 @@ fn exchange(
     }
 }
 
-fn read_status(grant: Grant, key: Bytes, take job: Job) -> Result[Proof, ()] waits {
+fn read_status(grant: Grant, key: Bytes, take job: Job) -> Result[Proof, ()] {
     let request_id: (Bytes, u64) = (clone(key), grant.attempt)
     let fresh = encode_key(request_id) ?=> |_| ()
     Ok(exchange(grant, fresh, job.lookup, job, true))
 }
 
-fn send(grant: Grant, key: Bytes, take job: Job) -> Result[Proof, ()] waits {
+fn send(grant: Grant, key: Bytes, take job: Job) -> Result[Proof, ()] {
     if let Some(_) = job.original {
         let found = read_status(grant, key, (clone(job) : Job))?
         if found != NoProof {
@@ -478,7 +480,7 @@ pub fn drive[H: inert + send](
     mut ctx: runner.steps.Ctx[Grant],
     take job: Job,
     fold: StaticFn[fn(mut store.Tx, H, Ack) -> Result[(), ()]],
-) -> Result[(), runner.steps.StepError[()]] waits {
+) -> Result[(), runner.steps.StepError[()]] {
     let id = runner.steps.next_id(ctx)
     let proof = match runner.steps.keyed(mut ctx, (clone(job) : Job), code.describe(send)) {
         Ok(take receipt) => take receipt,
@@ -503,8 +505,8 @@ pub fn run_worker(
     take routes: effect.place.Resolver,
     reply_bytes: u64,
     take job: Job,
-    body: fn(mut runner.steps.Ctx[Grant], take Job) -> Result[(), runner.steps.StepError[()]] waits,
-) -> Result[(), runner.steps.StepError[()]] waits {
+    body: fn(mut runner.steps.Ctx[Grant], take Job) -> Result[(), runner.steps.StepError[()]],
+) -> Result[(), runner.steps.StepError[()]] {
     run_with(context, Http(take routes), reply_bytes, take job, body)
 }
 
@@ -512,8 +514,8 @@ pub fn run_cut_worker(
     context: runner.TriggerContext,
     take link: cut.Link,
     take job: Job,
-    body: fn(mut runner.steps.Ctx[Grant], take Job) -> Result[(), runner.steps.StepError[()]] waits,
-) -> Result[(), runner.steps.StepError[()]] waits {
+    body: fn(mut runner.steps.Ctx[Grant], take Job) -> Result[(), runner.steps.StepError[()]],
+) -> Result[(), runner.steps.StepError[()]] {
     run_with(context, Ordered(take link), runner.CUT_GROUP_MAX_PAYLOAD_BYTES, take job, body)
 }
 
@@ -522,8 +524,8 @@ fn run_with(
     take routes: Transport,
     reply_bytes: u64,
     take job: Job,
-    body: fn(mut runner.steps.Ctx[Grant], take Job) -> Result[(), runner.steps.StepError[()]] waits,
-) -> Result[(), runner.steps.StepError[()]] waits {
+    body: fn(mut runner.steps.Ctx[Grant], take Job) -> Result[(), runner.steps.StepError[()]],
+) -> Result[(), runner.steps.StepError[()]] {
     let mut grants: Map[u64, Grant] = map.new()
     map.insert(
         mut grants,
@@ -542,7 +544,9 @@ pub fn register[G: send, H: shareable + inert + send, App: inert + send](
     triggers: fn(H) -> runner.triggers.Tables,
     steps: fn(H) -> runner.steps.Tables,
     app: fn(H) -> App,
-    worker: StaticFn[fn(G, runner.Caller, take Job) -> Result[(), Capacity] waits],
+    worker: StaticFn[
+        fn(G, store.Reader, store.Snapshot, runner.Caller, take Job) -> Result[(), Capacity],
+    ],
     supervisor: StaticFn[fn(mut store.Tx, H, runner.Caller, take Wake) -> Result[(), ()]],
     fold: StaticFn[fn(mut store.Tx, App, Ack) -> Result[(), ()]],
     encoded: u64,
@@ -559,7 +563,7 @@ pub fn register[G: send, H: shareable + inert + send, App: inert + send](
 /// The route's grant fixes the trusted issuer and audience. Its authorization
 /// callback checks the decoded operation against this particular writer.
 pub fn claim(
-    grant: jwtbind.PublicGrant,
+    grant: runner.jwtbind.PublicGrant,
     request: runner.ClaimRequest,
     decode_bytes: u64,
     authorize: scoped fn(runner.Caller, Operation) -> bool,
@@ -596,7 +600,7 @@ pub fn claim(
     let Some(key) = take id else {
         return Error(())
     }
-    let identity = jwtbind.verify_public(grant, token) ?=> |_| ()
+    let identity = runner.jwtbind.verify_public(grant, token) ?=> |_| ()
     let format: std.json.Format[Wire] = std.json.typed() ?=> |_| ()
     let wire = std.json.decode_typed(format, clone(request.body), decode_bytes) ?=> |_| ()
     if !authorize(identity.caller, wire.operation) {
@@ -622,7 +626,7 @@ pub type EndpointPolicy: codec + send {
 pub fn bind[G: send, H: shareable + inert + send](
     mut reg: runner.Registry[G, H],
     endpoint: EndpointPolicy,
-    authenticate: StaticFn[fn(G, runner.ClaimRequest) -> Result[runner.Claimed, ()] waits],
+    authenticate: StaticFn[fn(G, runner.ClaimRequest) -> Result[runner.Claimed, ()]],
     verify: StaticFn[fn(store.Tx, H, runner.Caller, Wire) -> Result[(), ()]],
     accept: StaticFn[fn(mut store.Tx, H, inbox.Verified, take Wire) -> Result[Proof, ()]],
 ) -> Result[(), runner.RegisterError] {

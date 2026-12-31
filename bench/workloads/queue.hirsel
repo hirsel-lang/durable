@@ -274,7 +274,7 @@ fn front(_s: Unit, _h: Handles, _input: ()) -> Result[Unit, Capacity] {
     Ok(Unit())
 }
 
-fn serve(w: base.World) -> (runner.fixture.Fixture, Addr) waits {
+fn serve(w: base.World) -> (runner.fixture.Fixture, Addr) {
     let grants: runner.Grants[
         Unit,
         Handles,
@@ -291,7 +291,7 @@ fn serve(w: base.World) -> (runner.fixture.Fixture, Addr) waits {
         )),
     )
     let wire: StaticFn[
-        fn(Unit, Bytes) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal] waits,
+        fn(Unit, Bytes) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal],
     ] = code.describe(base.binding)
     let cfg = base.config(
         w,
@@ -307,7 +307,7 @@ fn serve(w: base.World) -> (runner.fixture.Fixture, Addr) waits {
     (take place, address)
 }
 
-fn connect(w: base.World, address: Addr, who: String) -> runner.client.Client waits {
+fn connect(w: base.World, address: Addr, who: String) -> runner.client.Client {
     base.connect(w, address, string.as_bytes(who), code.describe(register))
 }
 
@@ -320,17 +320,17 @@ type Input: send {
     worker: u64,
 }
 
-fn sleep_until(c: Clock, at: u64) waits {
+fn sleep_until(c: Clock, at: u64) {
     if host.mono_ns(c) < at {
         let _ = host.wait_until(c, at)
     }
 }
 
-fn say(out: Stdout, line: String) waits {
+fn say(out: Stdout, line: String) {
     result.unwrap(stdout.write(out, "\(line)\n"))
 }
 
-fn produce(take input: Input) waits {
+fn produce(take input: Input) {
     let Input(w: take w, out, arm, address, start, ..) = take input
     let mut c = connect(w, address, "producer")
     let entry = runner.client.transact_entry(code.describe(add))
@@ -351,7 +351,7 @@ type Abandoned {
 }
 
 // False when the lease had already ended.
-fn finish(mut c: runner.client.Client, lease: Lease, take text: Bytes) -> bool waits {
+fn finish(mut c: runner.client.Client, lease: Lease, take text: Bytes) -> bool {
     let entry = runner.client.transact_entry(code.describe(complete))
     let (answer, _) = base.call(mut c, entry, Completion(lease: clone(lease), text: take text))
     match answer {
@@ -364,7 +364,7 @@ fn finish(mut c: runner.client.Client, lease: Lease, take text: Bytes) -> bool w
     }
 }
 
-fn work(take input: Input) waits {
+fn work(take input: Input) {
     let Input(w: take w, out, arm, address, start, worker) = take input
     let mut c = connect(w, address, "worker-\(worker)")
     let view_of = runner.client.query_as_entry(code.describe(ready), result.unwrap(ready_slots()))
@@ -435,7 +435,7 @@ fn try_late(
     mut c: runner.client.Client,
     worker: u64,
     mut left: List[Abandoned],
-) waits {
+) {
     let now = host.mono_ns(w.clock)
     let mut waiting: List[Abandoned] = list.new()
     while let Some(take item) = list.pop(mut left) {
@@ -459,7 +459,7 @@ fn try_late(
 }
 
 /// `queue client ARM PORT START ROLE...`, where a role is `producer` or a worker's number.
-pub fn client(w: base.World, out: Stdout, argv: Args) waits {
+pub fn client(w: base.World, out: Stdout, argv: Args) {
     let arm = arm_of(option.unwrap(args.get(argv, 2)))
     let port: u16 = int.narrow(base.number(option.unwrap(args.get(argv, 3))))
     let start = base.number(option.unwrap(args.get(argv, 4)))
@@ -500,7 +500,7 @@ pub fn client(w: base.World, out: Stdout, argv: Args) waits {
 }
 
 /// Prints `SERVING port workers warm_ns kills` for the program that starts the clients.
-pub fn run(w: base.World, input: Stdin, out: Stdout, name: String) waits {
+pub fn run(w: base.World, input: Stdin, out: Stdout, name: String) {
     let arm = arm_of(name)
     let (take place, address) = serve(w)
     let mut c = connect(w, address, "watcher")
@@ -526,7 +526,7 @@ pub fn run(w: base.World, input: Stdin, out: Stdout, name: String) waits {
     let _ = take place
 }
 
-pub fn recover(w: base.World, out: Stdout, began: u64) waits {
+pub fn recover(w: base.World, out: Stdout, began: u64) {
     say(out, "BEGAN \(began)")
     let (take place, address) = serve(w)
     let mut c = connect(w, address, "watcher")
@@ -588,7 +588,7 @@ fn lease_at(h: History, worker: u64, fence: u64) -> u64 {
     fail("worker \(worker) used fence \(fence), which it was never given")
 }
 
-fn read_clients(d: Dir, name: String) -> Log waits {
+fn read_clients(d: Dir, name: String) -> Log {
     let mut log = Log(start: 0, kills: 0, jobs: list.new())
     for _ in 0u64 .. JOBS + 1 {
         list.push(mut log.jobs, History(added: 0, late: 0, leases: list.new()))
@@ -656,7 +656,7 @@ fn read_clients(d: Dir, name: String) -> Log waits {
 }
 
 // Every job once, in order, with the fence that finished it.
-fn read_results(d: Dir, name: String) -> List[u64] waits {
+fn read_results(d: Dir, name: String) -> List[u64] {
     let mut fences: List[u64] = [0]
     let mut text = string.new()
     result.unwrap(std.file.read_string(d, mut text, name))
@@ -795,7 +795,7 @@ pub fn verify(
     name: String,
     first: String,
     second: String,
-) waits {
+) {
     let arm = arm_of(name)
     let log = read_clients(logs, first)
     let fences = read_results(logs, second)

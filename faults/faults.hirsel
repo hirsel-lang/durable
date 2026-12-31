@@ -118,8 +118,8 @@ fn http_answer(status: u64, body: Bytes) -> Bytes {
 // that runs one calls `hang_up`. The receiver's state goes on to the next round.
 pub fn pump[S: send](
     take job: FaultPeer[S],
-    answer: fn(mut S, Bytes, Bytes, PeerFault, Sender[Note]) -> (u64, Bytes) waits,
-) -> PeerEnd[S] waits {
+    answer: fn(mut S, Bytes, Bytes, PeerFault, Sender[Note]) -> (u64, Bytes),
+) -> PeerEnd[S] {
     let FaultPeer(
         port: take incoming,
         notes: take notes,
@@ -283,7 +283,7 @@ pub fn pump[S: send](
 }
 
 // Ends the peer after every request already sent to it.
-pub fn hang_up(outside: Net) waits {
+pub fn hang_up(outside: Net) {
     let _ = host.listen(outside, std.net.localhost(0), 1)
 }
 
@@ -304,7 +304,7 @@ pub fn serve_round[W](
     settles: bool,
     mut want: W,
     absorb: fn(mut W, Note) -> Result[(), String],
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut head = take run
     let mut cut = false
     let mut asked = false
@@ -363,7 +363,7 @@ type Hosted[G: send, H: shareable + inert + send, S: send, A: shareable + send]:
 
 fn host_place[G: send, H: shareable + inert + send, S: send, A: shareable + send](
     take job: Hosted[G, H, S, A],
-) -> Result[runner.Ended, runner.StartError] waits {
+) -> Result[runner.Ended, runner.StartError] {
     let Hosted(
         config: take config,
         stop: take stop,
@@ -381,7 +381,7 @@ pub type Server {
 
 pub fn start_place[G: send, H: shareable + inert + send, S: send, A: shareable + send](
     take config: runner.PlaceConfig[G, H, S, A],
-) -> Server waits {
+) -> Server {
     let tasks = config.tasks
     let (stop, ending): (Sender[()], Receiver[()]) = channel.new(1)
     let (
@@ -395,7 +395,7 @@ pub fn start_place[G: send, H: shareable + inert + send, S: send, A: shareable +
     }
     let run: fn(
         take Hosted[G, H, S, A],
-    ) -> Result[runner.Ended, runner.StartError] waits = host_place
+    ) -> Result[runner.Ended, runner.StartError] = host_place
     let head = task.spawn(
         tasks,
         bytes need,
@@ -425,7 +425,7 @@ pub fn start_place[G: send, H: shareable + inert + send, S: send, A: shareable +
     Server(addr: option.unwrap(latest.read(status).addr), stop: take stop, head: take head)
 }
 
-pub fn stop_place(take server: Server) waits {
+pub fn stop_place(take server: Server) {
     let Server(stop: take stop, head: take head, ..) = take server
     result.unwrap(channel.send(stop, ()))
     let Ok(Ok(Stopped(_))) = task.join(take head) else {
@@ -433,7 +433,7 @@ pub fn stop_place(take server: Server) waits {
     }
 }
 
-pub fn end_disk(take mount: Task[std.sim.fs.Fs], ending: Ending, seed: u64) -> std.sim.fs.Fs waits {
+pub fn end_disk(take mount: Task[std.sim.fs.Fs], ending: Ending, seed: u64) -> std.sim.fs.Fs {
     match ending {
         PowerCut => result.unwrap(std.sim.fs.power_cut(take mount, std.sim.world.plan(seed))),
         Stop | Kill => result.unwrap(task.join(take mount)),
@@ -469,7 +469,7 @@ pub fn settings() -> store.Opening {
 pub fn committed[R, E](
     mut db: store.Db,
     take change: Result[store.Outcome[R, E], store.Error],
-) -> R waits {
+) -> R {
     let Ok(Committed(store.Done(value: take value, ticket, ..))) = take change else {
         fail("transaction did not commit")
     }
@@ -486,6 +486,7 @@ pub fn http_config() -> std.http.Config {
         ip_sockets_max: 2u64,
         refuse_max: 1u64,
         refuse_ms: 1000u64,
+        retry_after_s: Some(1),
         inbox_cap: 8u64,
         head_max: 8192u64,
         fields_max: 64u64,

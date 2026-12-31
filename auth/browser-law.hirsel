@@ -83,7 +83,7 @@ fn browser_law_route(
     }
 }
 
-fn serve_browser_law(take job: BrowserLawServer) waits {
+fn serve_browser_law(take job: BrowserLawServer) {
     let BrowserLawServer(
         listener: take listener,
         clock: clock,
@@ -125,7 +125,7 @@ fn browser_law_start(
     c: Clock,
     tasks: Tasks,
     take policy: OriginPolicy,
-) -> (Addr, Sender[u64], Task[()]) waits {
+) -> (Addr, Sender[u64], Task[()]) {
     let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
     let (stop, ending): (Sender[u64], Receiver[u64]) = channel.new(1)
     let server = task.spawn(
@@ -150,7 +150,7 @@ fn browser_law_status(
     method: String,
     path: String,
     fields: List[(String, Bytes)],
-) -> u16 waits {
+) -> u16 {
     let mut headers: List[std.http_client.Header] = list.with_capacity(list.len(fields))
     for (name, value) in fields {
         list.push(
@@ -172,7 +172,7 @@ fn browser_law_status(
     status
 }
 
-fn browser_law_stop(c: Clock, stop: Sender[u64], take server: Task[()]) waits {
+fn browser_law_stop(c: Clock, stop: Sender[u64], take server: Task[()]) {
     let until = std.clock.deadline_after_ms(host.mono_ns(c), 4000)
     result.unwrap(channel.send(stop, until))
     result.unwrap(task.join(take server))
@@ -183,7 +183,7 @@ fn law_csrf_prod_tailnet_loopback_and_nipio_origins(
     n: Net,
     c: Clock,
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let prod = result.unwrap(browser_origin("https://app.example"))
     let tail = result.unwrap(browser_origin("https://app.tailnet.example:8455"))
     let loopback = result.unwrap(browser_origin_loopback("http://localhost:3000"))
@@ -273,7 +273,7 @@ fn law_csrf_no_referrer_origin_null_and_same_site_reject(
     n: Net,
     c: Clock,
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let origin = result.unwrap(browser_origin("https://app.example"))
     let extra = result.unwrap(browser_origin("https://other.example"))
     let (
@@ -324,7 +324,7 @@ fn law_csrf_no_referrer_origin_null_and_same_site_reject(
 }
 
 @test
-fn law_csrf_stream_sse_ws_and_login_form(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+fn law_csrf_stream_sse_ws_and_login_form(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] {
     let origin = result.unwrap(browser_origin_loopback("http://localhost:3000"))
     let (addr, stop, take server) = browser_law_start(n, c, tasks, origin_policy(take origin))
     assert(
@@ -454,7 +454,7 @@ fn law_return_to_open_redirect_matrix() -> Result[(), ()] {
 }
 
 @test
-fn cookie_origin_policy(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+fn cookie_origin_policy(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] {
     let (
         addr,
         stop,
@@ -474,7 +474,7 @@ fn cookie_origin_policy(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits 
 }
 
 @test
-fn browser_stream_get(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+fn browser_stream_get(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] {
     let (
         addr,
         stop,
@@ -519,7 +519,7 @@ fn browser_stream_get(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
 }
 
 @test
-fn loopback_browser_checks(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+fn loopback_browser_checks(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] {
     let policy = origin_policy(result.unwrap(browser_origin_loopback("hTTp://LOCALHOST:3000")))
     let (addr, stop, take server) = browser_law_start(n, c, tasks, take policy)
     for (method, path) in [("POST", "/single"), ("GET", "/single-stream")] {

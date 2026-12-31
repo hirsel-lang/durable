@@ -306,7 +306,14 @@ pub fn pin[H, A, R, E](binding: Binding[H, A, R, E]) -> Pin {
 
 pub fn target[G](
     worker: StaticFn[
-        fn(G, runner.TriggerContext, runner.Caller, take Job) -> Result[(), Capacity] waits,
+        fn(
+            G,
+            store.Reader,
+            store.Snapshot,
+            runner.TriggerContext,
+            runner.Caller,
+            take Job,
+        ) -> Result[(), Capacity],
     ],
 ) -> Result[Target, Error] {
     Ok(Target(
@@ -741,10 +748,10 @@ pub fn drive_cut[H](
     link: cut.Link,
     job: Job,
     fold: StaticFn[fn(mut store.Tx, H, Completion) -> Result[Applied, store.Error]],
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     drive_with(
         context,
-        scoped fn(req: Request, lookup: bool, _key: Bytes) -> Answer waits {
+        scoped fn(req: Request, lookup: bool, _key: Bytes) -> Answer {
             let Ok(
                 Answer(reply),
             ) = cut.exchange(link, req.route.stream.destination, Command(clone(req), lookup)) else {

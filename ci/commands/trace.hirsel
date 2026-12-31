@@ -1,5 +1,5 @@
 @test
-fn served_trace(root: Dir) waits {
+fn served_trace(root: Dir) {
     let mut raw: Bytes = list.new()
     result.unwrap(std.file.read(root, mut raw, "observed"))
     if list.len(raw) != 8 {

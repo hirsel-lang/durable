@@ -187,7 +187,7 @@ fn letter_mint(_s: (), _h: Letterbox, _input: ()) -> Result[(), Capacity] {
     Ok(())
 }
 
-fn start_letterbox(w: faults.World, dir: Dir, tasks: Tasks) -> faults.Server waits {
+fn start_letterbox(w: faults.World, dir: Dir, tasks: Tasks) -> faults.Server {
     let grants: runner.Grants[
         (),
         Letterbox,
@@ -288,7 +288,7 @@ type Knock: send {
     body: Bytes
 }
 
-fn knock(take job: Knock) -> Answer waits {
+fn knock(take job: Knock) -> Answer {
     let mut headers: List[std.http_client.Header] = list.new()
     for pair in [
         ("Content-Type", b"application/json"),
@@ -363,7 +363,7 @@ fn carry(
     body: Bytes,
     fault: faults.PeerFault,
     _notes: Sender[faults.Note],
-) -> (u64, Bytes) waits {
+) -> (u64, Bytes) {
     let text = result.unwrap(string.from_utf8(clone(head)))
     let source = if std.string.starts_with(text, "POST /from/0 ") {
         source_name(0)
@@ -422,7 +422,7 @@ fn carry(
     ((int.widen(first.status) : u64), clone(first.body))
 }
 
-fn letter_line(take job: faults.FaultPeer[LetterLine]) -> faults.PeerEnd[LetterLine] waits {
+fn letter_line(take job: faults.FaultPeer[LetterLine]) -> faults.PeerEnd[LetterLine] {
     faults.pump(take job, carry)
 }
 
@@ -453,7 +453,7 @@ fn letter_ref(source: u64) -> effect.place.PlaceRef {
 }
 
 // Sends each letter in turn, again under its key while no answer arrives.
-fn deliver_bag(take bag: Mailbag) waits {
+fn deliver_bag(take bag: Mailbag) {
     let mut limits = std.http_client.limits(4096)
     limits.redirects = Return
     limits.conns_max = 1
@@ -551,7 +551,7 @@ fn audit_letters(
     Ok(Ok(()))
 }
 
-fn letter_case(take input: std.prop.Case[LetterCase, faults.World]) -> Result[(), String] waits {
+fn letter_case(take input: std.prop.Case[LetterCase, faults.World]) -> Result[(), String] {
     let w = input.context
     let tasks = input.tasks
     let (notes, seen): (Sender[faults.Note], Receiver[faults.Note]) = channel.new(4096)
@@ -712,7 +712,7 @@ fn generated_messages(
     tasks: Tasks,
     n: Net,
     trace_sink: Telemetry,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let mut cfg = std.prop.config()
     cfg.seed = 6151
     cfg.cases = 96

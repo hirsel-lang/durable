@@ -219,7 +219,7 @@ pub fn exchange_oauth2(
     code_text: String,
     client_secret: Option[Secret[Bytes]],
     deadline_ns: u64,
-) -> Result[Grant, OAuth2Error] waits {
+) -> Result[Grant, OAuth2Error] {
     let Claim(client: take client, verifier: take verifier) = take claim
     let access = access_uses(client) ?=> |e| Local(e)
     let reply = code_grant(
@@ -247,7 +247,7 @@ pub fn refresh_oauth2(
     refresh_token: Secret[Bytes],
     client_secret: Option[Secret[Bytes]],
     deadline_ns: u64,
-) -> Result[Grant, OAuth2Error] waits {
+) -> Result[Grant, OAuth2Error] {
     let access = access_uses(client) ?=> |e| Local(e)
     let mut f = token_form(client.token_endpoint, b"refresh_token", client.client_id)
         ?=> |e| Local(e)

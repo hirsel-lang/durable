@@ -1,6 +1,6 @@
 // The peer sees the TLS name, public HTTP bytes and a host-scoped Secret slot.
 // It returns 503 after receiving the command, leaving its outcome ambiguous.
-fn peer(take port: Served[NetOp]) -> (Bytes, Bytes) waits {
+fn peer(take port: Served[NetOp]) -> (Bytes, Bytes) {
     let mut service = take port
     let mut headers: Bytes = list.with_capacity(2048)
     let mut body: Bytes = list.with_capacity(1024)

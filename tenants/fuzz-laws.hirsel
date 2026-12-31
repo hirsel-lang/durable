@@ -115,7 +115,7 @@ fn key_fuzz_law(k: KeyFuzz) -> Result[(), String] {
 /// oracle: Canonical bijection (`split(raw) == Some(p) => join(p) == raw`), component-wise prefix
 /// isolation over 600 binary cases, explicit malformed LEB128/overflow corpus, and label matrix.
 @test
-fn fuzz_keys_codec_and_prefix_isolation(c: Clock, r: Random) -> Result[(), ()] waits {
+fn fuzz_keys_codec_and_prefix_isolation(c: Clock, r: Random) -> Result[(), ()] {
     let mut cfg = std.prop.config()
     cfg.seed = 7711
     cfg.cases = 600
@@ -197,9 +197,11 @@ fn fuzz_template(tag: u8) -> places.Template {
 
 fn fuzz_worker_entry(
     _g: (),
+    _reader: store.Reader,
+    _snapshot: store.Snapshot,
     _caller: runner.Caller,
     take _job: effects.Job,
-) -> Result[(), Capacity] waits {
+) -> Result[(), Capacity] {
     Ok(())
 }
 
@@ -319,7 +321,7 @@ type TenantEnv: send {
     random: Random
 }
 
-fn run_tenant_trace(take input: std.prop.Case[TenantTrace, TenantEnv]) -> Result[(), String] waits {
+fn run_tenant_trace(take input: std.prop.Case[TenantTrace, TenantEnv]) -> Result[(), String] {
     let env = input.context
     let mut db = result
         .unwrap(store.memory(
@@ -763,7 +765,7 @@ fn run_tenant_trace(take input: std.prop.Case[TenantTrace, TenantEnv]) -> Result
     }
 }
 
-fn tenant_scratch(d: Dir) -> Dir waits {
+fn tenant_scratch(d: Dir) -> Dir {
     let mut name = string.with_capacity(64)
     string.push(mut name, "tenants-fuzz-")
     result.unwrap(host.mkdtemp(d, mut name))
@@ -780,7 +782,7 @@ fn fuzz_tenant_lifecycle_directory_reconcile_and_reopen(
     c: Clock,
     r: Random,
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let mut cfg = std.prop.config()
     cfg.seed = 31337
     cfg.cases = 100

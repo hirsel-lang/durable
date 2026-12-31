@@ -29,7 +29,7 @@ fn tally_route(receiver: store.StoreId) -> command.Route {
     )
 }
 
-fn tally_claim(g: jwtbind.PublicGrant, request: runner.ClaimRequest) -> Result[runner.Claimed, ()] {
+fn tally_claim(g: runner.jwtbind.PublicGrant, request: runner.ClaimRequest) -> Result[runner.Claimed, ()] {
     command.claim(
         g,
         request,
@@ -82,7 +82,7 @@ fn tally_receive(
 }
 
 fn tally_place(
-    mut reg: runner.Registry[jwtbind.PublicGrant, Local],
+    mut reg: runner.Registry[runner.jwtbind.PublicGrant, Local],
 ) -> Result[(), runner.RegisterError] {
     runner.use_trigger_tables(
         mut reg,
@@ -113,7 +113,7 @@ fn tally_post(
     server: faults.Server,
     key: Bytes,
     req: command.Request,
-) -> command.Answer waits {
+) -> command.Answer {
     let format: std.json.Format[command.Wire] = result.unwrap(std.json.typed())
     let mut text = string.new()
     result.unwrap(std.json.push_typed(mut text, format, result.unwrap(command.packet(req))))
@@ -135,7 +135,7 @@ fn tally_post(
     clone(reply.answer)
 }
 
-fn tally_total(db: store.Db, h: Local) -> Option[u64] waits {
+fn tally_total(db: store.Db, h: Local) -> Option[u64] {
     result
         .unwrap(store.get(
         result.unwrap(store.reader(db)),

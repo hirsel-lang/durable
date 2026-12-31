@@ -149,7 +149,7 @@ fn read_eq(a: index.Read[u64], b: index.Read[u64]) -> bool {
     }
 }
 
-fn run_index_case(take input: std.prop.Case[IndexCase, IndexEnv]) -> Result[(), String] waits {
+fn run_index_case(take input: std.prop.Case[IndexCase, IndexEnv]) -> Result[(), String] {
     let env = input.context
     let mut db = result
         .unwrap(store.memory(
@@ -272,7 +272,7 @@ fn fuzz_index_watermark_and_reopen_invariants(
     c: Clock,
     r: Random,
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let mut cfg = std.prop.config()
     cfg.seed = 9001
     cfg.cases = 120
@@ -530,7 +530,7 @@ fn status_answer(
     body: Bytes,
     _fault: faults.PeerFault,
     _notes: Sender[faults.Note],
-) -> (u64, Bytes) waits {
+) -> (u64, Bytes) {
     let text = result.unwrap(string.from_utf8(clone(head)))
     let mut lower = string.new()
     std.string.push_lower(mut lower, text)
@@ -546,7 +546,7 @@ fn status_answer(
     (code, clone(body))
 }
 
-fn run_status_peer(take job: faults.FaultPeer[StatusPeer]) -> faults.PeerEnd[StatusPeer] waits {
+fn run_status_peer(take job: faults.FaultPeer[StatusPeer]) -> faults.PeerEnd[StatusPeer] {
     faults.pump(take job, status_answer)
 }
 
@@ -556,7 +556,7 @@ fn run_status_peer(take job: faults.FaultPeer[StatusPeer]) -> faults.PeerEnd[Sta
 /// oracle: Exact `retry_horizon` specification over 400 randomized cases plus `NoRoute`,
 /// `InvalidKey`, header-injection immunity, and HTTP response classification against a mock peer.
 @test
-fn fuzz_place_codec_and_retry_horizon(c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+fn fuzz_place_codec_and_retry_horizon(c: Clock, tasks: Tasks) -> Result[(), ()] {
     let mut cfg = std.prop.config()
     cfg.seed = 4242
     cfg.cases = 400

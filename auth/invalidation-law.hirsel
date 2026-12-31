@@ -13,6 +13,8 @@ fn issuer_schema(mut d: store.Declare) -> Result[IssuerTables, store.Error] {
 
 fn notify_peer(
     _grant: (),
+    _reader: store.Reader,
+    _snapshot: store.Snapshot,
     _caller: runner.Caller,
     take _notice: auth.Invalidation,
 ) -> Result[(), Capacity] {
@@ -23,7 +25,7 @@ fn notify_peer(
 /// oracle: The source session is renewed before its token is minted; revoking it still revokes the
 /// bound wire and refuses a rebind.
 @test
-fn scoped_invalidation(c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Error] waits {
+fn scoped_invalidation(c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Error] {
     let mut source = result
         .unwrap(store.memory(
         c,

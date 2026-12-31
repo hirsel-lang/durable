@@ -74,7 +74,7 @@ pub fn handle(cache: JwksCache) -> JwksHandle {
     share(cache.handle)
 }
 
-pub fn stop(take cache: JwksCache) waits {
+pub fn stop(take cache: JwksCache) {
     let JwksCache(refresher: take task, pool: take pool, ..) = take cache
     if let Some(take running) = take task {
         let _ = std.task.cancel_join(take running)
@@ -98,7 +98,7 @@ pub fn start(
     clock: Clock,
     random: Random,
     tasks: Tasks,
-) -> Result[JwksCache, auth.Error] waits {
+) -> Result[JwksCache, auth.Error] {
     match take source {
         Static(take text) => {
             let keys = auth.parse_provider_jwks(text)?
@@ -162,7 +162,7 @@ fn fetch_keys(
     cfg: JwksRemoteConfig,
     clock: Clock,
     root: Latest[Snapshot],
-) -> bool waits {
+) -> bool {
     let mut body: Bytes = list.new()
     let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), cfg.fetch_ms)
     let Ok(200u16) = std.http_client.get(client, mut body, cfg.url, deadline) else {
@@ -207,7 +207,7 @@ fn poll_after(ok: bool, every_ms: u64, random: Random, mut misses: u64) -> u64 {
     retry
 }
 
-fn refresh_loop(take job: Refresher) waits {
+fn refresh_loop(take job: Refresher) {
     let Refresher(
         cfg: take cfg,
         client: take client,
@@ -276,7 +276,7 @@ pub fn verify_jwt(
     token: String,
     rules: std.jwt.Rules,
     deadline_ns: u64,
-) -> Result[std.jwt.Jwt, auth.Error] waits {
+) -> Result[std.jwt.Jwt, auth.Error] {
     let now = latest.read(h.snapshot)
     fresh(now, h.clock)?
     let Some(keys) = view now.keys else {

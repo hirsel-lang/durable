@@ -112,7 +112,7 @@ fn schema(mut d: store.Declare) -> Result[Handles, store.Error] {
     Ok(Handles(take done, take events, take triggers, take steps))
 }
 
-fn send(g: Sending, key: Bytes, take work: Work) -> Option[Result[Bytes, ()]] waits {
+fn send(g: Sending, key: Bytes, take work: Work) -> Option[Result[Bytes, ()]] {
     let (reply, answered): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
     let request = Request(work, key: clone(key), context: clone(g.context), reply: take reply)
     if let Error(_) = channel.send(g.outside, Call(take request)) {
@@ -172,7 +172,7 @@ fn perform(
     ctx: runner.TriggerContext,
     outside: Sender[Asked],
     work: Work,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let context: Bytes = if work.kind == READ {
         list.new()
     } else {
@@ -199,7 +199,13 @@ fn perform(
 }
 
 // Nothing here is cancelled or fenced out, so a step that stops early is a fault of the run.
-fn execute(g: Grant, _caller: runner.Caller, take work: Work) -> Result[(), Capacity] waits {
+fn execute(
+    g: Grant,
+    _reader: store.Reader,
+    _snapshot: store.Snapshot,
+    _caller: runner.Caller,
+    take work: Work,
+) -> Result[(), Capacity] {
     let Attempt(ctx, outside) = view g else {
         fail("a step ran without an attempt")
     }
@@ -335,7 +341,7 @@ fn printed(key: Bytes) -> String {
 }
 
 // The model and the document reader. Both print what they were asked before they answer.
-fn outside(take s: Script) waits {
+fn outside(take s: Script) {
     let mut open: List[Request] = list.new()
     while let Ok(take asked) = channel.receive(s.requests) {
         let r = match take asked {
@@ -370,7 +376,7 @@ type Serving {
     held: Receiver[()],
 }
 
-fn serve(w: base.World, out: Stdout, silent: Option[u64]) -> Serving waits {
+fn serve(w: base.World, out: Stdout, silent: Option[u64]) -> Serving {
     let (requests, asked): (Sender[Asked], Receiver[Asked]) = channel.new(4)
     let (held, holding): (Sender[()], Receiver[()]) = channel.new(1)
     let script = task.spawn(
@@ -400,7 +406,7 @@ fn serve(w: base.World, out: Stdout, silent: Option[u64]) -> Serving waits {
         )),
     )
     let wire: StaticFn[
-        fn(Grant, Bytes) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal] waits,
+        fn(Grant, Bytes) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal],
     ] = code.describe(base.binding)
     let cfg = base.config(
         w,
@@ -420,7 +426,7 @@ fn serve(w: base.World, out: Stdout, silent: Option[u64]) -> Serving waits {
 }
 
 // Waits until the session shows `turns` finished, and returns the Store version that showed it.
-fn finished(mut s: Serving, turns: u64) -> u64 waits {
+fn finished(mut s: Serving, turns: u64) -> u64 {
     let mut seen = option.unwrap(result.unwrap(runner.client.current(s.client, s.progress, 0)))
     while seen.value < turns {
         seen = result.unwrap(runner.client.changed(mut s.client, s.progress, seen.version, 30000))
@@ -429,7 +435,7 @@ fn finished(mut s: Serving, turns: u64) -> u64 waits {
     seen.version
 }
 
-fn prompt(mut s: Serving, turn: u64) waits {
+fn prompt(mut s: Serving, turn: u64) {
     let (
         answer,
         _,
@@ -443,7 +449,7 @@ fn prompt(mut s: Serving, turn: u64) waits {
     }
 }
 
-pub fn run(w: base.World, out: Stdout, turns: u64, began: u64) -> Result[(), WriteError] waits {
+pub fn run(w: base.World, out: Stdout, turns: u64, began: u64) -> Result[(), WriteError] {
     stdout.write(out, "BEGAN \(began)\n")?
     let mut s = serve(w, out, Some(turns))
     stdout.write(out, "SERVED \(host.mono_ns(w.clock))\n")?
@@ -464,7 +470,7 @@ pub fn run(w: base.World, out: Stdout, turns: u64, began: u64) -> Result[(), Wri
     Ok(())
 }
 
-pub fn recover(w: base.World, out: Stdout, turns: u64, began: u64) -> Result[(), WriteError] waits {
+pub fn recover(w: base.World, out: Stdout, turns: u64, began: u64) -> Result[(), WriteError] {
     stdout.write(out, "BEGAN \(began)\n")?
     let mut s = serve(w, out, None)
     stdout.write(out, "SERVED \(host.mono_ns(w.clock))\n")?
@@ -493,7 +499,7 @@ fn count_of(held: Option[View[u64]]) -> u64 {
     }
 }
 
-fn read_log(d: Dir, name: String, mut seen: Seen) waits {
+fn read_log(d: Dir, name: String, mut seen: Seen) {
     let mut text = string.new()
     result.unwrap(std.file.read_string(d, mut text, name))
     let mut at = 0u64
@@ -533,7 +539,7 @@ pub fn verify(
     turns: u64,
     first: String,
     second: String,
-) -> Result[(), WriteError] waits {
+) -> Result[(), WriteError] {
     let mut seen = Seen(calls: map.new(), replies: map.new(), acks: map.new())
     read_log(logs, first, mut seen)
     if map.len(seen.acks) != turns || map.len(seen.replies) != turns * 3 {

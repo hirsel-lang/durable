@@ -16,7 +16,7 @@ type ExchangePeer: send {
     profile: Option[String]
 }
 
-fn token_peer(take peer: ExchangePeer) -> Option[List[Secret[Bytes]]] waits {
+fn token_peer(take peer: ExchangePeer) -> Option[List[Secret[Bytes]]] {
     let ExchangePeer(
         net: take port,
         reply: take response,
@@ -180,7 +180,7 @@ fn signed_id(r: Random, nonce: String) -> String {
 }
 
 @test
-fn oidc_exchange_and_consume(r: Random, tasks: Tasks) -> Result[(), store.Error] waits {
+fn oidc_exchange_and_consume(r: Random, tasks: Tasks) -> Result[(), store.Error] {
     let (c, take hand) = provide.clock(0, 1000000)
     let mut db = result
         .unwrap(store.memory(
@@ -436,7 +436,7 @@ fn finish_ceremony(
     state: String,
     proof: auth.ChallengeProof,
     iss: Option[String],
-) -> Result[auth.ClaimedOidc, auth.Error] waits {
+) -> Result[auth.ClaimedOidc, auth.Error] {
     let args: (
         auth.Tables,
         String,
@@ -468,7 +468,7 @@ fn finish_ceremony(
 }
 
 @test
-fn law_ceremony_wal_clean_atomic_claim_and_rfc9207_iss(r: Random) -> Result[(), store.Error] waits {
+fn law_ceremony_wal_clean_atomic_claim_and_rfc9207_iss(r: Random) -> Result[(), store.Error] {
     let (c, take wall) = provide.clock(0, 1000000)
     let mut hand = take wall
     let mut db = result
@@ -572,7 +572,7 @@ fn law_ceremony_wal_clean_atomic_claim_and_rfc9207_iss(r: Random) -> Result[(), 
 fn law_oidc_client_secret_narrowed_and_never_escapes(
     r: Random,
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, take wall) = provide.clock(0, 1000000)
     let spec = test_oidc(ClientSecretPost)
     let signed = test_grant("id_token", signed_id(r, "expected-nonce"), "")
@@ -649,7 +649,7 @@ fn law_oidc_client_secret_narrowed_and_never_escapes(
 fn law_backchannel_logout_rejects_nonce_and_id_token_replay(
     r: Random,
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (c, take wall) = provide.clock(0, 1000000)
     let (n, take unused) = provide.net(bytes 0)
     let rt = result

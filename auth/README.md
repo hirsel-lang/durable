@@ -321,22 +321,22 @@ type App: send {
 }
 
 fn oauth_route(req: std.http.Request, arena: Region, mut body: std.http.Responder,
-    app: App) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    app: App) -> Result[std.http.Outcome, std.http.HandlerError] {
     let signer = std.jwt.signer(EdDsa, app.random, secret.share(app.signer_key))
     oauth_server.serve(req, arena, mut body, app.oauth, app.random, signer, scoped fn(
-        r: std.http.Request) -> Result[Option[String], auth.Error] waits {
+        r: std.http.Request) -> Result[Option[String], auth.Error] {
         signed_in(r, app)
     }, scoped fn(_r: std.http.Request, ask: oauth_server.ConsentAsk) -> Result[
         oauth_server.Consent, auth.Error] {
         // The app data names what the page asks the user to grant.
         Ok(Render(consent_page(ask), b"connection-7"))
-    }, scoped fn(take step: oauth_server.Step) -> Result[oauth_server.Reply, auth.Error] waits {
+    }, scoped fn(take step: oauth_server.Step) -> Result[oauth_server.Reply, auth.Error] {
         // The Store task runs oauth_server.apply(mut tx, tables, step, redeem).
         call_store(app.store, take step)
     })
 }
 
-fn routes(app: App, take mcp_state: mcp.server.Server, grant: jwtbind.PublicGrant) ->
+fn routes(app: App, take mcp_state: mcp.server.Server, grant: runner.jwtbind.PublicGrant) ->
     std.router.Builder[App] {
     let mut routes: std.router.Builder[App] = std.router.builder()
     result.unwrap(oauth_server.mount(mut routes, app.oauth, oauth_route))
@@ -346,7 +346,7 @@ fn routes(app: App, take mcp_state: mcp.server.Server, grant: jwtbind.PublicGran
 }
 ```
 
-Here `jwtbind.issuer_defaults(issuer, "https://mcp.example/mcp", ...)` builds the grant and
+Here `runner.jwtbind.issuer_defaults(issuer, "https://mcp.example/mcp", ...)` builds the grant and
 the authorization server is configured with the same `issuer` and
 `resources: ["https://mcp.example/mcp"]`. `mount_bearer` lists that issuer as the resource's
 authorization server, and its jwtbind grant accepts the tokens this server mints.

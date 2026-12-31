@@ -13,7 +13,7 @@ fn asked(p: places.Places, tag: u8) -> places.Intent {
 }
 
 // The registered keys of the class, ascending, read through the grant itself.
-fn registered(p: places.Places) -> List[Bytes] waits {
+fn registered(p: places.Places) -> List[Bytes] {
     let Ok(page) = places.list(p, places.generation(p), None, 64) else {
         fail("the class could not be listed")
     }
@@ -35,7 +35,7 @@ fn registered(p: places.Places) -> List[Bytes] waits {
 @test
 fn a_places_narrowed_to_one_tenant_is_denied_the_keys_of_another(
     p: places.Places,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut lead: List[Bytes] = list.new()
     list.push(mut lead, b"ab")
     let own = places.within(p, keys.prefix(lead))
@@ -83,7 +83,7 @@ type Hash: codec {
 /// bug: `upgrade` moves a child of a fixed class, or `publish` on a fixed class compiles or answers another refusal.
 /// oracle: launch.md "Published classes", by hand: on a Pinned class's grant `publish` answers `Denied("the Places configuration pins its code")` and `upgrade` answers `Denied`.
 @test
-fn a_fixed_class_refuses_every_open_class_operation(p: places.Places) -> Result[(), String] waits {
+fn a_fixed_class_refuses_every_open_class_operation(p: places.Places) -> Result[(), String] {
     let tree = places.Tree(package: ".", grants: list.new(), files: list.new(), assets: None)
     let closed = match places.publish(p, tree, None, asked(p, 21u8)) {
         Error(Denied(why)) => why == "the Places configuration pins its code",
@@ -197,15 +197,17 @@ fn hub_fold(mut tx: store.Tx, h: Hub, ack: effects.Ack) -> Result[(), ()] {
 fn hub_body(
     mut ctx: runner.steps.Ctx[effects.Grant],
     take job: effects.Job,
-) -> Result[(), runner.steps.StepError[()]] waits {
+) -> Result[(), runner.steps.StepError[()]] {
     effects.drive(mut ctx, take job, code.describe(hub_fold))
 }
 
 fn hub_worker(
     g: HubSeed,
+    _reader: store.Reader,
+    _snapshot: store.Snapshot,
     _caller: runner.Caller,
     take job: effects.Job,
-) -> Result[(), Capacity] waits {
+) -> Result[(), Capacity] {
     let done = effects.run(g.context, hub_grant(g.link.class), take job, hub_body)
     let ok = match done {
         Ok(()) => true,
@@ -258,7 +260,7 @@ type HubHost: send {
     watch: Sender[Receiver[runner.Phase]]
 }
 
-fn serve_hub(take hosted: HubHost) -> Result[runner.Ended, runner.StartError] waits {
+fn serve_hub(take hosted: HubHost) -> Result[runner.Ended, runner.StartError] {
     let HubHost(
         config: take cfg,
         stop: take stop,
@@ -284,7 +286,7 @@ fn start_hub(
     class: places.Places,
     steps: runner.steps.Tables,
     trace_sink: Telemetry,
-) -> HubRun waits {
+) -> HubRun {
     let (finished, seen): (Sender[bool], Receiver[bool]) = channel.new(4)
     let auth = runner.Mint(
         seed: HubLink(class: places.within(class, b""), finished: take finished),
@@ -379,7 +381,7 @@ fn start_hub(
 fn hub_committed[R, E](
     mut db: store.Db,
     take change: Result[store.Outcome[R, E], store.Error],
-) -> R waits {
+) -> R {
     let Ok(Committed(store.Done(value: take value, ticket, ..))) = take change else {
         fail("the transaction did not commit")
     }
@@ -398,7 +400,7 @@ fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(
     tasks: Tasks,
     n: Net,
     trace_sink: Telemetry,
-) -> Result[(), store.Error] waits {
+) -> Result[(), store.Error] {
     let mut name = string.with_capacity(64)
     string.push(mut name, "tenants-")
     let dir = result.unwrap(host.mkdtemp(root, mut name))
@@ -650,7 +652,7 @@ fn move_job(key: Bytes, to: places.Template) -> effects.Job {
     )
 }
 
-fn settle_in(mut db: store.Db, h: Hub, ack: effects.Ack) waits {
+fn settle_in(mut db: store.Db, h: Hub, ack: effects.Ack) {
     let inputs: (Hub, effects.Ack) = (clone(h), clone(ack))
     let settled = store.run(
         mut db,
@@ -663,7 +665,7 @@ fn settle_in(mut db: store.Db, h: Hub, ack: effects.Ack) waits {
     hub_committed(mut db, take settled)
 }
 
-fn row_in(mut db: store.Db, h: Hub, id: Bytes) -> directory.Row waits {
+fn row_in(mut db: store.Db, h: Hub, id: Bytes) -> directory.Row {
     let inputs: (Hub, Bytes) = (clone(h), clone(id))
     let read = store.run(
         mut db,
@@ -676,7 +678,7 @@ fn row_in(mut db: store.Db, h: Hub, id: Bytes) -> directory.Row waits {
     hub_committed(mut db, take read)
 }
 
-fn step_in(mut db: store.Db, h: Hub, page: List[Bytes], to: places.Template) -> rollout.Step waits {
+fn step_in(mut db: store.Db, h: Hub, page: List[Bytes], to: places.Template) -> rollout.Step {
     let mut children: List[rollout.Candidate] = list.new()
     for key in page {
         list.push(mut children, rollout.Candidate(child: modeled_child(key), activation: 1))
@@ -708,7 +710,7 @@ fn memory_db(r: Random) -> store.Db {
 }
 
 // Binds the Hub's schema and adds each of `ids` on `on`.
-fn hub_with(mut db: store.Db, ids: List[Bytes], on: places.Template) -> Hub waits {
+fn hub_with(mut db: store.Db, ids: List[Bytes], on: places.Template) -> Hub {
     let Ok(h) = store.bind_declaration(mut db, Migrate, hub_schema) else {
         fail("the Hub's schema was refused")
     }
@@ -765,7 +767,7 @@ fn unsettled(why: places.MoveRefused) -> bool {
 @test
 fn a_rollout_moves_every_child_but_a_refused_one_and_returns_its_refusal(
     r: Random,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let old = template_named(1u8)
     let new = template_named(2u8)
     let a = session_id(b"t", b"a")
@@ -838,7 +840,7 @@ fn a_rollout_moves_every_child_but_a_refused_one_and_returns_its_refusal(
 /// bug: A move whose answer is lost between `upgrade` and the fold's row write is never recorded, is recorded twice with a different result, or is staged again after it settled, so the Hub sees the child on the template it left.
 /// oracle: launch.md "`upgrade`" (a retried call joins the move or answers `Current`) and TEN-4's fold, by hand: the cut fold leaves the row on `old`; the retry's `Current`, then the first answer replayed, leave it on `new` with no refusal, and no later step stages it.
 @test
-fn a_move_cut_before_its_row_write_settles_once_on_retry(r: Random) -> Result[(), String] waits {
+fn a_move_cut_before_its_row_write_settles_once_on_retry(r: Random) -> Result[(), String] {
     let old = template_named(1u8)
     let new = template_named(2u8)
     let a = session_id(b"t", b"a")
