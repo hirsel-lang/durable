@@ -31,18 +31,18 @@ pkg_v1.Lock(
         ("hirsel.ai/parquet@3", LockRow(
             kind: Published(
                 version: "3.0.0",
-                root: "sha256:35cae95785b85026d220ed512d6fd389c400e0cf1d820f4fb51cc95b6403e131",
-                source: Git(url: "https://github.com/hirsel-lang/parquet", rev: "f93eb76c3f67b443b67744e8f73ecb466585750f"),
+                root: "sha256:8c0a4cc9f67c913ae25e7654eedcabf8dd244415528c1be84776d57593261532",
+                source: Git(url: "https://github.com/hirsel-lang/parquet", rev: "61603afe9ead3415319c8e9ea6f9101a04a5f81e"),
             ),
             edges: ["hirsel.ai/bitpack@1", "hirsel.ai/snappy@1", "std@1"],
         )),
         ("hirsel.ai/s3@2", LockRow(
             kind: Published(
                 version: "2.1.1",
-                root: "sha256:f82f4ccb2e12a20fdb84fcf08f3cce97eb1c8fcceface05496e4bd7f940c9e1c",
+                root: "sha256:f291b38cf5f7fbd0c981c017470562d1a6493fa310da07686b9ed6522bc46f95",
                 source: Via("store@1"),
             ),
-            edges: ["hirsel.ai/aws_sigv4@1", "hirsel.ai/xml@2", "std@1"],
+            edges: ["hirsel.ai/aws_sigv4@1", "hirsel.ai/xml@3", "std@1"],
         )),
         ("hirsel.ai/snappy@1", LockRow(
             kind: Published(
@@ -52,10 +52,10 @@ pkg_v1.Lock(
             ),
             edges: ["std@1"],
         )),
-        ("hirsel.ai/xml@2", LockRow(
+        ("hirsel.ai/xml@3", LockRow(
             kind: Published(
-                version: "2.1.1",
-                root: "sha256:b85d254ac90d0006f582199ffe0653985f57506b32fa297323debbb162e37c79",
+                version: "3.2.0",
+                root: "sha256:36fc7db83f600038389c78d74fef48603f681911565f944909dbb4c22d0878d3",
                 source: Via("hirsel.ai/s3@2"),
             ),
             edges: [],

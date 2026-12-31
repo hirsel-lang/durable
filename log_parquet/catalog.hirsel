@@ -75,7 +75,7 @@ const LOCK: String = "archive.lock"
 
 const PENDING: String = "publishing"
 
-fn lock(d: Dir) -> Result[std.file.Lock, Fault] waits {
+fn lock(d: Dir) -> Result[std.file.Lock, Fault] {
     let file = std.file.open(d, LOCK, ReadWrite) ?=> |e| Io(e)
     let held = match std.file.try_lock(take file) {
         Ok(take held) => take held,
@@ -164,7 +164,7 @@ fn decode(data: Bytes, l: Limits) -> Result[Catalog, Fault] {
     Ok(take c)
 }
 
-fn load(d: Dir, l: Limits) -> Result[Catalog, Fault] waits {
+fn load(d: Dir, l: Limits) -> Result[Catalog, Fault] {
     let mut raw: Bytes = list.new()
     match std.file.read_bounded(d, mut raw, MANIFEST, l.catalog_bytes) {
         Error(ReadError(take e)) => {
@@ -179,7 +179,7 @@ fn load(d: Dir, l: Limits) -> Result[Catalog, Fault] waits {
     decode(raw, l)
 }
 
-fn pending(d: Dir) -> Result[bool, Fault] waits {
+fn pending(d: Dir) -> Result[bool, Fault] {
     match std.dir.stat(d, PENDING) {
         Ok(_) => Ok(true),
         Error(e) => {
@@ -194,7 +194,7 @@ fn pending(d: Dir) -> Result[bool, Fault] waits {
 /// Read the manifest before testing the marker, so a newly renamed catalog
 /// cannot be observed ahead of its directory sync. Retry Unsettled after the
 /// publisher finishes, or call recover on the writable directory.
-pub fn catalog(d: Dir, l: Limits) -> Result[Catalog, Fault] waits {
+pub fn catalog(d: Dir, l: Limits) -> Result[Catalog, Fault] {
     let c = load(d, l)
     if pending(d)? {
         return Error(Unsettled)
@@ -202,18 +202,18 @@ pub fn catalog(d: Dir, l: Limits) -> Result[Catalog, Fault] waits {
     take c
 }
 
-fn clear(d: Dir) -> Result[(), Fault] waits {
+fn clear(d: Dir) -> Result[(), Fault] {
     std.file.remove(d, PENDING) ?=> |e| Finalize(e)
     host.sync_dir(d) ?=> |e| Finalize(e)
     Ok(())
 }
 
-fn install(d: Dir, raw: Bytes) -> Result[(), Fault] waits {
+fn install(d: Dir, raw: Bytes) -> Result[(), Fault] {
     std.file.replace(d, MANIFEST, raw) ?=> |take e| CatalogWrite(take e)
     clear(d)
 }
 
-fn publish(d: Dir, c: Catalog, l: Limits) -> Result[(), Fault] waits {
+fn publish(d: Dir, c: Catalog, l: Limits) -> Result[(), Fault] {
     let raw = frame(c, l)?
     let marker = std.file.open(d, PENDING, CreateNew) ?=> |e| Io(e)
     std.file.close(take marker) ?=> |e| Io(e)
@@ -224,7 +224,7 @@ fn publish(d: Dir, c: Catalog, l: Limits) -> Result[(), Fault] waits {
 // A later successful sync does not resolve a failed barrier. The marker
 // covers every uncertain rename. Reinstall the exact complete generation
 // before any retry can confirm the cursor or reclaim old names.
-fn settle(d: Dir, l: Limits) -> Result[(), Fault] waits {
+fn settle(d: Dir, l: Limits) -> Result[(), Fault] {
     if pending(d)? {
         match load(d, l) {
             Ok(c) => install(d, frame(c, l)?)?,
@@ -243,8 +243,8 @@ fn settle(d: Dir, l: Limits) -> Result[(), Fault] waits {
 fn exclusive[T](
     d: Dir,
     l: Limits,
-    body: scoped fn() -> Result[T, Fault] waits,
-) -> Result[T, Fault] waits {
+    body: scoped fn() -> Result[T, Fault],
+) -> Result[T, Fault] {
     let held = lock(d)?
     let done = bound bytes l.work_bytes {
         match settle(d, l) {
@@ -258,11 +258,11 @@ fn exclusive[T](
 
 /// Resolve an interrupted publication without a Store connection. Every
 /// mutating operation already performs this recovery under the same lock.
-pub fn recover(d: Dir, l: Limits) -> Result[Catalog, Fault] waits {
+pub fn recover(d: Dir, l: Limits) -> Result[Catalog, Fault] {
     exclusive(
         d,
         l,
-        scoped fn() -> Result[Catalog, Fault] waits {
+        scoped fn() -> Result[Catalog, Fault] {
             load(d, l)
         },
     )

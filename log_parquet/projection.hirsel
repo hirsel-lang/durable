@@ -15,7 +15,7 @@ fn cut[V](
     take snapshot: store.Snapshot,
     branch: store.Branch,
     log: store.Log[V],
-) -> Result[Capture[V], Fault] waits {
+) -> Result[Capture[V], Fault] {
     let (id, number) = store.log_identity(log)
     if id != branch.store || id != store.snapshot_identity(snapshot) {
         return Error(DifferentSource)
@@ -46,7 +46,7 @@ pub fn capture[V](
     branch: store.Branch,
     log: store.Log[V],
     deadline_ns: u64,
-) -> Result[Capture[V], Fault] waits {
+) -> Result[Capture[V], Fault] {
     if !store.is_disk(db) {
         return Error(Volatile)
     }
@@ -66,7 +66,7 @@ pub fn capture_follower[V](
     branch: store.Branch,
     log: store.Log[V],
     pin_bytes: u64,
-) -> Result[Capture[V], Fault] waits {
+) -> Result[Capture[V], Fault] {
     let snapshot = store.snapshot_follower(follower, branch) ?=> |take e| Store(take e)
     let reader = store.follower_reader(follower, pin_bytes) ?=> |take e| Store(take e)
     cut(take reader, take snapshot, branch, log)
@@ -99,7 +99,7 @@ fn finish[V](
     first: u64,
     next: u64,
     l: Limits,
-) -> Result[Part, Fault] waits {
+) -> Result[Part, Fault] {
     if parquet.table_rows(t) != next - first {
         return Error(BadPart(first))
     }
@@ -117,7 +117,7 @@ fn append_part[V: readable](
     cap: Capture[V],
     first: u64,
     l: Limits,
-) -> Result[Part, Fault] waits {
+) -> Result[Part, Fault] {
     let next = first + order.min(cap.next - first, l.rows)
     let mut t: parquet.Table[V] = table(cap.source, first, next, l)?
     let mut scan = store.log_scan(
@@ -144,7 +144,7 @@ fn append_part[V: readable](
     finish(d, take t, first, next, l)
 }
 
-fn advance_locked[V: readable](d: Dir, cap: Capture[V], l: Limits) -> Result[Catalog, Fault] waits {
+fn advance_locked[V: readable](d: Dir, cap: Capture[V], l: Limits) -> Result[Catalog, Fault] {
     let mut c = match load(d, l) {
         Ok(take c) => {
             if c.source != cap.source {
@@ -201,11 +201,11 @@ pub fn advance[V: readable](
     d: Dir,
     take cap: Capture[V],
     l: Limits,
-) -> Result[Catalog, Fault] waits {
+) -> Result[Catalog, Fault] {
     exclusive(
         d,
         l,
-        scoped fn() -> Result[Catalog, Fault] waits {
+        scoped fn() -> Result[Catalog, Fault] {
             advance_locked(d, cap, l)
         },
     )

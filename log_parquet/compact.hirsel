@@ -7,7 +7,7 @@ pub opaque type Pinned: send {
 
 /// A concurrent cleanup can win before this acquires every descriptor. A
 /// Changed result is safe to retry from the latest complete catalog.
-pub fn pin(d: Dir, l: Limits) -> Result[Pinned, Fault] waits {
+pub fn pin(d: Dir, l: Limits) -> Result[Pinned, Fault] {
     let c = catalog(d, l)?
     let mut files: List[HostFile] = list.with_capacity(list.len(c.parts))
     for p in c.parts {
@@ -32,7 +32,7 @@ pub fn pinned(a: Pinned) -> View[Catalog] in a {
     view a.catalog
 }
 
-fn read_verified(mut f: HostFile, p: Part) -> Result[Bytes, Fault] waits {
+fn read_verified(mut f: HostFile, p: Part) -> Result[Bytes, Fault] {
     let mut data: Bytes = list.with_capacity(int.saturating_add(p.size, 1))
     loop {
         let n = std.file.read_at(mut f, list.len(data), mut data) ?=> |e| Io(e)
@@ -50,7 +50,7 @@ fn read_verified(mut f: HostFile, p: Part) -> Result[Bytes, Fault] waits {
 }
 
 /// Read and verify exactly one catalog part by zero-based index.
-pub fn read_part(mut a: Pinned, index: u64) -> Result[Bytes, Fault] waits {
+pub fn read_part(mut a: Pinned, index: u64) -> Result[Bytes, Fault] {
     if index >= list.len(a.files) {
         return Error(InvalidRange)
     }
@@ -62,7 +62,7 @@ fn copy_part[V: readable + buildable](
     p: Part,
     mut into: parquet.Table[V],
     l: Limits,
-) -> Result[(), Fault] waits {
+) -> Result[(), Fault] {
     let mut f = std.file.open(d, name(p), Read) ?=> |e| Io(e)
     let data = read_verified(mut f, p)?
     let mut bounds = parquet.limits()
@@ -92,7 +92,7 @@ fn compact_locked[V: readable + buildable](
     first: u64,
     next: u64,
     l: Limits,
-) -> Result[Catalog, Fault] waits {
+) -> Result[Catalog, Fault] {
     let mut c = load(d, l)?
     let mut schema: Bytes = list.new()
     std.codec.schema(codec, mut schema) ?=> |_| DifferentSchema
@@ -143,11 +143,11 @@ pub fn compact[V: readable + buildable](
     first: u64,
     next: u64,
     l: Limits,
-) -> Result[Catalog, Fault] waits {
+) -> Result[Catalog, Fault] {
     exclusive(
         d,
         l,
-        scoped fn() -> Result[Catalog, Fault] waits {
+        scoped fn() -> Result[Catalog, Fault] {
             compact_locked(d, codec, first, next, l)
         },
     )
@@ -162,7 +162,7 @@ fn owned(name: String) -> bool {
     digest_ok(string.slice(name, 5, 69))
 }
 
-fn collect_locked(d: Dir, l: Limits) -> Result[u64, Fault] waits {
+fn collect_locked(d: Dir, l: Limits) -> Result[u64, Fault] {
     let c = load(d, l)?
     let mut current: Map[String, ()] = map.new()
     for part in c.parts {
@@ -188,11 +188,11 @@ fn collect_locked(d: Dir, l: Limits) -> Result[u64, Fault] waits {
 
 /// Reclaim abandoned and superseded parts in this archive's dedicated directory.
 /// Acquiring the writer lock also seals any uncertain prior manifest rename.
-pub fn collect(d: Dir, l: Limits) -> Result[u64, Fault] waits {
+pub fn collect(d: Dir, l: Limits) -> Result[u64, Fault] {
     exclusive(
         d,
         l,
-        scoped fn() -> Result[u64, Fault] waits {
+        scoped fn() -> Result[u64, Fault] {
             collect_locked(d, l)
         },
     )

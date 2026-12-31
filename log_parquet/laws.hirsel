@@ -47,7 +47,7 @@ fn fixture(
     c: Clock,
     r: Random,
     tasks: Tasks,
-) -> (String, Dir, Dir, store.Db, store.Log[Event]) waits {
+) -> (String, Dir, Dir, store.Db, store.Log[Event]) {
     let mut path = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 16)
     string.push(mut path, "archive-law-")
     let dir = result.unwrap(std.dir.create_temp(root, mut path))
@@ -58,7 +58,7 @@ fn fixture(
     (take path, source, archive, take db, take log)
 }
 
-fn add(mut db: store.Db, log: store.Log[Event], first: u64, next: u64) waits {
+fn add(mut db: store.Db, log: store.Log[Event], first: u64, next: u64) {
     let change = store.run_scoped(
         mut db,
         None,
@@ -76,19 +76,19 @@ fn add(mut db: store.Db, log: store.Log[Event], first: u64, next: u64) waits {
     result.unwrap(store.durable(mut db, ticket))
 }
 
-fn current(mut db: store.Db, log: store.Log[Event]) -> Capture[Event] waits {
+fn current(mut db: store.Db, log: store.Log[Event]) -> Capture[Event] {
     let main = store.main_branch(db)
     result.unwrap(capture(mut db, main, log, 18446744073709551615))
 }
 
-fn project(d: Dir, mut db: store.Db, log: store.Log[Event], rows: u64) -> Catalog waits {
+fn project(d: Dir, mut db: store.Db, log: store.Log[Event], rows: u64) -> Catalog {
     let mut l = limits()
     l.rows = rows
     l.group_rows = 2
     result.unwrap(advance(d, current(mut db, log), l))
 }
 
-fn check_rows(mut a: Pinned, count: u64) waits {
+fn check_rows(mut a: Pinned, count: u64) {
     let c = clone(pinned(a))
     assert(c.next == count)
     let mut n = 0u64
@@ -117,13 +117,13 @@ fn check_rows(mut a: Pinned, count: u64) waits {
     }
 }
 
-fn verify(d: Dir, count: u64) waits {
+fn verify(d: Dir, count: u64) {
     let mut a = result.unwrap(pin(d, limits()))
     check_rows(mut a, count)
 }
 
 @test
-fn snapshot_order_and_retry(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+fn snapshot_order_and_retry(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] {
     let (path, _, d, take db, log) = fixture(root, c, r, tasks)
     let mut writer = take db
     let zero = project(d, mut writer, log, 3)
@@ -162,7 +162,7 @@ fn snapshot_order_and_retry(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Res
 }
 
 @test
-fn retention_and_limits(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+fn retention_and_limits(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] {
     let (path, _, d, take db, log) = fixture(root, c, r, tasks)
     let mut writer = take db
     add(mut writer, log, 0, 9)
@@ -207,7 +207,7 @@ fn retention_and_limits(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[
 }
 
 @test
-fn rewrite_and_pin(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+fn rewrite_and_pin(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] {
     let (path, _, d, take db, log) = fixture(root, c, r, tasks)
     let mut writer = take db
     add(mut writer, log, 0, 11)
@@ -260,7 +260,7 @@ fn rewrite_and_pin(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), (
 }
 
 @test
-fn follower_cuts(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+fn follower_cuts(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] {
     let (path, source, d, take db, log) = fixture(root, c, r, tasks)
     let mut writer = take db
     add(mut writer, log, 0, 3)
@@ -301,7 +301,7 @@ fn follower_cuts(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()]
 }
 
 @test
-fn integrity(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+fn integrity(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] {
     let (path, _, d, take db, log) = fixture(root, c, r, tasks)
     let mut writer = take db
     add(mut writer, log, 0, 6)
@@ -371,7 +371,7 @@ fn serve(
     c: Clock,
     take port: Served[DirOp],
     take commands: Receiver[std.sim.fs.ServeGate],
-) -> std.sim.fs.Fs waits {
+) -> std.sim.fs.Fs {
     let mut fs = take image
     let (
         tap,
@@ -404,7 +404,7 @@ fn mount(tasks: Tasks, c: Clock, take fs: std.sim.fs.Fs) -> Disk {
     Disk(d, server: take server, gate: take gate)
 }
 
-fn unmount(take disk: Disk) -> std.sim.fs.Fs waits {
+fn unmount(take disk: Disk) -> std.sim.fs.Fs {
     let Disk(d, gate: take gate, server: take server) = take disk
     result.unwrap(channel.send(gate, Unmount))
     let Error(Closed) = host.stat(d, MANIFEST) else {
@@ -436,7 +436,7 @@ fn attempt(
     rewrite: bool,
     mut db: store.Db,
     log: store.Log[Event],
-) -> Result[Catalog, Fault] waits {
+) -> Result[Catalog, Fault] {
     if rewrite {
         compact(d, codec(), 0, 4, limits())
     } else {
@@ -450,7 +450,7 @@ fn interrupt_recovery(
     take image: std.sim.fs.Fs,
     before: Catalog,
     after: Catalog,
-) waits {
+) {
     let retry = mount(tasks, c, take image)
     let (fired, hit): (Sender[bool], Receiver[bool]) = channel.new(1)
     result
@@ -484,7 +484,7 @@ fn interrupt_recovery(
 }
 
 @test
-fn publication_power_cuts(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+fn publication_power_cuts(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] {
     let (path, _, _, take db, log) = fixture(root, c, r, tasks)
     let mut writer = take db
     add(mut writer, log, 0, 4)

@@ -14,7 +14,7 @@ fn schema(mut d: store.Declare) -> Result[store.Log[Event], store.Error] {
     store.declare_log(mut d, "events", std.codec.of(), Forever)
 }
 
-fn seed(mut db: store.Db, events: store.Log[Event], rows: u64) waits {
+fn seed(mut db: store.Db, events: store.Log[Event], rows: u64) {
     let mut at = 0u64
     while at < rows {
         let end = order.min(at + 128, rows)
@@ -63,7 +63,7 @@ pub fn main(
     random: Random,
     tasks: Tasks,
     out: Stdout,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let rows = number(argv, 0)?
     let per_part = number(argv, 1)?
     let percent = number(argv, 2)?
