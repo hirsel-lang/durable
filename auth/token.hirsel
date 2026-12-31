@@ -133,7 +133,7 @@ fn scoped_session(
 ) -> Result[Session, runner.BindRefusal] {
     let width = list.len(credential)
     if width <= 7
-        || width - 7 > std.jwt.MAX_TOKEN
+        || width - 7 > std.jwt.DEFAULT_MAX_TOKEN
         || !std.http1.equal_ascii(list.slice(credential, 0, 7), b"Bearer ") {
         return Error(Rejected)
     }

@@ -310,10 +310,10 @@ pub fn renewed_at_ms(proof: Proof) -> u64 {
 
 type Env[H, A, R, E]: send {
     issuer: u8,
-    tables: StaticFn[fn(H) -> Tables],
-    authorize: StaticFn[fn(store.Tx, H, Session, A) -> Result[(), E]],
-    refuse: StaticFn[fn(Error) -> E],
-    handler: StaticFn[fn(mut store.Tx, H, Proof, take A) -> Result[R, E]]
+    tables: StaticFn[fn(H) -> Tables nowait],
+    authorize: StaticFn[fn(store.Tx, H, Session, A) -> Result[(), E] nowait],
+    refuse: StaticFn[fn(Error) -> E nowait],
+    handler: StaticFn[fn(mut store.Tx, H, Proof, take A) -> Result[R, E] nowait]
 }
 
 fn current(
@@ -347,10 +347,10 @@ fn adapt[H, A, R, E](
 pub fn transact[G: send, H: shareable + inert + send, A: codec, R: codec, E: codec](
     mut reg: runner.Registry[G, H],
     issuer: u8,
-    tables: StaticFn[fn(H) -> Tables],
-    authorize: StaticFn[fn(store.Tx, H, Session, A) -> Result[(), E]],
-    refuse: StaticFn[fn(Error) -> E],
-    handler: StaticFn[fn(mut store.Tx, H, Proof, take A) -> Result[R, E]],
+    tables: StaticFn[fn(H) -> Tables nowait],
+    authorize: StaticFn[fn(store.Tx, H, Session, A) -> Result[(), E] nowait],
+    refuse: StaticFn[fn(Error) -> E nowait],
+    handler: StaticFn[fn(mut store.Tx, H, Proof, take A) -> Result[R, E] nowait],
     bytes_max: u64,
     steps_max: u64,
 ) -> Result[(), runner.RegisterError] {

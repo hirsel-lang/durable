@@ -164,7 +164,7 @@ fn look_books[T: send](
     tasks: Tasks,
     mut course: Course,
     old: Bytes,
-    f: fn(mut store.Tx, (Books, Bytes)) -> Result[T, command.Error],
+    f: fn(mut store.Tx, (Books, Bytes)) -> Result[T, command.Error] nowait,
 ) -> T {
     let (
         dir,

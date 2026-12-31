@@ -192,7 +192,7 @@ fn verify_id(
     id_token: String,
     now_ms: u64,
 ) -> Result[Identity, Error] {
-    let allow = std.jwt.Allow(first: Rs256, rest: [Es256, EdDsa])
+    let allow = std.jwt.allow_many(Rs256, [Es256, EdDsa])
     let rules = id_token_rules(p.issuer, p.client_id, take allow, now_ms, 0)
     let jwt = std.jwt.verify_jwt_public(id_token, rules, keys) ?=> |_| Rejected
     Ok(Identity(

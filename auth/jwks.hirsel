@@ -124,7 +124,7 @@ pub fn start(
                 || cfg.min_forced_interval_ms == 0 {
                 return Error(Rejected)
             }
-            let mut limits = std.http_client.limits(std.jwt.MAX_JWKS)
+            let mut limits = std.http_client.limits(std.jwt.DEFAULT_MAX_JWKS)
             limits.redirects = Return
             limits.conns_max = 2
             limits.waiters_max = 2

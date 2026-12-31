@@ -145,7 +145,7 @@ const CACHE_CLAIMS: String =
 
 fn cache_rules() -> std.jwt.Rules {
     std.jwt.Rules(
-        allow: std.jwt.Allow(first: EdDsa, rest: list.new()),
+        allow: std.jwt.allow(EdDsa),
         now_secs: 1000,
         leeway_secs: 0,
         iss: Some(ISS),

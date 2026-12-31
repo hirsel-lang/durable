@@ -406,7 +406,7 @@ fn operate(
                                 Tables,
                                 coordination.command.Ticket,
                                 Result[u64, u64],
-                            ) -> Result[(), store.Error],
+                            ) -> Result[(), store.Error] nowait,
                         ],
                     ]
                 ),

@@ -97,7 +97,7 @@ pub opaque type Binding[H, A, R, E] {
     contract: Contract[A, R, E],
     pin: Pin,
     former: List[Pin],
-    apply: StaticFn[fn(mut store.Tx, H, A) -> Result[R, Failure[E]]]
+    apply: StaticFn[fn(mut store.Tx, H, A) -> Result[R, Failure[E]] nowait]
 }
 
 pub type Request: codec + key + send {
@@ -259,7 +259,7 @@ pub fn contract[A: codec, R: codec, E: codec](
 
 pub fn bind[H, A, R, E](
     contract: Contract[A, R, E],
-    apply: StaticFn[fn(mut store.Tx, H, A) -> Result[R, Failure[E]]],
+    apply: StaticFn[fn(mut store.Tx, H, A) -> Result[R, Failure[E]] nowait],
     reviewed: Bytes,
 ) -> Result[Binding[H, A, R, E], Error] {
     Ok(Binding(
@@ -433,7 +433,7 @@ pub fn sender[S, A, R, E](
     contract: Contract[A, R, E],
     pin: Pin,
     callback: Option[
-        StaticFn[fn(mut store.Tx, S, Ticket, Result[R, E]) -> Result[(), store.Error]],
+        StaticFn[fn(mut store.Tx, S, Ticket, Result[R, E]) -> Result[(), store.Error] nowait],
     ],
     reviewed: Bytes,
 ) -> Result[Sender[A, R, E], Error] {
@@ -747,7 +747,7 @@ pub fn drive_cut[H](
     context: runner.TriggerContext,
     link: cut.Link,
     job: Job,
-    fold: StaticFn[fn(mut store.Tx, H, Completion) -> Result[Applied, store.Error]],
+    fold: StaticFn[fn(mut store.Tx, H, Completion) -> Result[Applied, store.Error] nowait],
 ) -> Result[(), Error] {
     drive_with(
         context,

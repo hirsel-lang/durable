@@ -19,7 +19,7 @@ pub fn apply_result[S, A, R, E](
     done: Completion,
     contract: Contract[A, R, E],
     callback: Option[
-        StaticFn[fn(mut store.Tx, S, Ticket, Result[R, E]) -> Result[(), store.Error]],
+        StaticFn[fn(mut store.Tx, S, Ticket, Result[R, E]) -> Result[(), store.Error] nowait],
     ],
     reviewed: Bytes,
 ) -> Result[Applied, store.Error] {
@@ -46,9 +46,9 @@ type Action: codec + send = Begin(Job) | Complete(Job, Answer)
 type Dispatch: codec + send = Send(Request, bool) | Local(Bytes) | Exhausted | Finished
 
 type Adapter[H]: send {
-    select: fn(H) -> Tables,
-    worker: StaticFn[fn(mut store.Tx, H, Completion) -> Result[Applied, store.Error]],
-    target: fn() -> Target
+    select: fn(H) -> Tables nowait,
+    worker: StaticFn[fn(mut store.Tx, H, Completion) -> Result[Applied, store.Error] nowait],
+    target: fn() -> Target nowait
 }
 
 pkg fn head(settled: u64, tail: u64, number: u64, generation: u64, expected: u64) -> bool {
@@ -199,7 +199,7 @@ fn transition[H](
 
 pub fn register[G: send, H: shareable + inert + send](
     mut reg: runner.Registry[G, H],
-    select: fn(H) -> Tables,
+    select: fn(H) -> Tables nowait,
     worker: StaticFn[
         fn(
             G,
@@ -210,8 +210,8 @@ pub fn register[G: send, H: shareable + inert + send](
             take Job,
         ) -> Result[(), Capacity],
     ],
-    target: fn() -> Target,
-    fold: StaticFn[fn(mut store.Tx, H, Completion) -> Result[Applied, store.Error]],
+    target: fn() -> Target nowait,
+    fold: StaticFn[fn(mut store.Tx, H, Completion) -> Result[Applied, store.Error] nowait],
     bytes_max: u64,
     steps: u64,
 ) -> Result[(), runner.RegisterError] {
@@ -297,7 +297,7 @@ fn drive_with[H](
     context: runner.TriggerContext,
     exchange_with: scoped fn(Request, bool, Bytes) -> Answer,
     job: Job,
-    fold: StaticFn[fn(mut store.Tx, H, Completion) -> Result[Applied, store.Error]],
+    fold: StaticFn[fn(mut store.Tx, H, Completion) -> Result[Applied, store.Error] nowait],
 ) -> Result[(), Error] {
     let args: std.codec.Codec[Action] = std.codec.of()
     let result: std.codec.Codec[Dispatch] = std.codec.of()
@@ -335,7 +335,7 @@ pub fn drive[H](
     context: runner.TriggerContext,
     routes: effect.place.Resolver,
     job: Job,
-    fold: StaticFn[fn(mut store.Tx, H, Completion) -> Result[Applied, store.Error]],
+    fold: StaticFn[fn(mut store.Tx, H, Completion) -> Result[Applied, store.Error] nowait],
     decode_bytes: u64,
 ) -> Result[(), Error] {
     drive_with(

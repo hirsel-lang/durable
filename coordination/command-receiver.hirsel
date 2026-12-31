@@ -246,8 +246,8 @@ pub fn endpoint[G: send, H: shareable + inert + send](
     mut reg: runner.Registry[G, H],
     endpoint: delivery.EndpointPolicy,
     authenticate: StaticFn[fn(G, runner.ClaimRequest) -> Result[runner.Claimed, ()]],
-    verify: StaticFn[fn(store.Tx, H, runner.Caller, Wire) -> Result[(), ()]],
-    accept: StaticFn[fn(mut store.Tx, H, inbox.Verified, take Wire) -> Result[Wire, ()]],
+    verify: StaticFn[fn(store.Tx, H, runner.Caller, Wire) -> Result[(), ()] nowait],
+    accept: StaticFn[fn(mut store.Tx, H, inbox.Verified, take Wire) -> Result[Wire, ()] nowait],
 ) -> Result[(), runner.RegisterError] {
     let mut headers: List[String] = list.new()
     list.push(mut headers, "authorization")

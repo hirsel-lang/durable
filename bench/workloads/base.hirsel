@@ -43,8 +43,8 @@ pub fn binding[G](
 
 pub fn config[G: send, H: shareable + inert + send, S: send](
     w: World,
-    place: StaticFn[fn(mut runner.Registry[G, H]) -> Result[(), runner.RegisterError]],
-    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
+    place: StaticFn[fn(mut runner.Registry[G, H]) -> Result[(), runner.RegisterError] nowait],
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error] nowait],
     wire: StaticFn[
         fn(G, Bytes) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal],
     ],
@@ -92,7 +92,7 @@ pub fn connect[G: send, H: shareable + inert + send](
     w: World,
     address: Addr,
     who: Bytes,
-    place: StaticFn[fn(mut runner.Registry[G, H]) -> Result[(), runner.RegisterError]],
+    place: StaticFn[fn(mut runner.Registry[G, H]) -> Result[(), runner.RegisterError] nowait],
 ) -> runner.client.Client {
     result
         .unwrap(runner.client.client_at(

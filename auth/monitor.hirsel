@@ -126,7 +126,7 @@ fn watched(
     let mut raw: Bytes = list.new()
     let codec: std.codec.Codec[Access] = std.codec.of()
     std.codec.encode(codec, mut raw, access) ?=> |_| Unavailable
-    let guard = Some(std.stream_watch.release_guard(service, take raw))
+    let guard = Some(std.stream_watch.release_guard(service, take raw, None))
     if std.stream_watch.revoked(guard, clock) {
         return Error(Rejected)
     }

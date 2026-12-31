@@ -118,7 +118,7 @@ pub fn targets[G, H, R, V, E](
     worker: StaticFn[
         fn(G, store.Reader, store.Snapshot, runner.Caller, take Job) -> Result[R, Capacity],
     ],
-    supervisor: StaticFn[fn(mut store.Tx, H, runner.Caller, take Wake) -> Result[V, E]],
+    supervisor: StaticFn[fn(mut store.Tx, H, runner.Caller, take Wake) -> Result[V, E] nowait],
 ) -> Result[Targets, Error] {
     let work_entry = runner.triggers.granted(worker) ?=> |_| Invalid
     let wake = runner.triggers.transact(supervisor) ?=> |_| Invalid
@@ -479,7 +479,7 @@ pkg fn sent_contract(job: Job) -> Result[runner.steps.Contract[Proof, ()], store
 pub fn drive[H: inert + send](
     mut ctx: runner.steps.Ctx[Grant],
     take job: Job,
-    fold: StaticFn[fn(mut store.Tx, H, Ack) -> Result[(), ()]],
+    fold: StaticFn[fn(mut store.Tx, H, Ack) -> Result[(), ()] nowait],
 ) -> Result[(), runner.steps.StepError[()]] {
     let id = runner.steps.next_id(ctx)
     let proof = match runner.steps.keyed(mut ctx, (clone(job) : Job), code.describe(send)) {
@@ -541,14 +541,14 @@ fn run_with(
 
 pub fn register[G: send, H: shareable + inert + send, App: inert + send](
     mut reg: runner.Registry[G, H],
-    triggers: fn(H) -> runner.triggers.Tables,
-    steps: fn(H) -> runner.steps.Tables,
-    app: fn(H) -> App,
+    triggers: fn(H) -> runner.triggers.Tables nowait,
+    steps: fn(H) -> runner.steps.Tables nowait,
+    app: fn(H) -> App nowait,
     worker: StaticFn[
         fn(G, store.Reader, store.Snapshot, runner.Caller, take Job) -> Result[(), Capacity],
     ],
-    supervisor: StaticFn[fn(mut store.Tx, H, runner.Caller, take Wake) -> Result[(), ()]],
-    fold: StaticFn[fn(mut store.Tx, App, Ack) -> Result[(), ()]],
+    supervisor: StaticFn[fn(mut store.Tx, H, runner.Caller, take Wake) -> Result[(), ()] nowait],
+    fold: StaticFn[fn(mut store.Tx, App, Ack) -> Result[(), ()] nowait],
     encoded: u64,
     budget: u64,
 ) -> Result[(), runner.RegisterError] {
@@ -627,8 +627,8 @@ pub fn bind[G: send, H: shareable + inert + send](
     mut reg: runner.Registry[G, H],
     endpoint: EndpointPolicy,
     authenticate: StaticFn[fn(G, runner.ClaimRequest) -> Result[runner.Claimed, ()]],
-    verify: StaticFn[fn(store.Tx, H, runner.Caller, Wire) -> Result[(), ()]],
-    accept: StaticFn[fn(mut store.Tx, H, inbox.Verified, take Wire) -> Result[Proof, ()]],
+    verify: StaticFn[fn(store.Tx, H, runner.Caller, Wire) -> Result[(), ()] nowait],
+    accept: StaticFn[fn(mut store.Tx, H, inbox.Verified, take Wire) -> Result[Proof, ()] nowait],
 ) -> Result[(), runner.RegisterError] {
     let mut headers: List[String] = list.new()
     list.push(mut headers, "authorization")

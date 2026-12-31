@@ -84,11 +84,7 @@ fn local_policy() -> command.Policy {
 }
 
 fn local_sender(h: Local) -> command.Sender[u64, u64, u64] {
-    let cb: Option[
-        StaticFn[
-            fn(mut store.Tx, Local, command.Ticket, Result[u64, u64]) -> Result[(), store.Error],
-        ],
-    ] = None
+    let cb: Option[LocalResult] = None
     let binding = result
         .unwrap(command.bind(digit_contract(), code.describe(digit_handler), b"append"))
     result
@@ -180,7 +176,7 @@ fn admission_bytes(mut tx: store.Tx, h: Local) -> Result[(), command.Error] {
 }
 
 type LocalResult = StaticFn[
-    fn(mut store.Tx, Local, command.Ticket, Result[u64, u64]) -> Result[(), store.Error],
+    fn(mut store.Tx, Local, command.Ticket, Result[u64, u64]) -> Result[(), store.Error] nowait,
 ]
 
 fn first_result(
@@ -298,11 +294,7 @@ fn register_local(mut tx: store.Tx, h: Local) -> Result[(), command.Error] {
     let swapped: command.Contract[Bytes, u64, u64] = result.unwrap(take wrong)
     let binding = result
         .unwrap(command.bind(digit_contract(), code.describe(digit_handler), b"append"))
-    let cb: Option[
-        StaticFn[
-            fn(mut store.Tx, Local, command.Ticket, Result[u64, u64]) -> Result[(), store.Error],
-        ],
-    ] = None
+    let cb: Option[LocalResult] = None
     let Error(
         Conflict,
     ) = command.sender(

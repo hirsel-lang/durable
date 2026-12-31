@@ -1780,7 +1780,7 @@ pub fn apply(
     mut tx: store.Tx,
     t: Tables,
     step: Step,
-    redeem: scoped[view] fn(mut store.Tx, String, Grant) -> Result[Minted, auth.Error],
+    redeem: scoped[view] fn(mut store.Tx, String, Grant) -> Result[Minted, auth.Error] nowait,
 ) -> Result[Reply, auth.Error] {
     let now = store.info(mut tx).at
     sweep(mut tx, t, now) ?=> |_| Unavailable
@@ -1914,7 +1914,7 @@ fn checked_minted(m: Minted, access_max_s: u64) -> Result[(), auth.Error] {
 /// Unavailable aborts the transaction.
 fn redeemed(
     mut tx: store.Tx,
-    redeem: scoped[view] fn(mut store.Tx, String, Grant) -> Result[Minted, auth.Error],
+    redeem: scoped[view] fn(mut store.Tx, String, Grant) -> Result[Minted, auth.Error] nowait,
     principal: String,
     grant: Grant,
     access_max_s: u64,
@@ -1939,7 +1939,7 @@ fn exchange_tx(
     t: Tables,
     e: CodeExchange,
     now: u64,
-    redeem: scoped[view] fn(mut store.Tx, String, Grant) -> Result[Minted, auth.Error],
+    redeem: scoped[view] fn(mut store.Tx, String, Grant) -> Result[Minted, auth.Error] nowait,
 ) -> Result[Reply, auth.Error] {
     let Some(row) = store.fetch(tx, t.codes, e.id) ?=> |_| Unavailable else {
         return Ok(TokenRefused(InvalidGrant))
@@ -2073,7 +2073,7 @@ fn rotate_tx(
     t: Tables,
     r: RefreshRotation,
     now: u64,
-    redeem: scoped[view] fn(mut store.Tx, String, Grant) -> Result[Minted, auth.Error],
+    redeem: scoped[view] fn(mut store.Tx, String, Grant) -> Result[Minted, auth.Error] nowait,
 ) -> Result[Reply, auth.Error] {
     let Some(row) = store.fetch(tx, t.refresh, r.id) ?=> |_| Unavailable else {
         return Ok(TokenRefused(InvalidGrant))

@@ -185,7 +185,7 @@ fn idle_revocation_with_clock_rollback(real: Clock, tasks: Tasks) -> Result[(), 
     ): (Sender[std.stream_watch.Probe], Receiver[std.stream_watch.Probe]) = channel.new(2)
     let (finished, done): (Sender[bool], Receiver[bool]) = channel.new(1)
     let until = At(real, std.clock.deadline_after_ms(host.mono_ns(real), 2000))
-    let check = Some(std.stream_watch.release_guard(to, b"binding"))
+    let check = Some(std.stream_watch.release_guard(to, b"binding", None))
     let alarm = option
         .unwrap(std.stream_watch.guard_alarm(tasks, c, Some(20000u64), check, finished, true))
     let first = result.unwrap(channel.receive_until(requests, until))

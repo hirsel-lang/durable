@@ -318,7 +318,7 @@ pub fn start(
         Some(cache) => Some(jwks.handle(cache)),
         None => None,
     }
-    let mut limits = std.http_client.limits(std.jwt.MAX_TOKEN * 2)
+    let mut limits = std.http_client.limits(std.jwt.DEFAULT_MAX_TOKEN * 2)
     limits.redirects = Return
     limits.conns_max = 8
     limits.waiters_max = 32
@@ -470,7 +470,7 @@ fn accepted_algorithms(c: OidcClient) -> Result[std.jwt.Allow, auth.Error] {
     for i in 1u64 .. list.len(c.spec.signing_algorithms) {
         list.push(mut rest, algorithm(c.spec.signing_algorithms[i]))
     }
-    Ok(std.jwt.Allow(first: algorithm(c.spec.signing_algorithms[0]), rest: take rest))
+    Ok(std.jwt.allow_many(algorithm(c.spec.signing_algorithms[0]), take rest))
 }
 
 fn verify_token(
@@ -852,7 +852,7 @@ pub fn discover_provider(
     let mut url = take base
     string.push(mut url, "/.well-known/openid-configuration")
     let dial = auth.transport_url(url, transport)?
-    let mut limits = std.http_client.limits(std.jwt.MAX_JWKS)
+    let mut limits = std.http_client.limits(std.jwt.DEFAULT_MAX_JWKS)
     limits.redirects = Return
     limits.conns_max = 1
     limits.waiters_max = 1

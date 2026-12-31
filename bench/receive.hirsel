@@ -259,8 +259,8 @@ fn start_plain[H: shareable + inert + send](
     random: Random,
     telemetry: Telemetry,
     tasks: Tasks,
-    place: StaticFn[fn(mut runner.Registry[(), H]) -> Result[(), runner.RegisterError]],
-    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
+    place: StaticFn[fn(mut runner.Registry[(), H]) -> Result[(), runner.RegisterError] nowait],
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error] nowait],
 ) -> Server {
     let grants: runner.Grants[
         (),

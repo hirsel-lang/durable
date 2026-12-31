@@ -271,9 +271,11 @@ fn receiver_config[H: shareable + inert + send](
     g: runner.jwtbind.PublicGrant,
     trace_sink: Telemetry,
     place: StaticFn[
-        fn(mut runner.Registry[runner.jwtbind.PublicGrant, H]) -> Result[(), runner.RegisterError],
+        fn(
+            mut runner.Registry[runner.jwtbind.PublicGrant, H],
+        ) -> Result[(), runner.RegisterError] nowait,
     ],
-    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error] nowait],
     take selection: runner.Selection,
 ) -> runner.PlaceConfig[runner.jwtbind.PublicGrant, H, runner.jwtbind.PublicGrant, ()] {
     let grants: runner.Grants[
@@ -358,9 +360,11 @@ fn serve_receiver[H: shareable + inert + send](
     g: runner.jwtbind.PublicGrant,
     trace_sink: Telemetry,
     place: StaticFn[
-        fn(mut runner.Registry[runner.jwtbind.PublicGrant, H]) -> Result[(), runner.RegisterError],
+        fn(
+            mut runner.Registry[runner.jwtbind.PublicGrant, H],
+        ) -> Result[(), runner.RegisterError] nowait,
     ],
-    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error] nowait],
 ) -> faults.Server {
     faults.start_place(receiver_config(dir, c, r, tasks, n, g, trace_sink, place, schema, Reopen))
 }
@@ -374,9 +378,11 @@ fn install_receiver[H: shareable + inert + send](
     g: runner.jwtbind.PublicGrant,
     trace_sink: Telemetry,
     place: StaticFn[
-        fn(mut runner.Registry[runner.jwtbind.PublicGrant, H]) -> Result[(), runner.RegisterError],
+        fn(
+            mut runner.Registry[runner.jwtbind.PublicGrant, H],
+        ) -> Result[(), runner.RegisterError] nowait,
     ],
-    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error] nowait],
 ) {
     let cfg = receiver_config(
         dir,

@@ -61,13 +61,13 @@ pub fn allow(mut entries: runner.triggers.Entries, w: Worker) -> Result[(), dire
 /// as the fenced transaction and `entry` as the granted worker.
 pub fn register[G: send, H: shareable + inert + send, App: inert + send, R: codec](
     mut reg: runner.Registry[G, H],
-    triggers: fn(H) -> runner.triggers.Tables,
-    steps: fn(H) -> runner.steps.Tables,
-    app: fn(H) -> App,
+    triggers: fn(H) -> runner.triggers.Tables nowait,
+    steps: fn(H) -> runner.steps.Tables nowait,
+    app: fn(H) -> App nowait,
     entry: StaticFn[
         fn(G, store.Reader, store.Snapshot, runner.Caller, take Job) -> Result[R, Capacity],
     ],
-    fold: StaticFn[fn(mut store.Tx, App, Ack) -> Result[(), ()]],
+    fold: StaticFn[fn(mut store.Tx, App, Ack) -> Result[(), ()] nowait],
     encoded: u64,
     budget: u64,
 ) -> Result[(), runner.RegisterError] {
@@ -246,7 +246,7 @@ fn send(grant: Grant, step: Bytes, take request: Request) -> Result[Answer, ()] 
 pub fn drive[H: inert + send](
     mut ctx: runner.steps.Ctx[Grant],
     take job: Job,
-    fold: StaticFn[fn(mut store.Tx, H, Ack) -> Result[(), ()]],
+    fold: StaticFn[fn(mut store.Tx, H, Ack) -> Result[(), ()] nowait],
 ) -> Result[(), runner.steps.StepError[()]] {
     let label = clone(job.directory)
     let read = match runner.steps.step(mut ctx, clone(label), code.describe(generation_of)) {

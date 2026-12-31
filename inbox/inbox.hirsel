@@ -13,8 +13,8 @@ pub fn issuer(proof: Verified) -> u8 {
 }
 
 type Env[H, A, R, E]: send {
-    verify: StaticFn[fn(store.Tx, H, runner.Caller, A) -> Result[(), E]],
-    handler: StaticFn[fn(mut store.Tx, H, Verified, take A) -> Result[R, E]]
+    verify: StaticFn[fn(store.Tx, H, runner.Caller, A) -> Result[(), E] nowait],
+    handler: StaticFn[fn(mut store.Tx, H, Verified, take A) -> Result[R, E] nowait]
 }
 
 fn adapt[H, A, R, E](
@@ -32,8 +32,8 @@ fn adapt[H, A, R, E](
 /// The binding receives the actual entry key of the proof-taking handler.
 pub fn bind[G: send, H: shareable + inert + send, A: codec, R: codec, E: codec](
     mut reg: runner.Registry[G, H],
-    verify: StaticFn[fn(store.Tx, H, runner.Caller, A) -> Result[(), E]],
-    handler: StaticFn[fn(mut store.Tx, H, Verified, take A) -> Result[R, E]],
+    verify: StaticFn[fn(store.Tx, H, runner.Caller, A) -> Result[(), E] nowait],
+    handler: StaticFn[fn(mut store.Tx, H, Verified, take A) -> Result[R, E] nowait],
     binding: scoped fn(take Bytes) -> runner.HttpBinding,
     take rule: runner.KeyedRule[G],
     bytes_max: u64,

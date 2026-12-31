@@ -291,7 +291,7 @@ pub fn exchanger_with_limits(
     conns_max: u16,
     waiters_max: u16,
 ) -> Result[Exchanger, Error] {
-    let mut limits = std.http_client.limits(std.jwt.MAX_TOKEN * 2)
+    let mut limits = std.http_client.limits(std.jwt.DEFAULT_MAX_TOKEN * 2)
     limits.redirects = Return
     limits.conns_max = conns_max
     limits.waiters_max = waiters_max
