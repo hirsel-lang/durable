@@ -62,10 +62,7 @@ fn law_enroll(
 }
 
 @test
-fn law_oauth_duplicate_enrollment_preserves_store(
-    c: Clock,
-    r: Random,
-) -> Result[(), store.Error] {
+fn law_oauth_duplicate_enrollment_preserves_store(c: Clock, r: Random) -> Result[(), store.Error] {
     let mut db = store.memory(
         c,
         r,

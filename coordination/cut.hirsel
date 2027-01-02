@@ -100,11 +100,7 @@ pub fn receive(
                 from,
                 take stamped,
                 emit,
-                scoped fn(
-                    mut db: store.Db,
-                    _from: Bytes,
-                    _body: Bytes,
-                ) -> Result[(), store.Error] {
+                scoped fn(mut db: store.Db, _from: Bytes, _body: Bytes) -> Result[(), store.Error] {
                     deliver(mut db, message)
                 },
             )

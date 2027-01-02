@@ -158,6 +158,10 @@ jobs:
         hirsel fmt --check auth/tests/*/hirsel.hdata
         hirsel fmt --check ci/commands
         hirsel check ci/commands --frozen
+        hirsel fmt --check log_parquet
+        hirsel fetch log_parquet --locked
+        hirsel check log_parquet --frozen
+        hirsel test log_parquet --frozen
         hirsel pack effect --frozen -o effect.hpkg
         hirsel pack inbox --frozen -o inbox.hpkg
         hirsel pack auth --frozen -o auth.hpkg
@@ -179,7 +183,7 @@ jobs:
           cp -r source/auth/tests/escape consumer
           hirsel pack source/auth --frozen -o consumer/auth.hpkg
           cd consumer
-          hirsel add auth.hpkg --allow Dir,Net,Clock,Random,Telemetry,Stderr,Process,Tasks,Args,Secret,Cred
+          hirsel add auth.hpkg --allow Dir,Net,Clock,Random,Tasks,Secret
           hirsel test . --all --frozen --rerun --test-timeout 300 -j 2
 
   reopen:

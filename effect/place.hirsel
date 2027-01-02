@@ -59,11 +59,7 @@ pub fn command[A: codec + readable](
     Ok(Command(to: take to, body: string.into_bytes(take body)))
 }
 
-pub fn send(
-    r: Resolver,
-    key: Bytes,
-    take request_body: Command,
-) -> Option[Result[Ack, Error]] {
+pub fn send(r: Resolver, key: Bytes, take request_body: Command) -> Option[Result[Ack, Error]] {
     let Command(to: take to, body: take body) = take request_body
     let Some(route) = map.get(r.routes, to) else {
         return Some(Error(NoRoute))

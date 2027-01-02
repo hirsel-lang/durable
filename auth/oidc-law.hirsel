@@ -569,10 +569,7 @@ fn law_ceremony_wal_clean_atomic_claim_and_rfc9207_iss(r: Random) -> Result[(), 
 }
 
 @test
-fn law_oidc_client_secret_narrowed_and_never_escapes(
-    r: Random,
-    tasks: Tasks,
-) -> Result[(), ()] {
+fn law_oidc_client_secret_narrowed_and_never_escapes(r: Random, tasks: Tasks) -> Result[(), ()] {
     let (c, take wall) = provide.clock(0, 1000000)
     let spec = test_oidc(ClientSecretPost)
     let signed = test_grant("id_token", signed_id(r, "expected-nonce"), "")

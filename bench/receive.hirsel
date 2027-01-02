@@ -212,9 +212,7 @@ fn start_place[G: send, H: shareable + inert + send, S: send, A: shareable + sen
         Ok(n) => n,
         Error(problem) => fail(runner.start_text(problem)),
     }
-    let run: fn(
-        take Hosted[G, H, S, A],
-    ) -> Result[runner.Ended, runner.StartError] = host_place
+    let run: fn(take Hosted[G, H, S, A]) -> Result[runner.Ended, runner.StartError] = host_place
     let head = task.spawn(
         tasks,
         bytes need,
@@ -556,12 +554,7 @@ fn order_register(mut reg: runner.Registry[(), Orders]) -> Result[(), runner.Reg
 }
 
 // Opens the stream as an operator would, before the Place serves it.
-fn order_route(
-    dir: Dir,
-    clock: Clock,
-    random: Random,
-    tasks: Tasks,
-) -> coordination.command.Route {
+fn order_route(dir: Dir, clock: Clock, random: Random, tasks: Tasks) -> coordination.command.Route {
     let opening = store.writer_opening(Directory, 268435456, store.default_settings())
     let mut db = result.unwrap(store.open(tasks, dir, clock, random, opening))
     let h = result.unwrap(store.bind_declaration(mut db, Migrate, orders_schema))

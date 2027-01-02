@@ -70,11 +70,7 @@ pub fn handle_login[E](
     client: oidc_client.OidcClient,
     random: Random,
     redirect_uri_override: Option[String],
-    begin_tx: scoped fn(
-        take auth.ChallengeSeed,
-        String,
-        String,
-    ) -> Result[auth.OidcRequest, E],
+    begin_tx: scoped fn(take auth.ChallengeSeed, String, String) -> Result[auth.OidcRequest, E],
 ) -> Result[std.http.Response, LoginError[E]] {
     if std.http.method(req) != b"GET" {
         return Error(Local(Rejected))

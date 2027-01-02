@@ -573,10 +573,7 @@ fn law_logout_modes_validate_decoded_names_and_encode_once(
 /// oracle: Hand-derived from `leeway_secs: 1` at wall 1000 s: `iat` may be at most 1000 + 1 =
 /// 1001 and `exp` must exceed 1000 - 1 = 999. Each rejected row breaks exactly one bound.
 @test
-fn law_client_id_token_leeway_bounds_wall_clock_skew(
-    r: Random,
-    tasks: Tasks,
-) -> Result[(), ()] {
+fn law_client_id_token_leeway_bounds_wall_clock_skew(r: Random, tasks: Tasks) -> Result[(), ()] {
     let (c, take wall) = provide.clock(0, 1000000)
     let mut spec = test_oidc(PublicPkceOnly)
     spec.leeway_secs = 1

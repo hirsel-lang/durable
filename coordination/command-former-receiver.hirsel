@@ -29,7 +29,10 @@ fn tally_route(receiver: store.StoreId) -> command.Route {
     )
 }
 
-fn tally_claim(g: runner.jwtbind.PublicGrant, request: runner.ClaimRequest) -> Result[runner.Claimed, ()] {
+fn tally_claim(
+    g: runner.jwtbind.PublicGrant,
+    request: runner.ClaimRequest,
+) -> Result[runner.Claimed, ()] {
     command.claim(
         g,
         request,

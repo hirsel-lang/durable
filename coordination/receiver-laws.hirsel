@@ -663,18 +663,43 @@ fn phase_result(proof: delivery.Proof, outcome: reservation.Outcome) {
     faults.require(receipt.outcome == outcome, "unexpected business receipt")
 }
 
+fn stop_place_virtual(take server: faults.Server, mut hand: ClockHand) {
+    let faults.Server(stop: take stop, head: take head, ..) = take server
+    result.unwrap(channel.send(stop, ()))
+    let mut running = take head
+    loop {
+        match task.try_join(take running) {
+            Ok(outcome) => {
+                let Ok(Ok(Stopped(_))) = outcome else {
+                    fail("the Place did not stop in order")
+                }
+                return
+            },
+            Error(take still) => {
+                running = take still
+                if let Some(at) = clock.idle(mut hand) {
+                    clock.advance_to(mut hand, at)
+                } else {
+                    task.yield()
+                }
+            },
+        }
+    }
+}
+
 /// bug: transport eviction or reopening the participant loses a prepare, repeats settlement or revives a voided leg.
 /// oracle: the independently expected original receipts, number of account writes, final spendable balance and outstanding holds.
 @test
 fn participant_persistence(
     root: Dir,
-    c: Clock,
+    _real_c: Clock,
     r: Random,
     tasks: Tasks,
     net: Net,
     trace_sink: Telemetry,
 ) -> Result[(), store.Error] {
     let dir = directory(root)
+    let (c, mut vhand) = provide.clock(0, 1500000)
     let (auth_time, take auth_hand) = provide.clock(0, 1500000)
     let verifier_state = verifier(auth_time)
     let g = runner.jwtbind.public_grant(verifier_state)
@@ -735,8 +760,10 @@ fn participant_persistence(
         reservation_op(2, Void(Deadline)),
     )
     phase_result(voided, Released(Deadline))
-    faults.stop_place(take first)
-    host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 1501))
+    stop_place_virtual(take first, mut vhand)
+    let next_ns = std.clock.deadline_after_ms(host.mono_ns(c), 1501)
+    clock.advance_to(mut vhand, next_ns)
+    clock.set_wall(mut vhand, host.wall_ms(c) + 1501)
     let second = start_receiver(
         dir,
         c,
@@ -775,7 +802,7 @@ fn participant_persistence(
         found.proof == Some((clone(terminal) : delivery.Proof)),
         "lost reply did not resolve",
     )
-    faults.stop_place(take second)
+    stop_place_virtual(take second, mut vhand)
     let mut db = store.open(tasks, dir, c, r, faults.settings())?
     let h = store.bind_declaration(mut db, Open, receiver_schema)?
     let rd = store.reader(db)?

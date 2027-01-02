@@ -278,7 +278,12 @@ type OaRig {
 }
 
 fn oa_verifier(issuer: String, audience: String, c: Clock) -> runner.jwtbind.PublicVerifier {
-    let i = runner.jwtbind.issuer_defaults(clone(issuer), clone(audience), 9u8, std.jwt.allow(EdDsa))
+    let i = runner.jwtbind.issuer_defaults(
+        clone(issuer),
+        clone(audience),
+        9u8,
+        std.jwt.allow(EdDsa),
+    )
     match runner.jwtbind.static_verifier(take i, JWKS, c) {
         Ok(take v) => take v,
         Error(_) => fail("the law issuer was refused"),
@@ -652,11 +657,7 @@ fn oa_code(
 }
 
 /// The authorize GET's reply when the consent hook approves at once with `app`.
-fn oa_approve_now(
-    rig: OaRig,
-    principal: String,
-    app: String,
-) -> std.http_client.ResponseHead {
+fn oa_approve_now(rig: OaRig, principal: String, app: String) -> std.http_client.ResponseHead {
     let mut value = string.from("=")
     string.push(mut value, app)
     let (

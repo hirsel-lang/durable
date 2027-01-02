@@ -84,12 +84,7 @@ fn serve_stream(take job: StreamServer) {
 }
 
 @test
-fn revoke_open_response(
-    c: Clock,
-    r: Random,
-    tasks: Tasks,
-    n: Net,
-) -> Result[(), store.Error] {
+fn revoke_open_response(c: Clock, r: Random, tasks: Tasks, n: Net) -> Result[(), store.Error] {
     let mut db = result
         .unwrap(store.memory(
         c,

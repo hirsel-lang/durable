@@ -466,9 +466,7 @@ fn count_asked(mut asked: u64, note: faults.Note) -> Result[(), String] {
     Ok(())
 }
 
-fn delivery_case(
-    take input: std.prop.Case[DeliveryCase, faults.World],
-) -> Result[(), String] {
+fn delivery_case(take input: std.prop.Case[DeliveryCase, faults.World]) -> Result[(), String] {
     let w = input.context
     let tasks = input.tasks
     let (notes, seen): (Sender[faults.Note], Receiver[faults.Note]) = channel.new(4096)

@@ -117,11 +117,7 @@ fn cookie_law_stop(c: Clock, stop: Sender[u64], take server: Task[()]) {
 }
 
 @test
-fn law_cookie_clear_emits_max_age_zero_and_epoch(
-    n: Net,
-    c: Clock,
-    tasks: Tasks,
-) -> Result[(), ()] {
+fn law_cookie_clear_emits_max_age_zero_and_epoch(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] {
     let (addr, stop, take server) = cookie_law_start(n, c, tasks)
     let head = cookie_law_get(n, c, addr, "/clear", [])
     let expected =

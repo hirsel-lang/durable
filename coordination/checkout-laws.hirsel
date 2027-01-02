@@ -81,12 +81,7 @@ fn order_id(id: u64) -> coordination.reservation.OrderId {
     coordination.reservation.OrderId(coordinator: b"checkout", order_id: id)
 }
 
-fn submit_call(
-    mut db: store.Db,
-    h: Producer,
-    p: reservation.order.Plan,
-    rollback: bool,
-) -> bool {
+fn submit_call(mut db: store.Db, h: Producer, p: reservation.order.Plan, rollback: bool) -> bool {
     let args: (Producer, reservation.order.Plan, bool) = (clone(h), clone(p), rollback)
     let outcome = result
         .unwrap(store.run(
@@ -114,11 +109,7 @@ fn submit_call(
     }
 }
 
-fn inspect_order(
-    db: store.Db,
-    h: Producer,
-    id: u64,
-) -> Option[coordination.reservation.Checkout] {
+fn inspect_order(db: store.Db, h: Producer, id: u64) -> Option[coordination.reservation.Checkout] {
     let got = result
         .unwrap(store.look(
         result.unwrap(store.reader(db)),
@@ -195,12 +186,7 @@ fn park(mut db: store.Db, h: Producer, row: delivery.Row, mark: Mark) {
     faults.committed(mut db, take done)
 }
 
-fn check_park(
-    db: store.Db,
-    h: Producer,
-    id: runner.triggers.Id,
-    take expected: Option[Mark],
-) {
+fn check_park(db: store.Db, h: Producer, id: runner.triggers.Id, take expected: Option[Mark]) {
     let result = result
         .unwrap(store.look(
         result.unwrap(store.reader(db)),

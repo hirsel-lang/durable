@@ -112,12 +112,7 @@ fn finish[V](
     Ok(take p)
 }
 
-fn append_part[V: readable](
-    d: Dir,
-    cap: Capture[V],
-    first: u64,
-    l: Limits,
-) -> Result[Part, Fault] {
+fn append_part[V: readable](d: Dir, cap: Capture[V], first: u64, l: Limits) -> Result[Part, Fault] {
     let next = first + order.min(cap.next - first, l.rows)
     let mut t: parquet.Table[V] = table(cap.source, first, next, l)?
     let mut scan = store.log_scan(
@@ -197,11 +192,7 @@ fn advance_locked[V: readable](d: Dir, cap: Capture[V], l: Limits) -> Result[Cat
 
 /// Publish at most one segment, starting exactly at the currently committed
 /// cursor. A newly observed snapshot can require several calls.
-pub fn advance[V: readable](
-    d: Dir,
-    take cap: Capture[V],
-    l: Limits,
-) -> Result[Catalog, Fault] {
+pub fn advance[V: readable](d: Dir, take cap: Capture[V], l: Limits) -> Result[Catalog, Fault] {
     exclusive(
         d,
         l,

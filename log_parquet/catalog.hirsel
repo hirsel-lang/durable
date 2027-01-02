@@ -240,11 +240,7 @@ fn settle(d: Dir, l: Limits) -> Result[(), Fault] {
     Ok(())
 }
 
-fn exclusive[T](
-    d: Dir,
-    l: Limits,
-    body: scoped fn() -> Result[T, Fault],
-) -> Result[T, Fault] {
+fn exclusive[T](d: Dir, l: Limits, body: scoped fn() -> Result[T, Fault]) -> Result[T, Fault] {
     let held = lock(d)?
     let done = bound bytes l.work_bytes {
         match settle(d, l) {

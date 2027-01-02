@@ -9,12 +9,7 @@ fn rows(mut d: store.Declare) -> Result[store.Table[Bytes, u64], store.Error] {
     store.finish(mut d, take declared)
 }
 
-fn write(
-    mut db: store.Db,
-    table: store.Table[Bytes, u64],
-    key: Bytes,
-    value: Option[u64],
-) -> u64 {
+fn write(mut db: store.Db, table: store.Table[Bytes, u64], key: Bytes, value: Option[u64]) -> u64 {
     let data: (store.Table[Bytes, u64], Bytes, Option[u64]) = (clone(table), clone(key), value)
     let edit = store.run(
         mut db,
@@ -100,7 +95,15 @@ fn step(mut db: store.Db, name: String) -> store.Stepped {
     }
 }
 
-fn idle(mut db: store.Db, c: Clock, name: String, h: rollup.Source[u64], target: u64) {
+fn advance_rollup(mut hand: ClockHand) {
+    if let Some(at) = clock.idle(mut hand) {
+        clock.advance_to(mut hand, at)
+    } else {
+        task.yield()
+    }
+}
+
+fn idle(mut db: store.Db, mut hand: ClockHand, name: String, h: rollup.Source[u64], target: u64) {
     loop {
         if let Idle = step(mut db, name) {
             let seen = result
@@ -121,7 +124,7 @@ fn idle(mut db: store.Db, c: Clock, name: String, h: rollup.Source[u64], target:
                     break
                 }
             }
-            host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 1))
+            advance_rollup(mut hand)
         }
     }
 }
@@ -155,7 +158,7 @@ fn published(db: store.Db, h: rollup.Source[u64]) -> Option[u64] {
 // a read with one source published and the other not.
 fn publish_both(
     mut db: store.Db,
-    c: Clock,
+    mut hand: ClockHand,
     h: List[rollup.Source[u64]],
     left: u64,
     right: u64,
@@ -178,7 +181,7 @@ fn publish_both(
             break
         }
         if store.idle(debt) {
-            host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 1))
+            advance_rollup(mut hand)
         }
     }
     faults.require(split, "no read saw one source published and the other not")
@@ -257,7 +260,8 @@ fn compare(db: store.Db, h: List[rollup.Source[u64]], a: Direct, b: Direct) {
 /// bug: a rebuilt or partially merged follower image leaks old positions, resurrects a deletion or sums the same row twice.
 /// oracle: direct writer reads at each named position in the two-source vector.
 @test
-fn derived_reads(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Error] {
+fn derived_reads(root: Dir, _c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Error] {
+    let (c, mut hand) = provide.clock(0, 1500000)
     let left = directory(root)
     let right = directory(root)
     let destination = directory(root)
@@ -282,7 +286,7 @@ fn derived_reads(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), sto
     let owner = store.follower_owner(svc)?
     let mut dest = store.open(tasks, destination, c, r, faults.settings())?
     let h = derived(mut dest, Migrate, sources, owner, c)?
-    publish_both(mut dest, c, h, older.pos, peer.pos)
+    publish_both(mut dest, mut hand, h, older.pos, peer.pos)
     compare(dest, h, older, peer)
     let _ = write(mut a, x, b"cash", Some(10))
     let middle = snapshot(a, x)
@@ -304,7 +308,7 @@ fn derived_reads(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), sto
         }
         match stepped {
             Merging if at == newer.pos => break,
-            Idle => host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 1)),
+            Idle => advance_rollup(mut hand),
             store.Folded(..)
                 | store.Paged(..)
                 | store.Published(..)
@@ -321,8 +325,8 @@ fn derived_reads(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), sto
     store.close(take dest)?
     let mut resumed = store.open(tasks, destination, c, r, faults.settings())?
     let active = derived(mut resumed, Open, sources, owner, c)?
-    idle(mut resumed, c, "left", active[0], newer.pos)
-    idle(mut resumed, c, "right", active[1], final_b.pos)
+    idle(mut resumed, mut hand, "left", active[0], newer.pos)
+    idle(mut resumed, mut hand, "right", active[1], final_b.pos)
     compare(resumed, active, newer, final_b)
     faults.require(
         newer.cash + final_b.cash + option.unwrap(final_b.held) == 20,
@@ -354,8 +358,8 @@ fn derived_reads(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), sto
     store.close(take resumed)?
     let mut fresh = store.open(tasks, destination, c, r, faults.settings())?
     let again = derived(mut fresh, Open, sources, owner, c)?
-    idle(mut fresh, c, "left", again[0], newer.pos)
-    idle(mut fresh, c, "right", again[1], final_b.pos)
+    idle(mut fresh, mut hand, "left", again[0], newer.pos)
+    idle(mut fresh, mut hand, "right", again[1], final_b.pos)
     compare(fresh, again, newer, final_b)
     store.close(take fresh)?
     // Replace left at exactly the numerical position previously published for it.
@@ -377,7 +381,7 @@ fn derived_reads(root: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), sto
     if let CatchingUp = read(rerouted, rebound) {} else {
         fail("prior store leaked through rebind")
     }
-    idle(mut rerouted, c, "left", rebound[0], replaced.pos)
+    idle(mut rerouted, mut hand, "left", rebound[0], replaced.pos)
     compare(rerouted, rebound, replaced, final_b)
     store.close(take rerouted)?
     store.close(take other)?

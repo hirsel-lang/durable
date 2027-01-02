@@ -168,11 +168,7 @@ fn returned(take got: Result[runner.Outcome, runner.TriggerCallError]) -> Result
     }
 }
 
-fn perform(
-    ctx: runner.TriggerContext,
-    outside: Sender[Asked],
-    work: Work,
-) -> Result[(), String] {
+fn perform(ctx: runner.TriggerContext, outside: Sender[Asked], work: Work) -> Result[(), String] {
     let context: Bytes = if work.kind == READ {
         list.new()
     } else {

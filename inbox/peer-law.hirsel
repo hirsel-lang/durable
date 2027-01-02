@@ -2,10 +2,7 @@ fn split_peer_request(wire: Bytes) -> (Bytes, Bytes) {
     let n = list.len(wire)
     let mut i = 0u64
     while i + 4 <= n {
-        if wire[i] == 13u8
-            && wire[i + 1] == 10u8
-            && wire[i + 2] == 13u8
-            && wire[i + 3] == 10u8 {
+        if wire[i] == 13u8 && wire[i + 1] == 10u8 && wire[i + 2] == 13u8 && wire[i + 3] == 10u8 {
             let split = i + 4
             return (clone(list.slice(wire, 0, split)), clone(list.slice(wire, split, n)))
         }

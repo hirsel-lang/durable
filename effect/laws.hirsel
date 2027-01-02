@@ -135,12 +135,7 @@ fn scratch(d: Dir) -> Dir {
 }
 
 @test
-fn restored_op_is_inert(
-    d: Dir,
-    c: Clock,
-    r: Random,
-    tasks: Tasks,
-) -> Result[(), store.Error] {
+fn restored_op_is_inert(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Error] {
     let parent = scratch(d)
     let backup = scratch(d)
     let child = scratch(d)

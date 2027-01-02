@@ -54,10 +54,7 @@ fn issue_next(
     Ok(false)
 }
 
-fn replay_reply(
-    db: store.Db,
-    h: Tables,
-) -> (List[Recorded], List[Bytes], Option[List[Recorded]]) {
+fn replay_reply(db: store.Db, h: Tables) -> (List[Recorded], List[Bytes], Option[List[Recorded]]) {
     let reader = result.unwrap(store.reader(db))
     let snap = store.snapshot(db)
     let reply = option.unwrap(result.unwrap(store.get(reader, snap, h.turns, 1)))

@@ -551,14 +551,7 @@ fn raw_sync(dir: Dir, clock: Clock, count: u64, size: u64) -> u64 {
     host.mono_ns(clock) - from
 }
 
-fn run_rollup(
-    dir: Dir,
-    clock: Clock,
-    random: Random,
-    tasks: Tasks,
-    count: u64,
-    size: u64,
-) -> u64 {
+fn run_rollup(dir: Dir, clock: Clock, random: Random, tasks: Tasks, count: u64, size: u64) -> u64 {
     let mut up_name = string.with_capacity(64)
     string.push(mut up_name, "up-")
     let up_dir = result.unwrap(host.mkdtemp(dir, mut up_name))

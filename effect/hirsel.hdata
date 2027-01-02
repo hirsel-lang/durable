@@ -26,7 +26,7 @@ pkg_v1.Package(
                     package: "local/faults",
                     major: 1,
                     path: "../faults",
-                    authority: [Dir, Net, Clock, Random, Telemetry, Stderr, Tasks, Secret, Places],
+                    authority: [Dir, Net, Clock, Random, Telemetry, Stderr, Tasks, Places],
                 ),
             ),
         ]),
