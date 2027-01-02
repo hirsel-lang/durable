@@ -1,0 +1,143 @@
+//! A column copy of a Store table, kept current as the table changes.
+//!
+//! `declare` names the columns as a function from a row to a record and registers a projector.
+//! Store folds each batch of changes into a small sorted run of column chunks and merges runs
+//! in the background. A changed or deleted row is hidden where its older copy lies, so a scan
+//! reads each chunk once and never compares keys. `plan` adds the changes that no run has yet,
+//! so a scan sees exactly the rows of its snapshot.
+
+/// A chunk stops growing at this many rows. Positions in a chunk fit 16 bits.
+const CHUNK_ROWS: u64 = 65536
+
+/// A chunk also stops growing once its columns pass this size.
+const CHUNK_BYTES: u64 = 4194304
+
+/// A page that drops a generation ends after this many chunks.
+const DROP_CHUNKS: u64 = 64
+
+/// A merge page ends after naming this many chunks it did not have to rewrite.
+const SHARED_CHUNKS: u64 = 256
+
+type Chunk: codec {
+    id: u64,
+    rows: u32,
+    weight: u64,
+    last: Bytes,
+}
+
+/// `runs` maps a generation and a chunk's first key to the chunk. `cells` holds a chunk's keys
+/// at column 0 and its columns from 1. `holders` counts the generations past the first that name a chunk.
+/// `marks` holds, per generation and chunk, the rows of that chunk the generation replaced.
+type Tables: shareable + send {
+    runs: store.Table[(u32, Bytes), Chunk],
+    cells: store.Table[(u64, u32), Bytes],
+    holders: store.Table[u64, u32],
+    marks: store.Table[(u32, u64), Bytes],
+    ids: store.Table[u32, u64],
+    most_rows: u64,
+}
+
+pub opaque type LiveColumns[K, V, R]: shareable + send {
+    tables: Tables,
+    source: store.Table[K, V],
+    decl: store.ProjectionDecl,
+    row: StaticFn[fn(K, V) -> Result[R, Capacity] nowait],
+}
+
+fn sub_table[K, V](
+    mut d: store.Declare,
+    name: String,
+    suffix: String,
+    take key: std.codec.Key[K],
+    take value: std.codec.Codec[V],
+) -> Result[store.Table[K, V], store.Error] nowait {
+    let decl = store.declare_table_with(mut d, "\(name).\(suffix)", take key, take value)?
+    store.finish(mut d, take decl)
+}
+
+/// Declares column copy `name` of `source`. `row` returns the columns to keep of one row, as a
+/// record `dataframe.frame_from_rows` accepts. One commit of the projector stops past `steps`.
+/// `cadence.tail` changes wait before they are folded. Every scan reads the waiting changes from
+/// the table, and a small tail folds and merges more often.
+pub fn declare[K, V, R: readable](
+    mut d: store.Declare,
+    source: store.Table[K, V],
+    name: String,
+    row: StaticFn[fn(K, V) -> Result[R, Capacity] nowait],
+    cadence: store.Cadence,
+    steps: u64,
+) -> Result[LiveColumns[K, V, R], store.Error] nowait {
+    declare_sized(mut d, source, name, row, cadence, steps, CHUNK_ROWS)
+}
+
+fn declare_sized[K, V, R: readable](
+    mut d: store.Declare,
+    source: store.Table[K, V],
+    name: String,
+    row: StaticFn[fn(K, V) -> Result[R, Capacity] nowait],
+    cadence: store.Cadence,
+    steps: u64,
+    most_rows: u64,
+) -> Result[LiveColumns[K, V, R], store.Error] nowait {
+    let decl = store.projection(mut d, name)?
+    let tables = Tables(
+        runs: sub_table(mut d, name, "runs", std.codec.key_of(), std.codec.of())?,
+        cells: sub_table(mut d, name, "cells", std.codec.key_of(), std.codec.of())?,
+        holders: sub_table(mut d, name, "holders", std.codec.key_u64(), std.codec.of())?,
+        marks: sub_table(mut d, name, "marks", std.codec.key_of(), std.codec.of())?,
+        ids: sub_table(mut d, name, "ids", std.codec.key_u32(), std.codec.of())?,
+        most_rows,
+    )
+    let v: LiveColumns[
+        K,
+        V,
+        R,
+    ] = LiveColumns(tables: take tables, source: clone(source), decl: clone(decl), row: row)
+    let fold: store.Fold[
+        LiveColumns[K, V, R],
+        K,
+        V,
+        store.Error,
+    ] = store.Fold(
+        env: clone(v),
+        apply: code.describe(apply_page),
+        merge: code.describe(merge_page),
+        drop: code.describe(drop_page),
+    )
+    store.local_projector(mut d, decl, source, fold, cadence, steps)?
+    Ok(take v)
+}
+
+fn key_bytes[K, V, R](v: LiveColumns[K, V, R], key: K) -> Bytes {
+    let mut out: Bytes = list.new()
+    std.codec.encode_key(store.key_codec(v.source), mut out, key)
+    take out
+}
+
+fn row_of[K, V, R](v: LiveColumns[K, V, R], key: K, value: V) -> Result[R, store.Error] {
+    match (code.callable(v.row))(key, value) {
+        Ok(take r) => Ok(take r),
+        Error(c) => Error(Full(Allocation(c))),
+    }
+}
+
+/// The package wrote every byte it reads back, so a fault other than a refused allocation or
+/// an unusable record type is a bug.
+fn framed[T](take r: Result[T, dataframe.Fault]) -> Result[T, store.Error] {
+    let fault = match take r {
+        Ok(take x) => return Ok(take x),
+        Error(take e) => take e,
+    }
+    if let Capacity(c) = fault {
+        return Error(Full(Allocation(c)))
+    }
+    Error(Missing("a usable column: \(std.show.text(fault))"))
+}
+
+fn column_names[K, V, R: readable](_v: LiveColumns[K, V, R]) -> List[String] {
+    let mut out: List[String] = list.new()
+    for f in structure.fields::[R]() {
+        list.push(mut out, clone(f.name))
+    }
+    take out
+}

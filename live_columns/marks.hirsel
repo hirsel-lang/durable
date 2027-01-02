@@ -1,0 +1,60 @@
+// Rows of one chunk as bits: row r is bit r % 64 of word r / 64. Stored as the row numbers in
+// 2 bytes each while that is shorter than the words.
+const LISTED: u8 = 0
+
+const WORDS: u8 = 1
+
+fn no_marks(rows: u64) -> List[u64] {
+    list.filled((rows + 63) / 64, 0u64)
+}
+
+fn set_mark(mut words: List[u64], row: u64) noalloc {
+    words[row / 64] = words[row / 64] | (1u64 << (row % 64))
+}
+
+fn is_marked(words: List[u64], row: u64) -> bool noalloc {
+    (words[row / 64] >> (row % 64)) & 1 == 1
+}
+
+fn count_marks(words: List[u64]) -> u64 noalloc {
+    let mut n = 0u64
+    for w in words {
+        n += int.widen(int.count_ones(w))
+    }
+    n
+}
+
+fn pack_marks(words: List[u64]) -> Bytes {
+    let n = count_marks(words)
+    let mut out: Bytes = list.new()
+    if n * 2 >= list.len(words) * 8 {
+        list.push(mut out, WORDS)
+        for w in words {
+            list.put_word_le(mut out, w)
+        }
+        return take out
+    }
+    list.reserve(mut out, 1 + n * 2)
+    list.push(mut out, LISTED)
+    for i in 0u64 .. list.len(words) {
+        let mut left = words[i]
+        while left != 0 {
+            let row: u16 = int.narrow(i * 64 + int.widen(int.trailing_zeros(left)))
+            list.put_word_le(mut out, row)
+            left &= left - 1
+        }
+    }
+    take out
+}
+
+fn add_marks(mut words: List[u64], raw: Bytes) {
+    if raw[0] == WORDS {
+        for i in 0u64 .. list.len(words) {
+            words[i] = words[i] | list.word_le::[u64](raw, 1 + i * 8)
+        }
+        return
+    }
+    for i in 0u64 .. (list.len(raw) - 1) / 2 {
+        set_mark(mut words, int.widen(list.word_le::[u16](raw, 1 + i * 2)))
+    }
+}

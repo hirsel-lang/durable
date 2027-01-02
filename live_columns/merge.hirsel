@@ -1,0 +1,387 @@
+/// One input of a merge: its chunk under the cursor and how far its rows are taken.
+type Head {
+    first: Bytes,
+    chunk: Chunk,
+    dead: List[u64],
+    gone: u64,
+    at: u64,
+    open: Option[Opened],
+}
+
+type Opened {
+    keys: Keys,
+    frame: dataframe.Frame,
+}
+
+/// Rows `dead` of a chunk that any of `by` replaced.
+fn marks_by(
+    tx: store.Tx,
+    t: Tables,
+    by: List[u32],
+    chunk: u64,
+    rows: u64,
+) -> Result[List[u64], store.Error] {
+    let mut words = no_marks(rows)
+    for g in by {
+        if let Some(raw) = store.fetch(tx, t.marks, (g, chunk))? {
+            add_marks(mut words, raw)
+        }
+    }
+    Ok(take words)
+}
+
+fn open_head(
+    tx: store.Tx,
+    t: Tables,
+    live: List[u32],
+    take first: Bytes,
+    take chunk: Chunk,
+) -> Result[Head, store.Error] {
+    let dead = marks_by(tx, t, live, chunk.id, int.widen(chunk.rows))?
+    let gone = count_marks(dead)
+    Ok(Head(first: take first, chunk: take chunk, dead: take dead, gone, at: 0, open: None))
+}
+
+/// The chunk of `generation` that holds the first key not below `from`.
+fn head_from(
+    tx: store.Tx,
+    t: Tables,
+    live: List[u32],
+    generation: u32,
+    from: Bytes,
+) -> Result[Option[Head], store.Error] {
+    {
+        let mut back = store.range_reverse(
+            tx,
+            t.runs,
+            Included(generation_start(generation)),
+            Included((generation, clone(from))),
+        )?
+        if let Some(((_, take first), take chunk)) = store.next_in(tx, mut back)? {
+            if list.compare_bytes(chunk.last, from) != Less {
+                let mut head = open_head(tx, t, live, take first, take chunk)?
+                let raw = cell(tx, t, head.chunk.id, 0)?
+                head.at = seek_packed(raw, packed_shape(raw), from)
+                return Ok(Some(take head))
+            }
+        }
+    }
+    next_head(tx, t, live, generation, from)
+}
+
+fn next_head(
+    tx: store.Tx,
+    t: Tables,
+    live: List[u32],
+    generation: u32,
+    after: Bytes,
+) -> Result[Option[Head], store.Error] {
+    let mut ahead = store.range(
+        tx,
+        t.runs,
+        Excluded((generation, clone(after))),
+        Excluded(generation_start(generation + 1)),
+    )?
+    let Some(((_, take first), take chunk)) = store.next_in(tx, mut ahead)? else {
+        return Ok(None)
+    }
+    Ok(Some(open_head(tx, t, live, take first, take chunk)?))
+}
+
+/// Merged rows that no chunk holds yet.
+type Pending {
+    keys: Keys,
+    frames: List[dataframe.Frame],
+    weight: u64,
+}
+
+fn flush(mut tx: store.Tx, t: Tables, into: u32, mut pending: Pending) -> Result[(), store.Error] {
+    let n = keys_len(pending.keys)
+    if n == 0 {
+        return Ok(())
+    }
+    let frame = framed(dataframe.frame_concat(pending.frames))?
+    put_rows(mut tx, t, into, pending.keys, 0, n, frame)?
+    pending = Pending(keys: no_keys(), frames: list.new(), weight: 0)
+    Ok(())
+}
+
+/// Moves every live row up to `bound` from the heads to `pending`, in key order. Each live key
+/// is in one head only, since a generation marks the older rows of its keys.
+fn take_rows(
+    tx: store.Tx,
+    t: Tables,
+    names: List[String],
+    mut heads: List[Option[Head]],
+    bound: Bytes,
+    mut pending: Pending,
+) -> Result[(), store.Error] {
+    let mut frames: List[dataframe.Frame] = list.new()
+    let mut bases: List[u64] = list.new()
+    let mut stops: List[u64] = list.new()
+    let mut base = 0u64
+    for i in 0u64 .. list.len(heads) {
+        list.push(mut bases, base)
+        let mut stop = 0u64
+        if let Some(mut h) = heads[i] {
+            let rows: u64 = int.widen(h.chunk.rows)
+            if list.compare_bytes(h.first, bound) != Greater {
+                if let None = view h.open {
+                    let mut keys = no_keys()
+                    append_keys(mut keys, cell(tx, t, h.chunk.id, 0)?)
+                    h
+                        .open = Some(Opened(
+                        keys: take keys,
+                        frame: chunk_frame(tx, t, h.chunk.id, names, all_columns(names))?,
+                    ))
+                }
+                if let Some(o) = view h.open {
+                    stop = h.at
+                    while stop < rows
+                        && list.compare_bytes(key_at(o.keys, stop), bound) != Greater {
+                        stop += 1
+                    }
+                    if stop > h.at {
+                        list.push(mut frames, clone(o.frame))
+                        base += rows
+                        pending.weight += h.chunk.weight * (stop - h.at) / rows
+                    }
+                }
+            }
+        }
+        list.push(mut stops, stop)
+    }
+    let mut order: List[u64] = list.new()
+    loop {
+        let mut best: Option[u64] = None
+        for i in 0u64 .. list.len(heads) {
+            if let Some(mut h) = heads[i] {
+                while h.at < stops[i] && is_marked(h.dead, h.at) {
+                    h.at += 1
+                }
+            }
+            if let Some(h) = view heads[i] {
+                if let (true, Some(o)) = (h.at < stops[i], view h.open) {
+                    let mut ahead = true
+                    if let Some(b) = best {
+                        if let Some(Head(at: other, open: Some(p), ..)) = view heads[b] {
+                            let mine = key_at(o.keys, h.at)
+                            ahead = list.compare_bytes(mine, key_at(p.keys, other)) == Less
+                        }
+                    }
+                    if ahead {
+                        best = Some(i)
+                    }
+                }
+            }
+        }
+        let Some(b) = best else {
+            break
+        }
+        if let Some(mut h) = heads[b] {
+            list.push(mut order, bases[b] + h.at)
+            if let Some(o) = view h.open {
+                push_key(mut pending.keys, key_at(o.keys, h.at))
+            }
+            h.at += 1
+        }
+    }
+    if list.len(order) != 0 {
+        let all = framed(dataframe.frame_concat(frames))?
+        list.push(mut pending.frames, framed(dataframe.frame_take(all, order))?)
+    }
+    Ok(())
+}
+
+/// The head whose chunk the merged run can name as it is: grown, mostly live, untouched and
+/// wholly below every other head.
+fn shared_head(t: Tables, heads: List[Option[Head]]) -> Option[u64] {
+    for i in 0u64 .. list.len(heads) {
+        let Some(h) = view heads[i] else {
+            continue
+        }
+        if h.at != 0 || !is_grown(t, h.chunk) || h.gone * 8 > int.widen(h.chunk.rows) {
+            continue
+        }
+        let mut alone = true
+        for j in 0u64 .. list.len(heads) {
+            if let (true, Some(o)) = (i != j, view heads[j]) {
+                alone = alone && list.compare_bytes(h.chunk.last, o.first) == Less
+            }
+        }
+        if alone {
+            return Some(i)
+        }
+    }
+    None
+}
+
+const MERGING_ROWS: u8 = 0
+
+const CARRYING_MARKS: u8 = 1
+
+fn resume_at(phase: u8, rest: Bytes) -> Option[Bytes] {
+    let mut out: Bytes = [phase]
+    list.append(mut out, rest)
+    Some(take out)
+}
+
+fn merge_page[K, V, R: readable](
+    mut tx: store.Tx,
+    v: LiveColumns[K, V, R],
+    merge: store.Merge,
+    limits: store.Limits,
+) -> Result[Option[Bytes], store.Error] {
+    let resume: Bytes = match view merge.resume {
+        Some(raw) => clone(raw),
+        None => [MERGING_ROWS],
+    }
+    let rest = list.slice(resume, 1, list.len(resume))
+    let mut live: List[u32] = list.new()
+    for g in store.projection_row(tx, v.decl)?.generations {
+        list.push(mut live, g.id)
+    }
+    if resume[0] == CARRYING_MARKS {
+        return carry_marks(mut tx, v.tables, merge, live, rest, limits)
+    }
+    match merge_rows(mut tx, v.tables, column_names(v), merge, live, rest, limits)? {
+        Some(next) => Ok(resume_at(MERGING_ROWS, next)),
+        None => Ok(resume_at(CARRYING_MARKS, [])),
+    }
+}
+
+/// Writes the live rows of the inputs from key `from` on, and returns where the next page
+/// starts. A grown chunk whose keys no other input crosses is named again, not copied.
+fn merge_rows(
+    mut tx: store.Tx,
+    t: Tables,
+    names: List[String],
+    merge: store.Merge,
+    live: List[u32],
+    from: Bytes,
+    limits: store.Limits,
+) -> Result[Option[Bytes], store.Error] {
+    let mut heads: List[Option[Head]] = list.new()
+    for g in merge.inputs {
+        list.push(mut heads, head_from(tx, t, live, g, from)?)
+    }
+    let mut pending = Pending(keys: no_keys(), frames: list.new(), weight: 0)
+    let mut copied = 0u64
+    let mut named = 0u64
+    loop {
+        let mut bound: Option[Bytes] = None
+        for head in heads {
+            if let Some(h) = view head {
+                let lower = match view bound {
+                    Some(b) => list.compare_bytes(h.chunk.last, b) == Less,
+                    None => true,
+                }
+                if lower {
+                    bound = Some(clone(h.chunk.last))
+                }
+            }
+        }
+        let Some(mut edge) = take bound else {
+            break
+        }
+        let waiting = keys_len(pending.keys)
+        let settled = waiting == 0
+            || waiting * 2 >= t.most_rows
+            || pending.weight * 2 >= CHUNK_BYTES
+        let shared = if settled {
+            shared_head(t, heads)
+        } else {
+            None
+        }
+        if let Some(i) = shared {
+            flush(mut tx, t, merge.into, mut pending)?
+            if let Some(h) = view heads[i] {
+                let others = store.fetch(tx, t.holders, h.chunk.id)? ?? 0
+                store.put(mut tx, t.holders, h.chunk.id, others + 1)?
+                store.put(mut tx, t.runs, (merge.into, clone(h.first)), clone(h.chunk))?
+                edge = clone(h.chunk.last)
+            }
+            named += 1
+        } else {
+            take_rows(tx, t, names, mut heads, edge, mut pending)?
+            if keys_len(pending.keys) >= t.most_rows || pending.weight >= CHUNK_BYTES {
+                copied += keys_len(pending.keys)
+                flush(mut tx, t, merge.into, mut pending)?
+            }
+        }
+        for i in 0u64 .. list.len(heads) {
+            let passed = match view heads[i] {
+                Some(h) => list.compare_bytes(h.chunk.last, edge) != Greater,
+                None => false,
+            }
+            if passed {
+                heads[i] = next_head(tx, t, live, merge.inputs[i], edge)?
+            }
+        }
+        if keys_len(pending.keys) == 0 && (copied >= limits.rows || named >= SHARED_CHUNKS) {
+            return Ok(Some(successor(edge)))
+        }
+    }
+    flush(mut tx, t, merge.into, mut pending)?
+    Ok(None)
+}
+
+/// Gives the merged generation the inputs' marks on the chunks that outlive them: those of
+/// older generations and those it named again.
+fn carry_marks(
+    mut tx: store.Tx,
+    t: Tables,
+    merge: store.Merge,
+    live: List[u32],
+    from: Bytes,
+    limits: store.Limits,
+) -> Result[Option[Bytes], store.Error] {
+    let mut marked: List[u32] = list.new()
+    if merge.masks {
+        for g in live {
+            if g == merge.inputs[0] {
+                break
+            }
+            list.push(mut marked, g)
+        }
+    }
+    list.push(mut marked, merge.into)
+    let mut at = 0u64
+    let mut start: Bytes = list.new()
+    if list.len(from) != 0 {
+        at = int.widen(list.word_le::[u32](from, 0))
+        start = clone(list.slice(from, 4, list.len(from)))
+    }
+    let budget = order.max(1, limits.postings / list.len(merge.inputs))
+    let mut chunks: List[(u64, u64)] = list.new()
+    let mut stopped: Option[Bytes] = None
+    while at < list.len(marked) && option.is_none(stopped) {
+        let g = marked[at]
+        let mut runs = store.range(
+            tx,
+            t.runs,
+            Included((g, clone(start))),
+            Excluded(generation_start(g + 1)),
+        )?
+        while let Some(((_, first), chunk)) = store.next_in(tx, mut runs)? {
+            if list.len(chunks) == budget {
+                let mut next: Bytes = list.new()
+                let place: u32 = int.narrow(at)
+                list.put_word_le(mut next, place)
+                list.append(mut next, first)
+                stopped = resume_at(CARRYING_MARKS, next)
+                break
+            }
+            list.push(mut chunks, (chunk.id, int.widen(chunk.rows)))
+        }
+        list.clear(mut start)
+        at += 1
+    }
+    for (id, rows) in chunks {
+        let words = marks_by(tx, t, merge.inputs, id, rows)?
+        if count_marks(words) != 0 {
+            store.put(mut tx, t.marks, (merge.into, id), pack_marks(words))?
+        }
+    }
+    Ok(take stopped)
+}

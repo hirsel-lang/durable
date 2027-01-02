@@ -15,6 +15,9 @@ The independent [`hirsel.ai/log_parquet@1` workspace](log_parquet/README.md)
 archives durable Store.Log prefixes in Parquet files. Its own manifest, laws,
 benchmark and profiling instructions use the current typed Store sequence API.
 
+The independent [`hirsel.ai/live_columns@1` workspace](live_columns/README.md)
+keeps a column copy of a Store table current for scans.
+
 Run the law commands in .github/workflows/laws.yml from the root
 with `hirsel test` and `--all --frozen --rerun --test-timeout 300 -j 2`.
 The inbox recovery law creates a private directory in its test working directory.

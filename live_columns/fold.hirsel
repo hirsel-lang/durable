@@ -1,0 +1,351 @@
+/// A cell's column bytes, lent by the transaction.
+fn cell(
+    tx: store.Tx,
+    t: Tables,
+    chunk: u64,
+    column: u32,
+) -> Result[View[Bytes], store.Error] in tx {
+    let Current(raw) = store.fetch_current(tx, t.cells, (chunk, column))? else {
+        return Error(Missing("column cell \(column) of chunk \(chunk)"))
+    }
+    Ok(list.slice(raw, 4, list.len(raw)))
+}
+
+/// Whether a chunk has grown enough to be left alone.
+fn is_grown(t: Tables, c: Chunk) -> bool noalloc {
+    int.widen(c.rows) * 2 >= t.most_rows || c.weight * 2 >= CHUNK_BYTES
+}
+
+fn generation_start(generation: u32) -> (u32, Bytes) {
+    (generation, list.new())
+}
+
+fn take_id(mut tx: store.Tx, t: Tables) -> Result[u64, store.Error] {
+    let id = store.fetch(tx, t.ids, 0)? ?? 0
+    store.put(mut tx, t.ids, 0, id + 1)?
+    Ok(id)
+}
+
+/// Writes `frame`, whose row i has key `lo + i`, as the next chunks of `generation`.
+fn put_rows(
+    mut tx: store.Tx,
+    t: Tables,
+    generation: u32,
+    keys: Keys,
+    lo: u64,
+    hi: u64,
+    frame: dataframe.Frame,
+) -> Result[(), store.Error] {
+    let n = hi - lo
+    if n <= t.most_rows {
+        let mut cells: List[Bytes] = list.new()
+        let mut weight = 0u64
+        for name in dataframe.frame_names(frame) {
+            let raw = framed(dataframe.column_bytes(framed(dataframe.frame_column(frame, name))?))?
+            weight += list.len(raw)
+            list.push(mut cells, take raw)
+        }
+        if n == 1 || weight <= 2 * CHUNK_BYTES {
+            let id = take_id(mut tx, t)?
+            store.put(mut tx, t.cells, (id, 0), pack_keys(keys, lo, hi))?
+            let mut column = 1u32
+            for raw in take cells {
+                store.put(mut tx, t.cells, (id, column), raw)?
+                column += 1
+            }
+            return store.put(
+                mut tx,
+                t.runs,
+                (generation, clone(key_at(keys, lo))),
+                Chunk(id, rows: int.narrow(n), weight, last: clone(key_at(keys, hi - 1))),
+            )
+        }
+    }
+    let pieces = order.max(2, (n + t.most_rows - 1) / t.most_rows)
+    for p in 0u64 .. pieces {
+        let from = n * p / pieces
+        let to = n * (p + 1) / pieces
+        let mut rows: List[u64] = list.with_capacity(to - from)
+        for r in from .. to {
+            list.push(mut rows, r)
+        }
+        let piece = framed(dataframe.frame_take(frame, rows))?
+        put_rows(mut tx, t, generation, keys, lo + from, lo + to, piece)?
+    }
+    Ok(())
+}
+
+/// Deletes a chunk's cells once no other generation names it.
+fn release(mut tx: store.Tx, t: Tables, id: u64, columns: u32) -> Result[(), store.Error] {
+    let others = store.fetch(tx, t.holders, id)? ?? 0
+    if others > 1 {
+        return store.put(mut tx, t.holders, id, others - 1)
+    }
+    if others == 1 {
+        let _ = store.delete(mut tx, t.holders, id)?
+        return Ok(())
+    }
+    for c in 0u32 ..= columns {
+        let _ = store.delete(mut tx, t.cells, (id, c))?
+    }
+    Ok(())
+}
+
+/// Joins the small chunks at the end of `generation` once together they fill one.
+fn join_small(
+    mut tx: store.Tx,
+    t: Tables,
+    names: List[String],
+    generation: u32,
+) -> Result[(), store.Error] {
+    let mut small: List[(Bytes, Chunk)] = list.new()
+    let mut rows = 0u64
+    let mut weight = 0u64
+    {
+        let mut back = store.range_reverse(
+            tx,
+            t.runs,
+            Included(generation_start(generation)),
+            Excluded(generation_start(generation + 1)),
+        )?
+        while let Some(((_, take first), take chunk)) = store.next_in(tx, mut back)? {
+            if is_grown(t, chunk) {
+                break
+            }
+            rows += int.widen(chunk.rows)
+            weight += chunk.weight
+            list.push(mut small, (take first, take chunk))
+        }
+    }
+    if list.len(small) < 2 || (rows < t.most_rows && weight < CHUNK_BYTES) {
+        return Ok(())
+    }
+    let mut keys = no_keys()
+    let mut frames: List[dataframe.Frame] = list.new()
+    for i in 0u64 .. list.len(small) {
+        let chunk = small[list.len(small) - 1 - i].1
+        append_keys(mut keys, cell(tx, t, chunk.id, 0)?)
+        list.push(mut frames, chunk_frame(tx, t, chunk.id, names, all_columns(names))?)
+    }
+    let frame = framed(dataframe.frame_concat(frames))?
+    let columns: u32 = int.narrow(list.len(names))
+    for (first, chunk) in small {
+        let _ = store.delete(mut tx, t.runs, (generation, clone(first)))?
+        release(mut tx, t, chunk.id, columns)?
+    }
+    put_rows(mut tx, t, generation, keys, 0, keys_len(keys), frame)
+}
+
+fn all_columns(names: List[String]) -> List[u32] {
+    let mut out: List[u32] = list.new()
+    for i in 0u64 .. list.len(names) {
+        list.push(mut out, int.narrow(i))
+    }
+    take out
+}
+
+/// Columns `wanted` of a chunk, in that order.
+fn chunk_frame(
+    tx: store.Tx,
+    t: Tables,
+    id: u64,
+    names: List[String],
+    wanted: List[u32],
+) -> Result[dataframe.Frame, store.Error] {
+    let mut columns: List[dataframe.Column] = list.new()
+    for c in wanted {
+        let raw = cell(tx, t, id, c + 1)?
+        list.push(
+            mut columns,
+            framed(dataframe.column_from_bytes(clone(names[int.widen(c)]), raw))?,
+        )
+    }
+    framed(dataframe.frame_new(take columns))
+}
+
+/// Rows of one chunk, as `rows[from .. to]` of the list they were found in.
+type Hit: plain {
+    chunk: u64,
+    size: u64,
+    from: u64,
+    to: u64,
+}
+
+/// Where `keys`, which ascend, lie in the chunks of `generation`. A key it does not hold has
+/// no row.
+fn find_rows(
+    tx: store.Tx,
+    t: Tables,
+    generation: u32,
+    keys: Keys,
+    mut rows: List[u64],
+) -> Result[List[Hit], store.Error] {
+    let mut hits: List[Hit] = list.new()
+    let n = keys_len(keys)
+    if n == 0 {
+        return Ok(take hits)
+    }
+    let first = (generation, clone(key_at(keys, 0)))
+    let mut at: Option[((u32, Bytes), Chunk)] = None
+    {
+        let mut back = store.range_reverse(
+            tx,
+            t.runs,
+            Included(generation_start(generation)),
+            Included(clone(first)),
+        )?
+        at = store.next_in(tx, mut back)?
+    }
+    let mut ahead = store.range(
+        tx,
+        t.runs,
+        Excluded(take first),
+        Excluded(generation_start(generation + 1)),
+    )?
+    let mut next = 0u64
+    loop {
+        if let Some((_, chunk)) = view at {
+            while next < n && list.compare_bytes(key_at(keys, next), chunk.last) != Greater {
+                let from = list.len(rows)
+                let raw = cell(tx, t, chunk.id, 0)?
+                let shape = packed_shape(raw)
+                while next < n && list.compare_bytes(key_at(keys, next), chunk.last) != Greater {
+                    let key = key_at(keys, next)
+                    let row = seek_packed(raw, shape, key)
+                    if suffix_at(raw, shape, row) == list.slice(key, shape.prefix, list.len(key)) {
+                        list.push(mut rows, row)
+                    }
+                    next += 1
+                }
+                if list.len(rows) > from {
+                    list.push(
+                        mut hits,
+                        Hit(chunk: chunk.id, size: int.widen(chunk.rows), from, to: list.len(rows)),
+                    )
+                }
+            }
+        }
+        if next == n {
+            break
+        }
+        at = store.next_in(tx, mut ahead)?
+        let Some(((_, start), _)) = view at else {
+            break
+        }
+        while next < n && list.compare_bytes(key_at(keys, next), start) == Less {
+            next += 1
+        }
+    }
+    Ok(take hits)
+}
+
+/// Hides the rows of `older` that `generation` replaced.
+fn mark_replaced(
+    mut tx: store.Tx,
+    t: Tables,
+    generation: u32,
+    older: u32,
+    keys: Keys,
+) -> Result[(), store.Error] {
+    let mut rows: List[u64] = list.new()
+    for hit in find_rows(tx, t, older, keys, mut rows)? {
+        let mut words = no_marks(hit.size)
+        if let Some(raw) = store.fetch(tx, t.marks, (generation, hit.chunk))? {
+            add_marks(mut words, raw)
+        }
+        for i in hit.from .. hit.to {
+            set_mark(mut words, rows[i])
+        }
+        store.put(mut tx, t.marks, (generation, hit.chunk), pack_marks(words))?
+    }
+    Ok(())
+}
+
+fn apply_page[K, V, R: readable](
+    mut tx: store.Tx,
+    v: LiveColumns[K, V, R],
+    mut page: store.FoldPage[K, V],
+) -> Result[(), store.Error] {
+    let mut changed = no_keys()
+    let mut kept = no_keys()
+    let mut rows: List[R] = list.new()
+    let mut folding: Option[u32] = None
+    while let Some(delta) = store.next_change(mut page, 0)? {
+        let key = key_bytes(v, delta.key)
+        push_key(mut changed, key)
+        if let Some(value) = view delta.value {
+            list.push(mut rows, row_of(v, delta.key, value)?)
+            push_key(mut kept, key)
+        }
+        folding = Some(delta.generation)
+    }
+    let Some(generation) = folding else {
+        return Ok(())
+    }
+    let now = store.projection_row(tx, v.decl)?
+    let rebuilding = match view now.pass {
+        Some(pass) => !pass.delta,
+        None => false,
+    }
+    if !rebuilding {
+        for g in now.generations {
+            mark_replaced(mut tx, v.tables, generation, g.id, changed)?
+        }
+        if let Some(merge) = view now.merge {
+            mark_replaced(mut tx, v.tables, generation, merge.into, changed)?
+        }
+    }
+    if list.len(rows) == 0 {
+        return Ok(())
+    }
+    let frame = framed(dataframe.frame_from_rows(rows))?
+    put_rows(mut tx, v.tables, generation, kept, 0, keys_len(kept), frame)?
+    join_small(mut tx, v.tables, column_names(v), generation)
+}
+
+/// Drops up to DROP_CHUNKS chunks of a generation no reader can name.
+fn drop_page[K, V, R: readable](
+    mut tx: store.Tx,
+    v: LiveColumns[K, V, R],
+    generation: u32,
+    _limits: store.Limits,
+) -> Result[bool, store.Error] {
+    let t = clone(v.tables)
+    let mut marked: List[u64] = list.new()
+    let mut chunks: List[(Bytes, u64)] = list.new()
+    {
+        let mut marks = store.range(
+            tx,
+            t.marks,
+            Included((generation, 0)),
+            Excluded((generation + 1, 0)),
+        )?
+        while list.len(marked) < DROP_CHUNKS {
+            let Some(((_, chunk), _)) = store.next_in(tx, mut marks)? else {
+                break
+            }
+            list.push(mut marked, chunk)
+        }
+        let mut runs = store.range(
+            tx,
+            t.runs,
+            Included(generation_start(generation)),
+            Excluded(generation_start(generation + 1)),
+        )?
+        while list.len(chunks) < DROP_CHUNKS {
+            let Some(((_, take first), chunk)) = store.next_in(tx, mut runs)? else {
+                break
+            }
+            list.push(mut chunks, (take first, chunk.id))
+        }
+    }
+    for chunk in marked {
+        let _ = store.delete(mut tx, t.marks, (generation, chunk))?
+    }
+    let columns: u32 = int.narrow(list.len(column_names(v)))
+    for (first, id) in chunks {
+        let _ = store.delete(mut tx, t.runs, (generation, clone(first)))?
+        release(mut tx, t, id, columns)?
+    }
+    Ok(list.len(marked) == DROP_CHUNKS || list.len(chunks) == DROP_CHUNKS)
+}

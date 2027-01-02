@@ -1,0 +1,152 @@
+type Part: send {
+    chunk: u64,
+    rows: u64,
+    hidden: List[u64],
+}
+
+/// The chunks that hold a snapshot's rows, and the rows no chunk has yet.
+pub opaque type Plan: send {
+    parts: List[Part],
+    fresh: dataframe.Frame,
+}
+
+/// How a page of unfolded changes is read.
+const TAIL_ROWS: u64 = 4096
+
+const TAIL_BYTES: u64 = 4194304
+
+/// What to read for the rows `tx` sees, its own writes included. None when the copy is not
+/// built yet: read the source instead.
+pub fn plan[K, V, R: readable](
+    tx: store.Tx,
+    v: LiveColumns[K, V, R],
+) -> Result[Option[Plan], store.Error] {
+    let mut changed = no_keys()
+    let mut rows: List[R] = list.new()
+    let mut resume: Option[Bytes] = None
+    loop {
+        let limits = store.Limits(rows: TAIL_ROWS, byte_limit: TAIL_BYTES, postings: TAIL_ROWS)
+        let Some(take tail) = store.read_tail(tx, v.decl, v.source, resume, limits)? else {
+            return Ok(None)
+        }
+        let store.Tail(rows: take found, next: take after) = take tail
+        for (key, value) in found {
+            push_key(mut changed, key_bytes(v, key))
+            if let Some(present) = view value {
+                list.push(mut rows, row_of(v, key, present)?)
+            }
+        }
+        let Some(take next) = take after else {
+            break
+        }
+        resume = Some(take next)
+    }
+    let fresh = framed(dataframe.frame_from_rows(rows))?
+    let generations = store.projection_row(tx, v.decl)?.generations
+    let mut parts: List[Part] = list.new()
+    let mut places: Map[u64, u64] = map.new()
+    for g in generations {
+        let mut runs = store.range(
+            tx,
+            v.tables.runs,
+            Included(generation_start(g.id)),
+            Excluded(generation_start(g.id + 1)),
+        )?
+        while let Some((_, chunk)) = store.next_in(tx, mut runs)? {
+            map.insert(mut places, chunk.id, list.len(parts))
+            let size: u64 = int.widen(chunk.rows)
+            list.push(mut parts, Part(chunk: chunk.id, rows: size, hidden: no_marks(size)))
+        }
+    }
+    for g in generations {
+        let mut marks = store.range(
+            tx,
+            v.tables.marks,
+            Included((g.id, 0)),
+            Excluded((g.id + 1, 0)),
+        )?
+        while let Some(((_, chunk), raw)) = store.next_in(tx, mut marks)? {
+            if let Some(i) = map.get(places, chunk) {
+                add_marks(mut parts[i].hidden, raw)
+            }
+        }
+        let mut found: List[u64] = list.new()
+        for hit in find_rows(tx, v.tables, g.id, changed, mut found)? {
+            if let Some(i) = map.get(places, hit.chunk) {
+                for at in hit.from .. hit.to {
+                    set_mark(mut parts[i].hidden, found[at])
+                }
+            }
+        }
+    }
+    Ok(Some(Plan(parts: take parts, fresh: take fresh)))
+}
+
+pub fn part_count(p: Plan) -> u64 {
+    list.len(p.parts)
+}
+
+/// Columns `names` of the rows no chunk has yet.
+pub fn fresh_rows(p: Plan, names: List[String]) -> Result[dataframe.Frame, dataframe.Fault] {
+    dataframe.frame_select(p.fresh, names)
+}
+
+/// Some columns of one chunk as stored, to decode on any core.
+pub opaque type Stored: cross {
+    names: List[String],
+    cells: List[Bytes],
+    hidden: List[u64],
+}
+
+fn column_numbers(all: List[String], names: List[String]) -> Result[List[u32], store.Error] {
+    let mut out: List[u32] = list.new()
+    for name in names {
+        let mut i = 0u64
+        while i < list.len(all) && all[i] != name {
+            i += 1
+        }
+        if i == list.len(all) {
+            return Error(Missing(clone(name)))
+        }
+        list.push(mut out, int.narrow(i))
+    }
+    Ok(take out)
+}
+
+/// Copies columns `names` of part `i` out of the transaction that planned it.
+pub fn load[K, V, R: readable](
+    tx: store.Tx,
+    v: LiveColumns[K, V, R],
+    p: Plan,
+    i: u64,
+    names: List[String],
+) -> Result[Stored, store.Error] {
+    let mut cells: List[Bytes] = list.new()
+    for c in column_numbers(column_names(v), names)? {
+        list.push(mut cells, clone(cell(tx, v.tables, p.parts[i].chunk, c + 1)?))
+    }
+    Ok(Stored(names: clone(names), cells: take cells, hidden: clone(p.parts[i].hidden)))
+}
+
+/// The rows of a loaded part that the snapshot holds.
+pub fn stored_frame(s: Stored) -> Result[dataframe.Frame, dataframe.Fault] {
+    let mut columns: List[dataframe.Column] = list.new()
+    for i in 0u64 .. list.len(s.names) {
+        list.push(mut columns, dataframe.column_from_bytes(clone(s.names[i]), s.cells[i])?)
+    }
+    dataframe.frame_hide(dataframe.frame_new(take columns)?, s.hidden)
+}
+
+/// `load` and `stored_frame` in one, decoding straight from the store.
+pub fn part_frame[K, V, R: readable](
+    tx: store.Tx,
+    v: LiveColumns[K, V, R],
+    p: Plan,
+    i: u64,
+    names: List[String],
+) -> Result[dataframe.Frame, store.Error] {
+    let all = column_names(v)
+    let wanted = column_numbers(all, names)?
+    let frame = chunk_frame(tx, v.tables, p.parts[i].chunk, all, wanted)?
+    framed(dataframe.frame_hide(frame, p.parts[i].hidden))
+}

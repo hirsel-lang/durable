@@ -1,0 +1,265 @@
+type Pet: codec {
+    age: i64,
+    name: String,
+    tag: Option[u32],
+}
+
+type PetRow: readable {
+    id: Bytes,
+    age: i64,
+    name: String,
+    tag: Option[u32],
+}
+
+fn pet_row(key: Bytes, p: Pet) -> Result[PetRow, Capacity] {
+    Ok(PetRow(id: clone(key), age: p.age, name: clone(p.name), tag: p.tag))
+}
+
+type Pets = store.Table[Bytes, Pet]
+
+type PetColumns = LiveColumns[Bytes, Pet, PetRow]
+
+fn open_pets(clock: Clock, random: Random, most_rows: u64) -> (store.Db, Pets, PetColumns) {
+    let mut db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 1074790400u64, store.default_settings()),
+    ))
+    let mut d = result.unwrap(store.declare(db, Migrate))
+    let decl = result
+        .unwrap(store.declare_table_with(
+        mut d,
+        "pets",
+        std.codec.key_bytes(),
+        std.codec.of::[Pet](),
+    ))
+    let pets = result.unwrap(store.finish(mut d, take decl))
+    let columns = result
+        .unwrap(declare_sized(
+        mut d,
+        pets,
+        "pets_columns",
+        code.describe(pet_row),
+        store.Cadence(tail: most_rows / 4, ratio: 1, generations: 16),
+        1073741824,
+        most_rows,
+    ))
+    let _ = result.unwrap(store.seal(mut db, take d))
+    (take db, pets, take columns)
+}
+
+fn next(mut seed: u64) -> u64 {
+    seed = int.wrapping_add(int.wrapping_mul(seed, 6364136223846793005), 1442695040888963407)
+    seed >> 29
+}
+
+/// Keys of unequal length with long and short common prefixes.
+fn pet_key(n: u64) -> Bytes {
+    let text = if n % 3 == 0 {
+        "pet/\(1000 + n)"
+    } else {
+        "pet/\(1000 + n)/\(n % 7 * 1111)"
+    }
+    clone(string.as_bytes(text))
+}
+
+/// One commit. Stretches of rounds that each put the next keys alternate with stretches that put
+/// and delete scattered ones, so merges meet runs that overlap and runs that do not.
+fn change_pets(
+    mut tx: store.Tx,
+    pets: Pets,
+    mut seed: u64,
+    keys: u64,
+    round: u64,
+) -> Result[(), store.Error] {
+    let appending = round / 12 % 2 == 0
+    for i in 0u64 .. next(mut seed) % 40 {
+        let n = if appending {
+            (round * 40 + i) % keys
+        } else {
+            next(mut seed) % keys
+        }
+        if !appending && next(mut seed) % 4 == 0 {
+            let _ = store.delete(mut tx, pets, pet_key(n))?
+        } else {
+            let x = next(mut seed)
+            store.put(
+                mut tx,
+                pets,
+                pet_key(n),
+                Pet(
+                    age: int.narrow(x % 1000) - 500,
+                    name: "name \(x % 9)",
+                    tag: if x % 5 == 0 {
+                        None
+                    } else {
+                        Some(int.narrow(x % 70000))
+                    },
+                ),
+            )?
+        }
+    }
+    Ok(())
+}
+
+fn add_frame(mut out: List[String], f: dataframe.Frame) {
+    let all = dataframe.frame_materialize(f)
+    let names: List[String] = ["id", "age", "name", "tag"]
+    for r in 0u64 .. dataframe.frame_rows(all) {
+        let mut line = ""
+        for name in names {
+            let column = result.unwrap(dataframe.frame_column(all, name))
+            let text = match dataframe.col_cell(column, r) {
+                Signed(x) => "\(x)",
+                Unsigned(x) => "\(x)",
+                Chars(x) => x,
+                Octets(x) => result.unwrap(string.from_utf8(x)),
+                Missing => "none",
+                Flag(_) | Real(_) => "another type",
+            }
+            line = "\(line)|\(text)"
+        }
+        list.push(mut out, take line)
+    }
+}
+
+fn source_rows(tx: store.Tx, pets: Pets) -> Result[List[String], store.Error] {
+    let mut out: List[String] = list.new()
+    let mut all = store.range(tx, pets, Unbounded, Unbounded)?
+    while let Some((take key, take pet)) = store.next_in(tx, mut all)? {
+        let id = result.unwrap(string.from_utf8(key))
+        let tag = match pet.tag {
+            Some(x) => "\(x)",
+            None => "none",
+        }
+        list.push(mut out, "|\(id)|\(pet.age)|\(pet.name)|\(tag)")
+    }
+    sort_lines(mut out)
+    Ok(take out)
+}
+
+fn sort_lines(mut lines: List[String]) {
+    list.sort(
+        mut lines,
+        fn(a, b) {
+            order.compare(a, b)
+        },
+    )
+}
+
+/// The copy's rows, or None before it is built. Both read paths must agree.
+fn copied_rows(tx: store.Tx, columns: PetColumns) -> Result[Option[List[String]], store.Error] {
+    let Some(p) = plan(tx, columns)? else {
+        return Ok(None)
+    }
+    let names: List[String] = ["tag", "id", "name", "age"]
+    let mut out: List[String] = list.new()
+    add_frame(mut out, framed(fresh_rows(p, names))?)
+    for i in 0u64 .. part_count(p) {
+        let mut direct: List[String] = list.new()
+        add_frame(mut direct, part_frame(tx, columns, p, i, names)?)
+        let mut carried: List[String] = list.new()
+        add_frame(mut carried, framed(stored_frame(load(tx, columns, p, i, names)?))?)
+        assert(direct == carried)
+        for line in direct {
+            list.push(mut out, clone(line))
+        }
+    }
+    sort_lines(mut out)
+    Ok(Some(take out))
+}
+
+/// The copy equals the source as of the same view, inside a transaction that has just written
+/// to it, whatever the projector has done by then. Returns whether the copy was readable.
+fn step_pets(
+    mut db: store.Db,
+    pets: Pets,
+    columns: PetColumns,
+    seed: u64,
+    keys: u64,
+    round: u64,
+) -> bool {
+    let ran = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        (store.copy_env(pets), store.copy_env(columns), seed, keys, round),
+        fn(mut tx, env) -> Result[bool, store.Error] {
+            let mut seed = env.2
+            change_pets(mut tx, env.0, mut seed, env.3, env.4)?
+            let expected = source_rows(tx, env.0)?
+            match copied_rows(tx, env.1)? {
+                Some(got) => {
+                    assert(got == expected)
+                    Ok(true)
+                },
+                None => Ok(false),
+            }
+        },
+    ))
+    if let Committed(done) = ran {
+        return done.value
+    }
+    fail("the step did not commit")
+}
+
+/// Once idle, the tables hold the live chunks' cells and live generations' marks and no more.
+fn nothing_left_over(tx: store.Tx, columns: PetColumns) -> Result[(), store.Error] {
+    let t = clone(columns.tables)
+    let now = store.projection_row(tx, columns.decl)?
+    let mut live: std.set.Set[u32] = std.set.new()
+    for g in now.generations {
+        let _ = std.set.insert(mut live, g.id)
+    }
+    let mut chunks: std.set.Set[u64] = std.set.new()
+    let mut runs = store.range(tx, t.runs, Unbounded, Unbounded)?
+    while let Some(((g, _), chunk)) = store.next_in(tx, mut runs)? {
+        assert(std.set.contains(live, g))
+        assert(!std.set.contains(chunks, chunk.id))
+        let _ = std.set.insert(mut chunks, chunk.id)
+    }
+    assert(store.count(tx, t.cells, Unbounded, Unbounded)? == std.set.len(chunks) * 5)
+    assert(store.count(tx, t.holders, Unbounded, Unbounded)? == 0u64)
+    let mut marks = store.range(tx, t.marks, Unbounded, Unbounded)?
+    while let Some(((g, _), _)) = store.next_in(tx, mut marks)? {
+        assert(std.set.contains(live, g))
+    }
+    Ok(())
+}
+
+@test
+fn copy_equals_its_table_at_every_step(clock: Clock, random: Random) -> Result[(), ()] {
+    for (most_rows, keys) in [(4u64, 60u64), (16u64, 400u64), (64u64, 3000u64)] {
+        let mut seed = most_rows * 77 + 5
+        let (mut db, pets, columns) = open_pets(clock, random, most_rows)
+        let mut readable = 0u64
+        for round in 0u64 .. 250 {
+            if step_pets(mut db, pets, columns, next(mut seed), keys, round) {
+                readable += 1
+            }
+            let limits = store.Limits(
+                rows: 1 + next(mut seed) % 30,
+                byte_limit: 1048576,
+                postings: 1 + next(mut seed) % 50,
+            )
+            for _ in 0u64 .. next(mut seed) % 9 {
+                let _ = result.unwrap(store.tend(mut db, limits))
+            }
+            if round % 90 == 89 {
+                let _ = result.unwrap(store.rebuild(mut db, "pets_columns"))
+            }
+        }
+        assert(readable > 200)
+        let limits = store.Limits(rows: 20, byte_limit: 1048576, postings: 40)
+        while !store.idle(result.unwrap(store.tend(mut db, limits))) {}
+        let reader = result.unwrap(store.reader(db))
+        let snap = store.snapshot(db)
+        let seen = store.look(reader, snap, None, store.copy_env(columns), nothing_left_over)
+        let Ok(Seen(store.Seen(value: Ok(_), ..))) = seen else {
+            fail("the look did not finish")
+        }
+        result.unwrap(store.close(take db))
+    }
+    Ok(())
+}

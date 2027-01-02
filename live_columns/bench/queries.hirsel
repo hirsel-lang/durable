@@ -1,0 +1,236 @@
+// Money is in cents, discounts and taxes in hundredths, dates in days since 1970-01-01.
+type Line: codec {
+    partkey: i64,
+    suppkey: i64,
+    quantity: i32,
+    price: i64,
+    discount: i32,
+    tax: i32,
+    returnflag: String,
+    linestatus: String,
+    shipdate: i32,
+    shipmode: String,
+    comment: String,
+}
+
+/// Every column of a line, its key included.
+type LineRow: readable {
+    orderkey: i64,
+    linenumber: i32,
+    partkey: i64,
+    suppkey: i64,
+    quantity: i32,
+    price: i64,
+    discount: i32,
+    tax: i32,
+    returnflag: String,
+    linestatus: String,
+    shipdate: i32,
+    shipmode: String,
+    comment: String,
+}
+
+fn line_row(key: (i64, i32), l: Line) -> Result[LineRow, Capacity] {
+    Ok(LineRow(
+        orderkey: key.0,
+        linenumber: key.1,
+        partkey: l.partkey,
+        suppkey: l.suppkey,
+        quantity: l.quantity,
+        price: l.price,
+        discount: l.discount,
+        tax: l.tax,
+        returnflag: clone(l.returnflag),
+        linestatus: clone(l.linestatus),
+        shipdate: l.shipdate,
+        shipmode: clone(l.shipmode),
+        comment: clone(l.comment),
+    ))
+}
+
+fn col(name: String) -> Box[dataframe.Expr] {
+    box.new(Col(clone(name)))
+}
+
+fn whole(n: i64) -> Box[dataframe.Expr] {
+    box.new(LitI64(n))
+}
+
+const QUERIES: u64 = 3
+
+fn query_name(q: u64) -> String {
+    match q {
+        0 => "pricing summary",
+        1 => "discount forecast",
+        _ => "revenue by supplier",
+    }
+}
+
+fn query_columns(q: u64) -> List[String] {
+    match q {
+        0 => ["returnflag", "linestatus", "quantity", "price", "discount", "shipdate"],
+        1 => ["price", "discount", "quantity", "shipdate"],
+        _ => ["suppkey", "price", "discount"],
+    }
+}
+
+fn query_filter(q: u64) -> Option[parquet.Pred] {
+    match q {
+        0 => Some(Le("shipdate", Signed(10471))),
+        1 => Some(And([
+            Ge("shipdate", Signed(8766)),
+            Lt("shipdate", Signed(9131)),
+            Ge("discount", Signed(5)),
+            Le("discount", Signed(7)),
+            Lt("quantity", Signed(24)),
+        ])),
+        _ => None,
+    }
+}
+
+fn frame_query_filter(q: u64) -> Option[dataframe.Expr] {
+    match q {
+        0 => Some(Le(col("shipdate"), whole(10471))),
+        1 => Some(And(
+            box
+                .new(And(
+                box.new(dataframe.Le(whole(8766), col("shipdate"))),
+                box.new(Lt(col("shipdate"), whole(9131))),
+            )),
+            box
+                .new(And(
+                box
+                    .new(And(
+                    box.new(dataframe.Le(whole(5), col("discount"))),
+                    box.new(Le(col("discount"), whole(7))),
+                )),
+                box.new(Lt(col("quantity"), whole(24))),
+            )),
+        )),
+        _ => None,
+    }
+}
+
+/// One batch's groups. `filtered` says the batch holds only rows that pass the filter.
+fn query_part(
+    f: dataframe.Frame,
+    q: u64,
+    filtered: bool,
+) -> Result[dataframe.GroupPartial, dataframe.Fault] {
+    let mut kept = clone(f)
+    if let (false, Some(e)) = (filtered, frame_query_filter(q)) {
+        kept = dataframe.frame_filter(f, e)?
+    }
+    let net = ("net", dataframe.Mul(col("price"), box.new(Sub(whole(100), col("discount")))))
+    match q {
+        0 => dataframe.partial_group_by_computed(
+            kept,
+            [take net],
+            ["returnflag", "linestatus"],
+            [
+                ("quantity", Sum("quantity")),
+                ("price", Sum("price")),
+                ("net", Sum("net")),
+                ("rows", Count("price")),
+            ],
+        ),
+        1 => dataframe.partial_group_by_computed(
+            kept,
+            [("saved", Mul(col("price"), col("discount")))],
+            [],
+            [("saved", Sum("saved"))],
+        ),
+        _ => dataframe.partial_group_by_computed(
+            kept,
+            [take net],
+            ["suppkey"],
+            [("net", Sum("net")), ("rows", Count("price"))],
+        ),
+    }
+}
+
+fn frame_lines(f: dataframe.Frame) -> List[String] {
+    let all = dataframe.frame_materialize(f)
+    let mut out: List[String] = list.new()
+    for r in 0u64 .. dataframe.frame_rows(all) {
+        let mut line = ""
+        for name in dataframe.frame_names(all) {
+            let column = result.unwrap(dataframe.frame_column(all, name))
+            let text = match dataframe.col_cell(column, r) {
+                Signed(x) => "\(x)",
+                Unsigned(x) => "\(x)",
+                Chars(x) => x,
+                Octets(_) | Missing | Flag(_) | Real(_) => "another type",
+            }
+            line = "\(line)|\(text)"
+        }
+        list.push(mut out, take line)
+    }
+    sort_lines(mut out)
+    take out
+}
+
+fn sort_lines(mut lines: List[String]) {
+    list.sort(
+        mut lines,
+        fn(a, b) {
+            order.compare(a, b)
+        },
+    )
+}
+
+/// The same three answers in one pass over the rows, without the column code.
+type RowTotals {
+    pricing: Map[String, (i64, i64, i64, i64)],
+    saved: i64,
+    suppliers: Map[i64, (i64, i64)],
+}
+
+fn no_totals() -> RowTotals {
+    RowTotals(pricing: map.new(), saved: 0, suppliers: map.new())
+}
+
+fn add_line(mut t: RowTotals, q: u64, l: Line) {
+    let discount: i64 = int.widen(l.discount)
+    let net = l.price * (100 - discount)
+    if q == 0 && l.shipdate <= 10471 {
+        let key = "|\(l.returnflag)|\(l.linestatus)"
+        let old = map.get(t.pricing, key) ?? (0, 0, 0, 0)
+        map.insert(
+            mut t.pricing,
+            take key,
+            (old.0 + int.widen(l.quantity), old.1 + l.price, old.2 + net, old.3 + 1),
+        )
+    }
+    if q == 1
+        && l.shipdate >= 8766
+        && l.shipdate < 9131
+        && l.discount >= 5
+        && l.discount <= 7
+        && l.quantity < 24 {
+        t.saved += l.price * discount
+    }
+    if q == 2 {
+        let old = map.get(t.suppliers, l.suppkey) ?? (0, 0)
+        map.insert(mut t.suppliers, l.suppkey, (old.0 + net, old.1 + 1))
+    }
+}
+
+fn total_lines(t: RowTotals, q: u64) -> List[String] {
+    let mut out: List[String] = list.new()
+    if q == 0 {
+        for (key, x) in t.pricing {
+            list.push(mut out, "\(key)|\(x.0)|\(x.1)|\(x.2)|\(x.3)")
+        }
+    }
+    if q == 1 {
+        list.push(mut out, "|\(t.saved)")
+    }
+    if q == 2 {
+        for (key, x) in t.suppliers {
+            list.push(mut out, "|\(key)|\(x.0)|\(x.1)")
+        }
+    }
+    sort_lines(mut out)
+    take out
+}

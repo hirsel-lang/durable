@@ -1,0 +1,47 @@
+pkg_v1.Package(
+    name: "local/live_columns_bench",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    sources: [("main.hirsel", "main"), ("queries.hirsel", "main")],
+    dependencies: [
+        (
+            "dataframe",
+            Published(
+                package: "hirsel.ai/dataframe",
+                major: 1,
+                root: "sha256:9f14b2c0a88ba24a51285bc2ce3e7240a09cd5510bfef13d5735248d66e8f09f",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/dataframe",
+                    rev: "52927e3c600b684ce3b730c93383227977917265",
+                ),
+                authority: [Dir, Tasks, Cores],
+            ),
+        ),
+        (
+            "live_columns",
+            Path(
+                package: "hirsel.ai/live_columns",
+                major: 1,
+                path: "..",
+                authority: [Clock, Cores, Dir, Random, Tasks],
+            ),
+        ),
+        (
+            "parquet",
+            Published(
+                package: "hirsel.ai/parquet",
+                major: 3,
+                root: "sha256:d15ba3c0ab095c945efe0ad8c636bd12a9974ddb4d0adb8ce381077f0ea15b1f",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/parquet",
+                    rev: "b2f397c38817d3f112e25e7466d0874906787445",
+                ),
+                authority: [Tasks],
+            ),
+        ),
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("store", Toolchain(package: "store", major: 1, authority: [])),
+    ],
+    program: Some(Program(grants: Some([Args, Clock, Cores(5), Dir("."), Random, Stdout, Tasks]))),
+    build: Some(Build(root_limit: Some(51539607552))),
+)

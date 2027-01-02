@@ -1,0 +1,147 @@
+/// Encoded keys in ascending order, end to end. Key i is `raw[ends[i] .. ends[i + 1]]`.
+type Keys {
+    ends: List[u64],
+    raw: Bytes,
+}
+
+fn no_keys() -> Keys {
+    Keys(ends: [0u64], raw: list.new())
+}
+
+fn keys_len(k: Keys) -> u64 noalloc {
+    list.len(k.ends) - 1
+}
+
+fn key_at(k: Keys, i: u64) -> View[Bytes] in k {
+    list.slice(k.raw, k.ends[i], k.ends[i + 1])
+}
+
+fn push_key(mut k: Keys, key: Bytes) {
+    list.append(mut k.raw, key)
+    list.push(mut k.ends, list.len(k.raw))
+}
+
+fn shared_prefix(a: Bytes, b: Bytes) -> u64 noalloc {
+    let n = order.min(list.len(a), list.len(b))
+    let mut i = 0u64
+    while i < n && a[i] == b[i] {
+        i += 1
+    }
+    i
+}
+
+const UNEVEN: u32 = 0xffffffff
+
+/// Keys `lo .. hi` as: count u32, prefix length u32, suffix width u32, the prefix all of them
+/// share, then the suffixes. Suffixes of unequal length have width UNEVEN and count + 1 u32
+/// offsets in front.
+fn pack_keys(k: Keys, lo: u64, hi: u64) -> Bytes {
+    let n = hi - lo
+    let first = key_at(k, lo)
+    let prefix = shared_prefix(first, key_at(k, hi - 1))
+    let width = list.len(first) - prefix
+    let mut even = true
+    for i in lo .. hi {
+        even = even && k.ends[i + 1] - k.ends[i] == prefix + width
+    }
+    let mut out: Bytes = list.with_capacity(12 + prefix + n * (width + 4))
+    let word = fn(x: u64) -> u32 {
+        int.narrow(x)
+    }
+    list.put_word_le(mut out, word(n))
+    list.put_word_le(mut out, word(prefix))
+    list.put_word_le(
+        mut out,
+        if even {
+            word(width)
+        } else {
+            UNEVEN
+        },
+    )
+    list.append(mut out, list.slice(first, 0, prefix))
+    if !even {
+        let mut at = 0u64
+        list.put_word_le(mut out, word(at))
+        for i in lo .. hi {
+            at += k.ends[i + 1] - k.ends[i] - prefix
+            list.put_word_le(mut out, word(at))
+        }
+    }
+    for i in lo .. hi {
+        list.append(mut out, list.slice(k.raw, k.ends[i] + prefix, k.ends[i + 1]))
+    }
+    take out
+}
+
+/// Where the parts of packed keys lie.
+type Packed: plain {
+    count: u64,
+    prefix: u64,
+    width: u64,
+    even: bool,
+    body: u64,
+}
+
+fn packed_shape(raw: Bytes) -> Packed noalloc {
+    let word = list.word_le::[u32](raw, 8)
+    let count: u64 = int.widen(list.word_le::[u32](raw, 0))
+    let prefix: u64 = int.widen(list.word_le::[u32](raw, 4))
+    Packed(
+        count,
+        prefix,
+        width: int.widen(word),
+        even: word != UNEVEN,
+        body: 12
+            + prefix
+            + if word == UNEVEN {
+                (count + 1) * 4
+            } else {
+                0
+            },
+    )
+}
+
+fn suffix_at(raw: Bytes, p: Packed, i: u64) -> View[Bytes] in raw {
+    if p.even {
+        return list.slice(raw, p.body + i * p.width, p.body + (i + 1) * p.width)
+    }
+    let ends = 12 + p.prefix
+    let lo: u64 = int.widen(list.word_le::[u32](raw, ends + i * 4))
+    let hi: u64 = int.widen(list.word_le::[u32](raw, ends + i * 4 + 4))
+    list.slice(raw, p.body + lo, p.body + hi)
+}
+
+/// The position of the first packed key that is not below `key`, which must lie between the
+/// first and the last of them and so has their prefix.
+fn seek_packed(raw: Bytes, p: Packed, key: Bytes) -> u64 {
+    let suffix = list.slice(key, p.prefix, list.len(key))
+    let mut lo = 0u64
+    let mut hi = p.count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if list.compare_bytes(suffix_at(raw, p, mid), suffix) == Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn append_keys(mut k: Keys, raw: Bytes) {
+    let p = packed_shape(raw)
+    let prefix = list.slice(raw, 12, 12 + p.prefix)
+    list.reserve(mut k.ends, p.count)
+    list.reserve(mut k.raw, list.len(raw) - p.body + p.count * p.prefix)
+    for i in 0u64 .. p.count {
+        list.append(mut k.raw, prefix)
+        list.append(mut k.raw, suffix_at(raw, p, i))
+        list.push(mut k.ends, list.len(k.raw))
+    }
+}
+
+fn successor(key: Bytes) -> Bytes {
+    let mut out: Bytes = clone(key)
+    list.push(mut out, 0u8)
+    take out
+}

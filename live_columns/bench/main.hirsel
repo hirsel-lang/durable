@@ -1,0 +1,652 @@
+type Lines = store.Table[(i64, i32), Line]
+
+type LineColumns = live_columns.LiveColumns[(i64, i32), Line, LineRow]
+
+type Bench {
+    db: store.Db,
+    lines: Lines,
+    columns: Option[LineColumns],
+    clock: Clock,
+    tasks: Tasks,
+    root: Dir,
+    out: Stdout,
+    parquet: String,
+    workers: u64,
+    limits: store.Limits,
+    worst: u64,
+    kinds: Map[String, (u64, u64, u64)],
+}
+
+const REPEATS: u64 = 5
+
+const WORKER_BYTES: u64 = 2147483648
+
+fn say(b: Bench, text: String) {
+    result.unwrap(stdout.write(b.out, "\(text)\n"))
+}
+
+fn ms(ns: u64) -> String {
+    "\(ns / 1000000).\(ns / 100000 % 10) ms"
+}
+
+fn say_kinds(mut b: Bench) {
+    for (kind, (count, took, wrote)) in b.kinds {
+        say(b, "  \(kind) | \(count) steps | \(ms(took)) | journal \(wrote / 1024) KiB")
+    }
+    b.kinds = map.new()
+}
+
+/// Runs Store's background work until there is none, and returns the time it took.
+fn settle(mut b: Bench) -> u64 {
+    let start = host.mono_ns(b.clock)
+    loop {
+        let held = store.accounts(b.db).journal
+        let at = host.mono_ns(b.clock)
+        let debt = result.unwrap(store.tend(mut b.db, b.limits))
+        let took = host.mono_ns(b.clock) - at
+        b.worst = order.max(b.worst, took)
+        let kind = match debt.did {
+            Cut(_) => "checkpoint",
+            Removed(_) => "removal",
+            Idle => "idle",
+            Projected(_, step) => match step {
+                Folded(_) | Paged(_) => "fold",
+                Published(_) => "build",
+                Merging | Merged(_) => "merge",
+                Dropped(_) => "drop",
+                Reloaded | Idle => "idle",
+            },
+        }
+        let old = map.get(b.kinds, kind) ?? (0, 0, 0)
+        let wrote = int.saturating_sub(store.accounts(b.db).journal, held)
+        map.insert(mut b.kinds, take kind, (old.0 + 1, old.1 + took, old.2 + wrote))
+        if store.idle(debt) {
+            return host.mono_ns(b.clock) - start
+        }
+    }
+}
+
+type Change: codec = Put((i64, i32), Line) | Drop((i64, i32))
+
+fn commit(mut b: Bench, take changes: List[Change]) {
+    let ran = result
+        .unwrap(store.run(
+        mut b.db,
+        None,
+        (store.copy_env(b.lines), take changes),
+        fn(mut tx, env) -> Result[(), store.Error] {
+            for change in env.1 {
+                match change {
+                    Put(key, line) => store.put(mut tx, env.0, key, clone(line))?,
+                    Drop(key) => {
+                        let _ = store.delete(mut tx, env.0, key)?
+                    },
+                }
+            }
+            Ok(())
+        },
+    ))
+    let Committed(done) = ran else {
+        fail("a batch did not commit")
+    }
+    result.unwrap(store.durable(mut b.db, done.ticket))
+}
+
+fn number(f: dataframe.Frame, name: String) -> List[i64] {
+    let c = result.unwrap(dataframe.frame_column(f, name))
+    let mut out: List[i64] = list.with_capacity(dataframe.col_len(c))
+    for r in 0u64 .. dataframe.col_len(c) {
+        list.push(
+            mut out,
+            match dataframe.col_cell(c, r) {
+                Signed(x) => x,
+                Unsigned(x) => int.narrow(x),
+                Chars(_) | Octets(_) | Missing | Flag(_) | Real(_) => fail("not a number"),
+            },
+        )
+    }
+    take out
+}
+
+fn words(f: dataframe.Frame, name: String) -> List[String] {
+    let c = result.unwrap(dataframe.frame_column(f, name))
+    let mut out: List[String] = list.with_capacity(dataframe.col_len(c))
+    for r in 0u64 .. dataframe.col_len(c) {
+        list.push(
+            mut out,
+            match dataframe.col_cell(c, r) {
+                Chars(x) => x,
+                Signed(_)
+                    | Unsigned(_)
+                    | Octets(_)
+                    | Missing
+                    | Flag(_)
+                    | Real(_) => fail("no text"),
+            },
+        )
+    }
+    take out
+}
+
+/// Puts a batch of the file's rows into the table.
+fn put_batch(mut b: Bench, f: dataframe.Frame, mut keys: List[(i64, i32)]) {
+    let (orderkey, linenumber) = (number(f, "orderkey"), number(f, "linenumber"))
+    let (partkey, suppkey) = (number(f, "partkey"), number(f, "suppkey"))
+    let (quantity, price) = (number(f, "quantity"), number(f, "price"))
+    let (discount, tax) = (number(f, "discount"), number(f, "tax"))
+    let (returnflag, linestatus) = (words(f, "returnflag"), words(f, "linestatus"))
+    let (shipdate, shipmode) = (number(f, "shipdate"), words(f, "shipmode"))
+    let comment = words(f, "comment")
+    let n = list.len(orderkey)
+    let mut at = 0u64
+    while at < n {
+        let end = order.min(n, at + 20000)
+        let mut changes: List[Change] = list.with_capacity(end - at)
+        for i in at .. end {
+            let key: (i64, i32) = (orderkey[i], int.narrow(linenumber[i]))
+            list.push(mut keys, key)
+            list.push(
+                mut changes,
+                Put(
+                    key,
+                    Line(
+                        partkey: partkey[i],
+                        suppkey: suppkey[i],
+                        quantity: int.narrow(quantity[i]),
+                        price: price[i],
+                        discount: int.narrow(discount[i]),
+                        tax: int.narrow(tax[i]),
+                        returnflag: clone(returnflag[i]),
+                        linestatus: clone(linestatus[i]),
+                        shipdate: int.narrow(shipdate[i]),
+                        shipmode: clone(shipmode[i]),
+                        comment: clone(comment[i]),
+                    ),
+                ),
+            )
+        }
+        commit(mut b, take changes)
+        at = end
+    }
+}
+
+fn in_scan(e: dataframe.Fault) -> parquet.Fault {
+    Shape(std.show.text(e))
+}
+
+/// The query's groups over the Parquet file, with its filter pushed into the scan.
+fn parquet_groups(b: Bench, q: u64, workers: u64) -> List[dataframe.GroupPartial] {
+    let mut parts: List[dataframe.GroupPartial] = list.new()
+    each_file_group(
+        b,
+        query_columns(q),
+        query_filter(q),
+        workers,
+        q,
+        scoped fn(take part: dataframe.GroupPartial) {
+            list.push(mut parts, take part)
+        },
+    )
+    take parts
+}
+
+type FileScan: cross {
+    root: Dir,
+    path: String,
+    query: u64,
+}
+
+fn open_file(s: FileScan, _i: u64) -> Result[(HostFile, u64), parquet.Fault] {
+    let mut file = std.file.open(s.root, s.path, Read) ?=> |_| Truncated
+    let size = (std.file.stat(mut file) ?=> |_| Truncated).size
+    Ok((take file, size))
+}
+
+fn load_range(
+    mut file: HostFile,
+    offset: u64,
+    length: u64,
+    mut out: Bytes,
+) -> Result[(), parquet.Fault] {
+    let mut got = 0u64
+    while got < length {
+        let n = std.file.read_at(mut file, offset + got, mut out) ?=> |_| Truncated
+        if n == 0 {
+            return Error(Truncated)
+        }
+        got += n
+    }
+    Ok(())
+}
+
+fn fold_file(
+    mut rows: parquet.GroupReader[HostFile],
+    mut s: FileScan,
+) -> Result[Option[dataframe.GroupPartial], parquet.Fault] {
+    let mut fold: Option[dataframe.GroupFold] = None
+    let q = s.query
+    parquet.each_rows(
+        mut rows,
+        scoped fn(g: parquet.ColumnGroup) -> Result[(), parquet.Fault] {
+            let f = dataframe.from_parquet_group(g) ?=> |e| in_scan(e)
+            let part = query_part(f, q, true) ?=> |e| in_scan(e)
+            fold = Some(
+                match fold {
+                    None => dataframe.group_fold(part) ?=> |e| in_scan(e),
+                    Some(held) => dataframe.push_groups(held, part) ?=> |e| in_scan(e),
+                },
+            )
+            Ok(())
+        },
+    )?
+    let Some(done) = fold else {
+        return Ok(None)
+    }
+    Ok(Some(dataframe.folded_groups(done) ?=> |e| in_scan(e)))
+}
+
+fn wide_limits() -> parquet.Limits {
+    let mut l = parquet.limits()
+    l.file_bytes = 1u64 << 38
+    l.footer_bytes = 1u64 << 27
+    l.work_bytes = 1u64 << 33
+    l.group_bytes = 1u64 << 31
+    l.output_bytes = 1u64 << 31
+    take l
+}
+
+fn each_file_group(
+    b: Bench,
+    take columns: List[String],
+    take filter: Option[parquet.Pred],
+    workers: u64,
+    q: u64,
+    keep: scoped fn(take dataframe.GroupPartial),
+) {
+    let done = parquet.scan_files_parallel(
+        b.tasks,
+        workers,
+        1,
+        parquet.Query(columns: Some(take columns), groups: None, filter: take filter),
+        wide_limits(),
+        scoped fn() -> FileScan {
+            FileScan(root: clone(b.root), path: clone(b.parquet), query: q)
+        },
+        open_file,
+        load_range,
+        fold_file,
+        scoped fn(
+            _place: parquet.ScanPlace,
+            take part: Option[dataframe.GroupPartial],
+        ) -> Result[(), parquet.Fault] {
+            if let Some(take groups) = part {
+                keep(take groups)
+            }
+            Ok(())
+        },
+    )
+    if let Error(e) = done {
+        fail("the Parquet scan failed: \(std.show.text(e))")
+    }
+}
+
+fn looked[R](take r: Result[store.Looked[R], store.Error]) -> R {
+    let Ok(Seen(store.Seen(value: take x, ..))) = take r else {
+        fail("a look did not finish")
+    }
+    take x
+}
+
+fn groups_of(f: dataframe.Frame, q: u64) -> dataframe.GroupPartial {
+    result.unwrap(query_part(f, q, false))
+}
+
+/// The query's groups over the column copy, decoded and grouped on the store's core.
+fn copy_groups(b: Bench, q: u64) -> List[dataframe.GroupPartial] {
+    let Some(columns) = view b.columns else {
+        return []
+    }
+    let reader = result.unwrap(store.reader(b.db))
+    let snap = store.snapshot(b.db)
+    let env = (store.copy_env(columns), q)
+    let parts = looked(store.look(
+        reader,
+        snap,
+        None,
+        env,
+        fn(tx, env) -> Result[List[dataframe.GroupPartial], store.Error] {
+            let names = query_columns(env.1)
+            let Some(p) = live_columns.plan(tx, env.0)? else {
+                fail("the copy is not built")
+            }
+            let fresh = result.unwrap(live_columns.fresh_rows(p, names))
+            let mut out: List[dataframe.GroupPartial] = [groups_of(fresh, env.1)]
+            for i in 0u64 .. live_columns.part_count(p) {
+                let f = live_columns.part_frame(tx, env.0, p, i, names)?
+                list.push(mut out, groups_of(f, env.1))
+            }
+            Ok(take out)
+        },
+    ))
+    result.unwrap(take parts)
+}
+
+fn decode_groups(take stored: List[live_columns.Stored], q: u64) -> List[dataframe.GroupPartial] {
+    let mut out: List[dataframe.GroupPartial] = list.new()
+    for s in stored {
+        list.push(mut out, groups_of(result.unwrap(live_columns.stored_frame(s)), q))
+    }
+    take out
+}
+
+/// The same with the store's core only copying stored bytes out, and workers doing the rest.
+fn parallel_copy_groups(b: Bench, cores: Cores, q: u64) -> List[dataframe.GroupPartial] {
+    let Some(columns) = view b.columns else {
+        return []
+    }
+    let reader = result.unwrap(store.reader(b.db))
+    let snap = store.snapshot(b.db)
+    let names = query_columns(q)
+    let mut out: List[dataframe.GroupPartial] = list.new()
+    let mut running: List[Task[List[dataframe.GroupPartial]]] = list.new()
+    let p = looked(store.look_scoped(
+        reader,
+        snap,
+        None,
+        scoped fn(tx: store.Tx) -> live_columns.Plan {
+            let Some(p) = result.unwrap(live_columns.plan(tx, columns)) else {
+                fail("the copy is not built")
+            }
+            p
+        },
+    ))
+    list.push(mut out, groups_of(result.unwrap(live_columns.fresh_rows(p, names)), q))
+    let n = live_columns.part_count(p)
+    for w in 0u64 .. b.workers {
+        let (from, to) = (n * w / b.workers, n * (w + 1) / b.workers)
+        let mine = looked(store.look_scoped(
+            reader,
+            snap,
+            None,
+            scoped fn(tx: store.Tx) -> List[live_columns.Stored] {
+                let mut mine: List[live_columns.Stored] = list.new()
+                for i in from .. to {
+                    list.push(mut mine, result.unwrap(live_columns.load(tx, columns, p, i, names)))
+                }
+                take mine
+            },
+        ))
+        match task.try_spawn_unit_on(
+            b.tasks,
+            cores,
+            bytes WORKER_BYTES,
+            take mine,
+            q,
+            decode_groups,
+        ) {
+            Ok(take handle) => list.push(mut running, take handle),
+            Error(_) => fail("no room for a worker"),
+        }
+    }
+    for take handle in take running {
+        for take part in result.unwrap(task.join(take handle)) {
+            list.push(mut out, take part)
+        }
+    }
+    take out
+}
+
+fn finished(b: Bench, parts: List[dataframe.GroupPartial], workers: u64) -> dataframe.Frame {
+    let all = fn(take f: dataframe.Frame) -> Result[dataframe.Frame, dataframe.Fault] {
+        Ok(take f)
+    }
+    let Ok(take f) = dataframe.finish_partials(b.tasks, parts, all, workers, WORKER_BYTES) else {
+        fail("the groups did not merge")
+    }
+    take f
+}
+
+fn row_answer(b: Bench, q: u64) -> List[String] {
+    let reader = result.unwrap(store.reader(b.db))
+    let mut totals = no_totals()
+    let visited = store.visit_scan(
+        reader,
+        store.snapshot(b.db),
+        b.lines,
+        Unbounded,
+        Unbounded,
+        scoped fn(row: store.RowView[(i64, i32), Line]) -> Result[store.Visit, store.Error] {
+            add_line(mut totals, q, store.row_decode(row)?)
+            Ok(Continue)
+        },
+    )
+    result.unwrap(result.unwrap(take visited))
+    total_lines(totals, q)
+}
+
+/// Times each query over the rows, the copy and, while it holds the same rows, the file.
+fn measure(b: Bench, cores: Cores, phase: String, with_file: bool) {
+    if option.is_none(b.columns) {
+        return
+    }
+    for q in 0u64 .. QUERIES {
+        let start = host.mono_ns(b.clock)
+        let expected = row_answer(b, q)
+        let mut line = "\(phase) | \(query_name(q)) | rows \(ms(host.mono_ns(b.clock) - start))"
+        for mode in 0u64 .. 4 {
+            if (mode >= 2 && !with_file) || (mode % 2 == 1 && b.workers < 2) {
+                continue
+            }
+            let mut best = int.U64_MAX
+            for _ in 0u64 .. REPEATS {
+                let at = host.mono_ns(b.clock)
+                let workers = if mode % 2 == 1 {
+                    b.workers
+                } else {
+                    1
+                }
+                let parts = match mode {
+                    0 => copy_groups(b, q),
+                    1 => parallel_copy_groups(b, cores, q),
+                    _ => parquet_groups(b, q, workers),
+                }
+                let answer = finished(b, parts, workers)
+                best = order.min(best, host.mono_ns(b.clock) - at)
+                if frame_lines(answer) != expected {
+                    fail("\(phase), \(query_name(q)), way \(mode): another answer")
+                }
+            }
+            let name = match mode {
+                0 => "copy",
+                1 => "copy on \(b.workers)",
+                2 => "parquet",
+                _ => "parquet on \(b.workers)",
+            }
+            line = "\(line) | \(name) \(ms(best))"
+        }
+        say(b, line)
+    }
+}
+
+fn next(mut seed: u64) -> u64 {
+    seed = int.wrapping_add(int.wrapping_mul(seed, 6364136223846793005), 1442695040888963407)
+    seed >> 29
+}
+
+/// 7 updates of any row, 2 new rows and 1 delete in every 10.
+fn changes(b: Bench, mut keys: List[(i64, i32)], mut seed: u64, n: u64) -> List[Change] {
+    let mut picked: List[((i64, i32), u64)] = list.new()
+    for i in 0u64 .. n {
+        let mut kind = i % 10
+        let at = next(mut seed) % list.len(keys)
+        if kind >= 8 {
+            let last = keys[list.len(keys) - 1]
+            list.push(mut keys, (last.0 + 1, 1i32))
+            list.push(mut picked, ((last.0 + 1, 1i32), at))
+        } else {
+            list.push(
+                mut picked,
+                (
+                    keys[at],
+                    if kind == 7 {
+                        int.U64_MAX
+                    } else {
+                        at
+                    },
+                ),
+            )
+        }
+    }
+    let salt = next(mut seed)
+    let reader = result.unwrap(store.reader(b.db))
+    let snap = store.snapshot(b.db)
+    looked(store.look(
+        reader,
+        snap,
+        None,
+        (store.copy_env(b.lines), take picked, salt),
+        fn(tx, env) -> List[Change] {
+            let mut out: List[Change] = list.new()
+            let mut n = env.2
+            for (key, at) in env.1 {
+                n += 1
+                if at == int.U64_MAX {
+                    list.push(mut out, Drop(key))
+                    continue
+                }
+                let mut line = result.unwrap(store.fetch(tx, env.0, key))
+                    ?? Line(
+                        partkey: int.narrow(n % 200000),
+                        suppkey: int.narrow(n % 10000),
+                        quantity: 1,
+                        price: 0,
+                        discount: 0,
+                        tax: 0,
+                        returnflag: "N",
+                        linestatus: "O",
+                        shipdate: int.narrow(8035 + n % 2500),
+                        shipmode: "RAIL",
+                        comment: "a new line \(n % 1000)",
+                    )
+                line.quantity = int.narrow(1 + n % 50)
+                line.price = int.narrow(90000 + n * 7919 % 9000000)
+                line.discount = int.narrow(n % 11)
+                list.push(mut out, Put(key, take line))
+            }
+            take out
+        },
+    ))
+}
+
+fn argument(argv: Args, at: u64) -> u64 {
+    let Some(text) = args.get(argv, at) else {
+        fail(
+            "expected PARQUET STORE_DIR WORKERS PAGE_ROWS PAGE_BYTES ROUNDS ROUND_CHANGES COPY TAIL",
+        )
+    }
+    let Ok(n) = int.parse::[u64](text) else {
+        fail("\(text) is not a number")
+    }
+    n
+}
+
+pub fn main(
+    argv: Args,
+    clock: Clock,
+    cores: Cores,
+    root: Dir,
+    random: Random,
+    out: Stdout,
+    tasks: Tasks,
+) -> Result[(), String] {
+    let (Some(path), Some(dir)) = (args.get(argv, 0), args.get(argv, 1)) else {
+        fail(
+            "expected PARQUET STORE_DIR WORKERS PAGE_ROWS PAGE_BYTES ROUNDS ROUND_CHANGES COPY TAIL",
+        )
+    }
+    result.unwrap(std.dir.create_dir(root, dir))
+    let mut sizes = store.default_settings()
+    sizes.resident_limit = Some(34359738368)
+    let need = store.directory_writer_need(clone(sizes))
+    let opening = store.writer_opening(Directory, need, sizes)
+    let mut db = result
+        .unwrap(store.open(tasks, result.unwrap(host.open_dir(root, dir)), clock, random, opening))
+    let mut d = result.unwrap(store.declare_migrate(mut db))
+    let made: std.codec.Codec[Line] = std.codec.of()
+    let decl = result
+        .unwrap(store.declare_table_with(mut d, "lineitem", std.codec.key_of::[(i64, i32)](), made))
+    let lines = result.unwrap(store.finish(mut d, take decl))
+    let mut columns: Option[LineColumns] = None
+    if argument(argv, 7) == 1 {
+        columns = Some(result
+            .unwrap(live_columns.declare(
+            mut d,
+            lines,
+            "lineitem_columns",
+            code.describe(line_row),
+            store.Cadence(tail: argument(argv, 8), ratio: 1, generations: 16),
+            1u64 << 36,
+        )))
+    }
+    let sealed = result.unwrap(store.seal(mut db, take d))
+    result.unwrap(store.durable(mut db, sealed))
+    let mut b = Bench(
+        db: take db,
+        lines,
+        columns: take columns,
+        clock: clone(clock),
+        tasks: clone(tasks),
+        root: clone(root),
+        out: clone(out),
+        parquet: clone(path),
+        workers: argument(argv, 2),
+        limits: store.Limits(
+            rows: argument(argv, 3),
+            byte_limit: argument(argv, 4),
+            postings: 4096,
+        ),
+        worst: 0,
+        kinds: map.new(),
+    )
+    let mut keys: List[(i64, i32)] = list.new()
+    let start = host.mono_ns(clock)
+    {
+        let mut file = result.unwrap(std.file.open(root, path, Read))
+        let all = result.unwrap(dataframe.read_parquet(mut file, None, None))
+        put_batch(mut b, all, mut keys)
+    }
+    say(b, "load | \(list.len(keys)) rows | \(ms(host.mono_ns(clock) - start))")
+    let logical = store.accounts(b.db).logical
+    let built = settle(mut b)
+    let copied = store.accounts(b.db).logical - logical
+    say(b, "build | \(ms(built)) | longest step \(ms(b.worst))")
+    say(b, "size | rows \(logical / 1048576) MiB | copy \(copied / 1048576) MiB")
+    measure(b, cores, "built", true)
+    say_kinds(mut b)
+    let (rounds, each) = (argument(argv, 5), argument(argv, 6))
+    let mut seed = 20270102u64
+    let (mut committing, mut folding, mut wrote) = (0u64, 0u64, 0u64)
+    b.worst = 0
+    for _ in 0u64 .. rounds {
+        let batch = changes(b, mut keys, mut seed, each)
+        let held = store.accounts(b.db).journal
+        let at = host.mono_ns(clock)
+        commit(mut b, take batch)
+        committing += host.mono_ns(clock) - at
+        wrote += store.accounts(b.db).journal - held
+        folding += settle(mut b)
+    }
+    say(
+        b, "changes | \(rounds) x \(each) | commits \(ms(committing)) | journal \(wrote / 1024) KiB | upkeep \(ms(folding)) | longest step \(ms(b.worst))",
+    )
+    say_kinds(mut b)
+    measure(b, cores, "changed", false)
+    for _ in 0u64 .. 10 {
+        let batch = changes(b, mut keys, mut seed, each)
+        commit(mut b, take batch)
+    }
+    measure(b, cores, "behind by \(each * 10)", false)
+    let Bench(db: take last, ..) = take b
+    result.unwrap(store.close(take last))
+    Ok(())
+}
