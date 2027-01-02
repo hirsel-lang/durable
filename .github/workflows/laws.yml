@@ -162,6 +162,10 @@ jobs:
         hirsel fetch log_parquet --locked
         hirsel check log_parquet --frozen
         hirsel test log_parquet --frozen
+        hirsel fmt --check live_columns
+        hirsel fetch live_columns --locked
+        hirsel check live_columns --frozen
+        hirsel test live_columns --frozen
         hirsel pack effect --frozen -o effect.hpkg
         hirsel pack inbox --frozen -o inbox.hpkg
         hirsel pack auth --frozen -o auth.hpkg
