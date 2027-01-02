@@ -31,8 +31,8 @@ pkg_v1.Lock(
         ("hirsel.ai/parquet@3", LockRow(
             kind: Published(
                 version: "3.0.0",
-                root: "sha256:9dd620ae3019c9330eb7b6b238a531f171893e1917c87b11157375470cd4b2b7",
-                source: Git(url: "https://github.com/hirsel-lang/parquet", rev: "b39338294d79641e2cc553dcddd9afcfaf174125"),
+                root: "sha256:b41863494bcdca2ed7717fa34f213e252f994f75cc04345657289fd1476c89e1",
+                source: Git(url: "https://github.com/hirsel-lang/parquet", rev: "6af945b54a137b1ea489cb63671368bf8cc5debd"),
             ),
             edges: ["hirsel.ai/bitpack@1", "hirsel.ai/snappy@1", "std@1"],
         )),
