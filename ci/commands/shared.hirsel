@@ -64,9 +64,7 @@ pub fn start_place[G: send, H: shareable + inert + send, S: send, A: shareable +
         Ok(n) => n,
         Error(problem) => fail(runner.start_text(problem)),
     }
-    let run: fn(
-        take Hosted[G, H, S, A],
-    ) -> Result[runner.Ended, runner.StartError] = host_place
+    let run: fn(take Hosted[G, H, S, A]) -> Result[runner.Ended, runner.StartError] = host_place
     let head = task.spawn(
         tasks,
         bytes need,

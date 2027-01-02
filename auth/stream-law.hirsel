@@ -165,7 +165,7 @@ fn revoke_open_response(
         fail("commit revoke")
     }
     list.clear(mut body)
-    if let Ok(0) = std.http_client.read(mut client, mut body) {} else {
+    if let Error(PrematureEof) = std.http_client.read(mut client, mut body) {} else {
         fail("open stream did not end after revoke")
     }
     std.http_client.close(take client)

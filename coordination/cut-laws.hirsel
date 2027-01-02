@@ -202,6 +202,14 @@ fn multicut_power_loss(c: Clock, r: Random, tasks: Tasks) -> Result[(), store.Er
     Ok(())
 }
 
+fn wave_owner_id(
+    mut _db: store.Db,
+    at: places.ForkAt,
+    mode: places.CutMode,
+) -> Result[places.CutId, places.ForkRefused] {
+    wave_id(b"owner", at, mode)
+}
+
 fn wave_id(
     key: Bytes,
     at: places.ForkAt,
@@ -316,9 +324,7 @@ fn multicut_conservation(c: Clock, r: Random) -> Result[(), store.Error] {
             runner.cut_group_config(b"owner"),
             roster,
             5000,
-            scoped fn(
-                op: runner.CutMemberOp,
-            ) -> Result[runner.CutSlotAnswer, places.CallError] {
+            scoped fn(op: runner.CutMemberOp) -> Result[runner.CutSlotAnswer, places.CallError] {
                 let CutMemberCall(key, req, _) = view op else {
                     fail("unexpected abandonment")
                 }
@@ -356,10 +362,7 @@ fn multicut_conservation(c: Clock, r: Random) -> Result[(), store.Error] {
                     b"ledger",
                     Marker(take marker),
                     no_marker,
-                    scoped fn(
-                        mut _db: store.Db,
-                        _msg: cut.Message,
-                    ) -> Result[(), store.Error] {
+                    scoped fn(mut _db: store.Db, _msg: cut.Message) -> Result[(), store.Error] {
                         fail("marker reached business logic")
                     },
                 )? else {
@@ -388,6 +391,7 @@ fn multicut_conservation(c: Clock, r: Random) -> Result[(), store.Error] {
                 let _ = cut_apply(mut ledger, h, after)
                 Ok(SlotLeaf(take shard))
             },
+            wave_owner_id,
             wave_id,
         ))
         assert(runner.active_cut_counter(multi.epoch) == wave)

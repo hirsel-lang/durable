@@ -605,6 +605,9 @@ pub fn verify_access_jwt(
             return Error(Rejected)
         },
         StringClaim(name) => {
+            if list.len(jwt.claims.aud) != 0 {
+                return Error(Rejected)
+            }
             let fields = auth.json_members(jwt.claims.json)?
             if name == "" || required_text(fields, name)? != c.spec.client_id {
                 return Error(Rejected)

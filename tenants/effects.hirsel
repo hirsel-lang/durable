@@ -209,14 +209,14 @@ fn send(grant: Grant, step: Bytes, take request: Request) -> Result[Answer, ()] 
     }
     let call = intent(generation, step, 0u8)
     match job.call {
-        Ensure(_, seed, room, observed) => {
+        Ensure(_, seed, _room, observed) => {
             if let Some(expected) = observed {
                 let retire = intent(generation, step, 1u8)
                 if let Error(why) = places.remove(class, job.key, expected, retire) {
                     return Ok(Refused(clone(why)))
                 }
             }
-            match places.ensure(class, job.key, seed, room, None, call) {
+            match places.ensure(class, job.key, seed, None, call) {
                 Ok(Created(reach)) => Ok(Reached(clone(reach))),
                 Ok(Exists(reach)) => Ok(Reached(clone(reach))),
                 Error(why) => Ok(Refused(clone(why))),

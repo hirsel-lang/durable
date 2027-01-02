@@ -1,6 +1,6 @@
 //! Class-level adversarial HTTP, idempotency, revocation, quota, and reopen fuzz laws for `inbox`.
 
-type FuzzMsg: codec {
+type FuzzMsg: codec + readable + buildable {
     seq: u64,
     value: u64,
     revoke_bob: bool

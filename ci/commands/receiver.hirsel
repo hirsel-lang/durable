@@ -340,7 +340,12 @@ fn start_receiver(
 }
 
 fn verifier(c: Clock, authority: u8) -> runner.jwtbind.PublicVerifier {
-    let issuer = runner.jwtbind.issuer_defaults("kit.test", "merchant", authority, std.jwt.allow(EdDsa))
+    let issuer = runner.jwtbind.issuer_defaults(
+        "kit.test",
+        "merchant",
+        authority,
+        std.jwt.allow(EdDsa),
+    )
     result.unwrap(runner.jwtbind.static_verifier(take issuer, shared.PUBLIC_KEYS, c))
 }
 

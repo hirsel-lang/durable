@@ -93,10 +93,25 @@ pub type PeerEnd[S: send]: send {
 }
 
 type Talk: send {
-    head: Bytes,
-    body: Bytes,
+    wire: Bytes,
     response: Option[Bytes],
     offset: u64
+}
+
+fn split_request(wire: Bytes) -> (Bytes, Bytes) {
+    let n = list.len(wire)
+    let mut i = 0u64
+    while i + 4 <= n {
+        if wire[i] == 13u8
+            && wire[i + 1] == 10u8
+            && wire[i + 2] == 13u8
+            && wire[i + 3] == 10u8 {
+            let split = i + 4
+            return (clone(list.slice(wire, 0, split)), clone(list.slice(wire, split, n)))
+        }
+        i += 1
+    }
+    (clone(wire), list.new())
 }
 
 fn http_answer(status: u64, body: Bytes) -> Bytes {
@@ -148,12 +163,7 @@ pub fn pump[S: send](
                 map.insert(
                     mut talks,
                     sockets,
-                    Talk(
-                        head: list.with_capacity(8192),
-                        body: list.with_capacity(65536),
-                        response: None,
-                        offset: 0,
-                    ),
+                    Talk(wire: list.with_capacity(73728), response: None, offset: 0),
                 )
                 Socket(sockets, addr)
             },
@@ -168,20 +178,21 @@ pub fn pump[S: send](
             },
             SendSecret(socket: id, secrets: 1, ..) => {
                 let mut talk = option.unwrap(map.remove(mut talks, id))
-                provide.payload(request, 1, mut talk.head)
+                provide.payload(request, 1, mut talk.wire)
                 map.insert(mut talks, id, take talk)
                 Done
             },
             Send(socket: id, prefix: prefix, tail: tail) => {
                 let mut talk = option.unwrap(map.remove(mut talks, id))
-                provide.payload(request, 1, mut talk.body)
-                provide.payload(request, 2, mut talk.body)
+                provide.payload(request, 1, mut talk.wire)
+                provide.payload(request, 2, mut talk.wire)
                 map.insert(mut talks, id, take talk)
                 Count(prefix + tail)
             },
             Recv(socket: id, room: room, max: limit) => {
                 let mut talk = option.unwrap(map.remove(mut talks, id))
                 if let None = talk.response {
+                    let (head, body) = split_request(talk.wire)
                     let fault: PeerFault = if line.turn < list.len(faults) {
                         clone(faults[line.turn])
                     } else {
@@ -198,8 +209,8 @@ pub fn pump[S: send](
                     }
                     let mut data: Bytes = list.new()
                     if runs {
-                        let (status, body) = answer(mut state, talk.head, talk.body, fault, notes)
-                        data = http_answer(status, body)
+                        let (status, reply_body) = answer(mut state, head, body, fault, notes)
+                        data = http_answer(status, reply_body)
                     }
                     if let Some((old_head, old_body)) = view held {
                         let _ = answer(mut state, old_head, old_body, Deliver, notes)
@@ -207,11 +218,7 @@ pub fn pump[S: send](
                     match fault {
                         LoseReply => list.clear(mut data),
                         Late => {
-                            line
-                                .late = Some((
-                                (clone(talk.head) : Bytes),
-                                (clone(talk.body) : Bytes),
-                            ))
+                            line.late = Some((take head, take body))
                         },
                         Cut(_) => {
                             list.clear(mut data)

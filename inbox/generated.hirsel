@@ -56,7 +56,7 @@ fn letter_cases() -> std.prop.Gen[LetterCase] {
     )
 }
 
-type Post: codec {
+type Post: codec + readable + buildable {
     number: u64,
     value: u64
 }

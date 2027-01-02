@@ -1,9 +1,24 @@
+fn split_peer_request(wire: Bytes) -> (Bytes, Bytes) {
+    let n = list.len(wire)
+    let mut i = 0u64
+    while i + 4 <= n {
+        if wire[i] == 13u8
+            && wire[i + 1] == 10u8
+            && wire[i + 2] == 13u8
+            && wire[i + 3] == 10u8 {
+            let split = i + 4
+            return (clone(list.slice(wire, 0, split)), clone(list.slice(wire, split, n)))
+        }
+        i += 1
+    }
+    (clone(wire), list.new())
+}
+
 // The peer sees the TLS name, public HTTP bytes and a host-scoped Secret slot.
 // It returns 503 after receiving the command, leaving its outcome ambiguous.
 fn peer(take port: Served[NetOp]) -> (Bytes, Bytes) {
     let mut service = take port
-    let mut headers: Bytes = list.with_capacity(2048)
-    let mut body: Bytes = list.with_capacity(1024)
+    let mut wire: Bytes = list.with_capacity(3072)
     while let Some(take call) = provide.next(mut service) {
         let mut c = take call
         let reply: NetReply = match provide.net_op(c) {
@@ -41,7 +56,7 @@ fn peer(take port: Served[NetOp]) -> (Bytes, Bytes) {
                 Secured(Handshake(protocol: Some(0), peer: (0, 0, 0, 0)))
             },
             SendSecret(secrets: 1, marks: 4, ..) => {
-                provide.payload(c, 1, mut headers)
+                provide.payload(c, 1, mut wire)
                 let credential = provide.secret(c, 0)
                 if let Ok(_) = secret.narrow(credential, "tls_send(other.test)") {
                     fail("unscoped place credential")
@@ -49,8 +64,8 @@ fn peer(take port: Served[NetOp]) -> (Bytes, Bytes) {
                 Done
             },
             Send(prefix, tail, ..) => {
-                provide.payload(c, 1, mut body)
-                provide.payload(c, 2, mut body)
+                provide.payload(c, 1, mut wire)
+                provide.payload(c, 2, mut wire)
                 Count(prefix + tail)
             },
             Recv(..) => {
@@ -60,7 +75,7 @@ fn peer(take port: Served[NetOp]) -> (Bytes, Bytes) {
                     b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 )
                 result.unwrap(provide.reply(mut service, take c, provide.net_reply(Count(n))))
-                return (take headers, take body)
+                return split_peer_request(wire)
             },
             Released(..) => Done,
             Listen(..)

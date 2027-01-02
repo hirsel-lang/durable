@@ -37,15 +37,15 @@ fn append_sample(
     }
     let key = (s.run, s.item)
     if let Some(at) = store.fetch(tx, h.positions, key) ?=> |_| Storage {
-        let saved = store.log_fetch(tx, h.results, at) ?=> |_| Storage
+        let saved = store.log_fetch(tx, h.results, store.LogSeq(n: at)) ?=> |_| Storage
         if saved != Some(take s) {
             return Error(ChangedResult)
         }
         return Ok(at)
     }
     let at = store.append(mut tx, h.results, s) ?=> |_| Storage
-    store.put(mut tx, h.positions, key, at) ?=> |_| Storage
-    Ok(at)
+    store.put(mut tx, h.positions, key, at.n) ?=> |_| Storage
+    Ok(at.n)
 }
 
 fn read_samples(
@@ -56,8 +56,10 @@ fn read_samples(
 ) -> Result[List[Sample], RunError] {
     let span = store.bounds(tx, h.results) ?=> |_| Storage
     let mut rows: List[Sample] = list.new()
-    for seq in span.first .. span.next {
-        let Some(take row) = store.log_fetch(tx, h.results, seq) ?=> |_| Storage else {
+    for seq in span.first.n .. span.next.n {
+        let Some(
+            take row,
+        ) = store.log_fetch(tx, h.results, store.LogSeq(n: seq)) ?=> |_| Storage else {
             return Error(Storage)
         }
         if (store.fetch(tx, h.positions, (row.run, row.item)) ?=> |_| Storage) != Some(seq)
@@ -83,7 +85,7 @@ fn run_identity(
     }
     Ok(Named(runner.BoundCaller(
         origin: None,
-        caller: store.Caller(issuer: 2, subject: take id),
+        caller: store.Caller(issuer: 3, subject: take id),
         expires_at_ms: None,
     )))
 }
@@ -146,10 +148,7 @@ fn run_client(w: faults.World, tasks: Tasks, addr: Addr, id: Bytes) -> runner.fi
     ))
 }
 
-fn run_write(
-    mut client: runner.fixture.Client,
-    take sample: Sample,
-) -> Result[u64, RunError] {
+fn run_write(mut client: runner.fixture.Client, take sample: Sample) -> Result[u64, RunError] {
     let entry = runner.fixture.transact_entry(code.describe(append_sample))
     let Returned(
         take answer,

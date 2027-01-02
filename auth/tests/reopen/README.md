@@ -16,6 +16,12 @@ following source adaptations for the toolchain.
 - Pass three arguments to std.json.push_typed (with `A: codec`) in
   effect/place.hirsel, and delete two borrowed `take`s on std.http.header in
   auth/cookie.hirsel.
+- Remove `waits` annotations, add `nowait` on transaction callbacks, name
+  exhaustively matched variants, add `readable` to `effect.place.command`,
+  pass `None` to `std.stream_watch.release_guard`, and use
+  `std.jwt.allow_many` / `DEFAULT_MAX_TOKEN` / `DEFAULT_MAX_JWKS` for
+  bootstrap-de549aea. No table name, schema, value type or expected
+  observation changes.
 
 The workflow first seeds a private Store with this archive. The second build
 uses the current packed Auth. It reads all three saved values, checks the

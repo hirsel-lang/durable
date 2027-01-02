@@ -40,12 +40,10 @@ fn a_places_narrowed_to_one_tenant_is_denied_the_keys_of_another(
     list.push(mut lead, b"ab")
     let own = places.within(p, keys.prefix(lead))
     let other = session_id(b"abc", b"s")
-    let Ok(Created(theirs)) = places.ensure(p, other, b"seed", Packed, None, asked(p, 1u8)) else {
+    let Ok(Created(theirs)) = places.ensure(p, other, b"seed", None, asked(p, 1u8)) else {
         return Error("the wide grant did not create the other tenant's child")
     }
-    let denied = if let Error(
-        Denied,
-    ) = places.ensure(own, other, b"seed", Packed, None, asked(p, 2u8)) {
+    let denied = if let Error(Denied) = places.ensure(own, other, b"seed", None, asked(p, 2u8)) {
         true
     } else {
         false
@@ -58,7 +56,7 @@ fn a_places_narrowed_to_one_tenant_is_denied_the_keys_of_another(
     }
     require(kept, "remove outside the narrowing was not Denied")?
     let mine = session_id(b"ab", b"s")
-    let made = match places.ensure(own, mine, b"seed", Packed, None, asked(p, 3u8)) {
+    let made = match places.ensure(own, mine, b"seed", None, asked(p, 3u8)) {
         Ok(Created(_)) => true,
         Ok(Created(..) | Exists(..)) | Error(..) => false
     }
@@ -98,6 +96,8 @@ fn a_fixed_class_refuses_every_open_class_operation(p: places.Places) -> Result[
                     | Invalid(..)
                     | Full(..)
                     | Busy
+                    | BuildUnavailable(..)
+                    | Waited(..)
                     | Unavailable,
             ) => false
     }
@@ -110,7 +110,7 @@ fn a_fixed_class_refuses_every_open_class_operation(p: places.Places) -> Result[
         fail("a template could not be named")
     }
     let key = session_id(b"t", b"s")
-    let Ok(Created(known)) = places.ensure(p, key, b"seed", Packed, None, asked(p, 4u8)) else {
+    let Ok(Created(known)) = places.ensure(p, key, b"seed", None, asked(p, 4u8)) else {
         return Error("the wide grant did not create the child")
     }
     let moved = match places.upgrade(
@@ -134,6 +134,7 @@ fn a_fixed_class_refuses_every_open_class_operation(p: places.Places) -> Result[
                     | Busy
                     | Unavailable
                     | Conflict
+                    | Waited(..)
                     | InDoubt,
             ) => false
     }
@@ -428,7 +429,7 @@ fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(
     let mut tag = 5u8
     for key in held_before {
         tag += 1u8
-        let Ok(Created(_)) = places.ensure(p, key, b"seed", Packed, None, asked(p, tag)) else {
+        let Ok(Created(_)) = places.ensure(p, key, b"seed", None, asked(p, tag)) else {
             fail("the class did not create a child before the round")
         }
     }
@@ -516,7 +517,7 @@ fn one_repair_round_through_the_steps_registers_exactly_the_wanted_children(
     let Some(listing) = reached else {
         fail("the class does not list the missing entry's child")
     }
-    let Ok(Exists(same)) = places.ensure(p, a, b"seed", Packed, None, asked(p, 9u8)) else {
+    let Ok(Exists(same)) = places.ensure(p, a, b"seed", None, asked(p, 9u8)) else {
         fail("the worker changed the application seed")
     }
     if same.place != listing.place {
@@ -758,6 +759,7 @@ fn unsettled(why: places.MoveRefused) -> bool {
             | Busy
             | Unavailable
             | Conflict
+            | Waited(..)
             | InDoubt => false,
     }
 }

@@ -43,7 +43,10 @@ fn authorized(caller: runner.Caller, op: delivery.Operation) -> bool {
     }
 }
 
-fn claim(g: runner.jwtbind.PublicGrant, request: runner.ClaimRequest) -> Result[runner.Claimed, ()] {
+fn claim(
+    g: runner.jwtbind.PublicGrant,
+    request: runner.ClaimRequest,
+) -> Result[runner.Claimed, ()] {
     delivery.claim(g, request, 262144, authorized)
 }
 
@@ -213,7 +216,7 @@ fn endpoint(op: String, path: String, retention_ms: u64, keys_max: u64) -> deliv
 type ReceiverPlace = StaticFn[
     fn(
         mut runner.Registry[runner.jwtbind.PublicGrant, ReceiverTables],
-    ) -> Result[(), runner.RegisterError],
+    ) -> Result[(), runner.RegisterError] nowait,
 ]
 
 fn receiver_register(
@@ -243,7 +246,11 @@ fn receiver_routes(
     )
 }
 
-fn mint[H](seed: runner.jwtbind.PublicGrant, _h: H, _in: ()) -> Result[runner.jwtbind.PublicGrant, Capacity] {
+fn mint[H](
+    seed: runner.jwtbind.PublicGrant,
+    _h: H,
+    _in: (),
+) -> Result[runner.jwtbind.PublicGrant, Capacity] {
     Ok(runner.jwtbind.share_public(seed))
 }
 
@@ -342,7 +349,11 @@ fn receiver_config[H: shareable + inert + send](
         random: r,
         telemetry: trace_sink,
         stop: runner.Stop(lag_ms: 1u64, grace_ms: 2000u64),
-        wire: Some(runner.wire(code.describe(runner.jwtbind.bind_public), 524288, runner.DEFAULT_STEPS)),
+        wire: Some(runner.wire(
+            code.describe(runner.jwtbind.bind_public),
+            524288,
+            runner.DEFAULT_STEPS,
+        )),
         grants: Some(take grants),
         triggers: None,
         idle: None,

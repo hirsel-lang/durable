@@ -111,6 +111,7 @@ fn holds(s: Secret[Bytes], name: String, server_final: String, tasks: Tasks) -> 
         string.as_bytes(SCRAM_SERVER),
         empty,
         empty,
+        secret.scram_defaults(),
         Never,
     ) {
         Ok(take c) => secret.scram_verify(take c, string.as_bytes(server_final)),
