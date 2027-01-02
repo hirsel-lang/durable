@@ -15,8 +15,12 @@ const CHUNK_BYTES: u64 = 4194304
 /// A page that drops a generation ends after this many chunks.
 const DROP_CHUNKS: u64 = 64
 
-/// A merge page ends after naming this many chunks it did not have to rewrite.
-const SHARED_CHUNKS: u64 = 256
+/// A merge page ends after passing this many chunks.
+const MERGE_CHUNKS: u64 = 256
+
+/// A merge page also ends once the chunks it opened hold this many bytes, even if the rows left
+/// of them do not fill one.
+const MERGE_BYTES: u64 = 16 * CHUNK_BYTES
 
 type Chunk: codec {
     id: u64,

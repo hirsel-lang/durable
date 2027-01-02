@@ -88,11 +88,12 @@ fn next_head(
     Ok(Some(open_head(tx, t, live, take first, take chunk)?))
 }
 
-/// Merged rows that no chunk holds yet.
+/// Merged rows that no chunk holds yet, and the bytes of the chunks this page has opened.
 type Pending {
     keys: Keys,
     frames: List[dataframe.Frame],
     weight: u64,
+    opened: u64,
 }
 
 fn flush(mut tx: store.Tx, t: Tables, into: u32, mut pending: Pending) -> Result[(), store.Error] {
@@ -102,7 +103,9 @@ fn flush(mut tx: store.Tx, t: Tables, into: u32, mut pending: Pending) -> Result
     }
     let frame = framed(dataframe.frame_concat(pending.frames))?
     put_rows(mut tx, t, into, pending.keys, 0, n, frame)?
-    pending = Pending(keys: no_keys(), frames: list.new(), weight: 0)
+    pending.keys = no_keys()
+    pending.frames = list.new()
+    pending.weight = 0
     Ok(())
 }
 
@@ -116,24 +119,19 @@ fn take_rows(
     bound: Bytes,
     mut pending: Pending,
 ) -> Result[(), store.Error] {
-    let mut frames: List[dataframe.Frame] = list.new()
-    let mut bases: List[u64] = list.new()
     let mut stops: List[u64] = list.new()
-    let mut base = 0u64
+    let mut taken: List[List[u64]] = list.new()
     for i in 0u64 .. list.len(heads) {
-        list.push(mut bases, base)
         let mut stop = 0u64
         if let Some(mut h) = heads[i] {
             let rows: u64 = int.widen(h.chunk.rows)
-            if list.compare_bytes(h.first, bound) != Greater {
+            if h.gone < rows && list.compare_bytes(h.first, bound) != Greater {
                 if let None = view h.open {
                     let mut keys = no_keys()
                     append_keys(mut keys, cell(tx, t, h.chunk.id, 0)?)
-                    h
-                        .open = Some(Opened(
-                        keys: take keys,
-                        frame: chunk_frame(tx, t, h.chunk.id, names, all_columns(names))?,
-                    ))
+                    let frame = chunk_frame(tx, t, h.chunk.id, names)?
+                    h.open = Some(Opened(keys: take keys, frame: take frame))
+                    pending.opened += h.chunk.weight
                 }
                 if let Some(o) = view h.open {
                     stop = h.at
@@ -141,17 +139,13 @@ fn take_rows(
                         && list.compare_bytes(key_at(o.keys, stop), bound) != Greater {
                         stop += 1
                     }
-                    if stop > h.at {
-                        list.push(mut frames, clone(o.frame))
-                        base += rows
-                        pending.weight += h.chunk.weight * (stop - h.at) / rows
-                    }
                 }
             }
         }
         list.push(mut stops, stop)
+        list.push(mut taken, list.new())
     }
-    let mut order: List[u64] = list.new()
+    let mut picks: List[u64] = list.new()
     loop {
         let mut best: Option[u64] = None
         for i in 0u64 .. list.len(heads) {
@@ -179,16 +173,36 @@ fn take_rows(
             break
         }
         if let Some(mut h) = heads[b] {
-            list.push(mut order, bases[b] + h.at)
+            list.push(mut picks, b)
+            list.push(mut taken[b], h.at)
             if let Some(o) = view h.open {
                 push_key(mut pending.keys, key_at(o.keys, h.at))
             }
             h.at += 1
         }
     }
-    if list.len(order) != 0 {
+    let mut frames: List[dataframe.Frame] = list.new()
+    let mut places: List[u64] = list.new()
+    let mut base = 0u64
+    for i in 0u64 .. list.len(heads) {
+        list.push(mut places, base)
+        let n = list.len(taken[i])
+        if let (true, Some(Head(chunk, open: Some(o), ..))) = (n != 0, view heads[i]) {
+            list.push(mut frames, framed(dataframe.frame_take(o.frame, taken[i]))?)
+            pending.weight += chunk.weight * n / int.widen(chunk.rows)
+            base += n
+        }
+    }
+    if list.len(frames) > 1 {
+        let mut order: List[u64] = list.with_capacity(base)
+        for b in picks {
+            list.push(mut order, places[b])
+            places[b] += 1
+        }
         let all = framed(dataframe.frame_concat(frames))?
         list.push(mut pending.frames, framed(dataframe.frame_take(all, order))?)
+    } else if let Some(only) = list.pop(mut frames) {
+        list.push(mut pending.frames, take only)
     }
     Ok(())
 }
@@ -251,7 +265,8 @@ fn merge_page[K, V, R: readable](
 }
 
 /// Writes the live rows of the inputs from key `from` on, and returns where the next page
-/// starts. A grown chunk whose keys no other input crosses is named again, not copied.
+/// starts. A page fills the chunk it is on unless little is left of what it read. A chunk
+/// without live rows is passed unopened. A grown chunk whose keys no other input crosses is named again, not copied.
 fn merge_rows(
     mut tx: store.Tx,
     t: Tables,
@@ -265,9 +280,10 @@ fn merge_rows(
     for g in merge.inputs {
         list.push(mut heads, head_from(tx, t, live, g, from)?)
     }
-    let mut pending = Pending(keys: no_keys(), frames: list.new(), weight: 0)
+    let mut pending = Pending(keys: no_keys(), frames: list.new(), weight: 0, opened: 0)
     let mut copied = 0u64
-    let mut named = 0u64
+    let mut written = 0u64
+    let mut passed = 0u64
     loop {
         let mut bound: Option[Bytes] = None
         for head in heads {
@@ -301,24 +317,29 @@ fn merge_rows(
                 store.put(mut tx, t.runs, (merge.into, clone(h.first)), clone(h.chunk))?
                 edge = clone(h.chunk.last)
             }
-            named += 1
         } else {
             take_rows(tx, t, names, mut heads, edge, mut pending)?
             if keys_len(pending.keys) >= t.most_rows || pending.weight >= CHUNK_BYTES {
                 copied += keys_len(pending.keys)
+                written += pending.weight
                 flush(mut tx, t, merge.into, mut pending)?
             }
         }
         for i in 0u64 .. list.len(heads) {
-            let passed = match view heads[i] {
+            let done = match view heads[i] {
                 Some(h) => list.compare_bytes(h.chunk.last, edge) != Greater,
                 None => false,
             }
-            if passed {
+            if done {
+                passed += 1
                 heads[i] = next_head(tx, t, live, merge.inputs[i], edge)?
             }
         }
-        if keys_len(pending.keys) == 0 && (copied >= limits.rows || named >= SHARED_CHUNKS) {
+        let full = copied >= limits.rows || written >= limits.byte_limit
+        if (full && keys_len(pending.keys) == 0)
+            || passed >= MERGE_CHUNKS
+            || pending.opened >= MERGE_BYTES {
+            flush(mut tx, t, merge.into, mut pending)?
             return Ok(Some(successor(edge)))
         }
     }

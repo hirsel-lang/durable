@@ -75,8 +75,14 @@ fn put_rows(
     Ok(())
 }
 
-/// Deletes a chunk's cells once no other generation names it.
-fn release(mut tx: store.Tx, t: Tables, id: u64, columns: u32) -> Result[(), store.Error] {
+/// Deletes a chunk's cells once no other generation names it, and the marks of `markers` on it.
+fn release(
+    mut tx: store.Tx,
+    t: Tables,
+    id: u64,
+    columns: u32,
+    markers: List[u32],
+) -> Result[(), store.Error] {
     let others = store.fetch(tx, t.holders, id)? ?? 0
     if others > 1 {
         return store.put(mut tx, t.holders, id, others - 1)
@@ -84,6 +90,9 @@ fn release(mut tx: store.Tx, t: Tables, id: u64, columns: u32) -> Result[(), sto
     if others == 1 {
         let _ = store.delete(mut tx, t.holders, id)?
         return Ok(())
+    }
+    for g in markers {
+        let _ = store.delete(mut tx, t.marks, (g, id))?
     }
     for c in 0u32 ..= columns {
         let _ = store.delete(mut tx, t.cells, (id, c))?
@@ -125,13 +134,13 @@ fn join_small(
     for i in 0u64 .. list.len(small) {
         let chunk = small[list.len(small) - 1 - i].1
         append_keys(mut keys, cell(tx, t, chunk.id, 0)?)
-        list.push(mut frames, chunk_frame(tx, t, chunk.id, names, all_columns(names))?)
+        list.push(mut frames, chunk_frame(tx, t, chunk.id, names)?)
     }
     let frame = framed(dataframe.frame_concat(frames))?
     let columns: u32 = int.narrow(list.len(names))
     for (first, chunk) in small {
         let _ = store.delete(mut tx, t.runs, (generation, clone(first)))?
-        release(mut tx, t, chunk.id, columns)?
+        release(mut tx, t, chunk.id, columns, [])?
     }
     put_rows(mut tx, t, generation, keys, 0, keys_len(keys), frame)
 }
@@ -145,13 +154,13 @@ fn all_columns(names: List[String]) -> List[u32] {
 }
 
 /// Columns `wanted` of a chunk, in that order.
-fn chunk_frame(
+fn chunk_columns(
     tx: store.Tx,
     t: Tables,
     id: u64,
     names: List[String],
     wanted: List[u32],
-) -> Result[dataframe.Frame, store.Error] {
+) -> Result[List[dataframe.Column], store.Error] {
     let mut columns: List[dataframe.Column] = list.new()
     for c in wanted {
         let raw = cell(tx, t, id, c + 1)?
@@ -160,7 +169,23 @@ fn chunk_frame(
             framed(dataframe.column_from_bytes(clone(names[int.widen(c)]), raw))?,
         )
     }
-    framed(dataframe.frame_new(take columns))
+    Ok(take columns)
+}
+
+/// `rows` rows of no columns, which `frame_new` cannot make.
+fn bare_rows(rows: u64) -> Result[dataframe.Frame, dataframe.Fault] {
+    let one = dataframe.col_rle("", [rows], dataframe.col_i64("", [0], None)?)?
+    dataframe.frame_select(dataframe.frame_new([take one])?, [])
+}
+
+/// A chunk's rows with all its columns.
+fn chunk_frame(
+    tx: store.Tx,
+    t: Tables,
+    id: u64,
+    names: List[String],
+) -> Result[dataframe.Frame, store.Error] {
+    framed(dataframe.frame_new(chunk_columns(tx, t, id, names, all_columns(names))?))
 }
 
 /// Rows of one chunk, as `rows[from .. to]` of the list they were found in.
@@ -303,6 +328,22 @@ fn apply_page[K, V, R: readable](
     join_small(mut tx, v.tables, column_names(v), generation)
 }
 
+/// The generations that may hold marks on a chunk of another: the live ones and those being
+/// written.
+fn marking(now: store.Projection) -> List[u32] {
+    let mut out: List[u32] = list.new()
+    for g in now.generations {
+        list.push(mut out, g.id)
+    }
+    if let Some(merge) = view now.merge {
+        list.push(mut out, merge.into)
+    }
+    if let Some(pass) = view now.pass {
+        list.push(mut out, pass.generation)
+    }
+    take out
+}
+
 /// Drops up to DROP_CHUNKS chunks of a generation no reader can name.
 fn drop_page[K, V, R: readable](
     mut tx: store.Tx,
@@ -311,6 +352,7 @@ fn drop_page[K, V, R: readable](
     _limits: store.Limits,
 ) -> Result[bool, store.Error] {
     let t = clone(v.tables)
+    let markers = marking(store.projection_row(tx, v.decl)?)
     let mut marked: List[u64] = list.new()
     let mut chunks: List[(Bytes, u64)] = list.new()
     {
@@ -345,7 +387,7 @@ fn drop_page[K, V, R: readable](
     let columns: u32 = int.narrow(list.len(column_names(v)))
     for (first, id) in chunks {
         let _ = store.delete(mut tx, t.runs, (generation, clone(first)))?
-        release(mut tx, t, id, columns)?
+        release(mut tx, t, id, columns, markers)?
     }
     Ok(list.len(marked) == DROP_CHUNKS || list.len(chunks) == DROP_CHUNKS)
 }

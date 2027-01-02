@@ -95,6 +95,7 @@ pub fn fresh_rows(p: Plan, names: List[String]) -> Result[dataframe.Frame, dataf
 pub opaque type Stored: cross {
     names: List[String],
     cells: List[Bytes],
+    rows: u64,
     hidden: List[u64],
 }
 
@@ -125,7 +126,21 @@ pub fn load[K, V, R: readable](
     for c in column_numbers(column_names(v), names)? {
         list.push(mut cells, clone(cell(tx, v.tables, p.parts[i].chunk, c + 1)?))
     }
-    Ok(Stored(names: clone(names), cells: take cells, hidden: clone(p.parts[i].hidden)))
+    let part = view p.parts[i]
+    Ok(Stored(names: clone(names), cells: take cells, rows: part.rows, hidden: clone(part.hidden)))
+}
+
+fn shown_rows(
+    take columns: List[dataframe.Column],
+    rows: u64,
+    hidden: List[u64],
+) -> Result[dataframe.Frame, dataframe.Fault] {
+    let frame = if list.is_empty(columns) {
+        bare_rows(rows)?
+    } else {
+        dataframe.frame_new(take columns)?
+    }
+    dataframe.frame_hide(frame, hidden)
 }
 
 /// The rows of a loaded part that the snapshot holds.
@@ -134,7 +149,7 @@ pub fn stored_frame(s: Stored) -> Result[dataframe.Frame, dataframe.Fault] {
     for i in 0u64 .. list.len(s.names) {
         list.push(mut columns, dataframe.column_from_bytes(clone(s.names[i]), s.cells[i])?)
     }
-    dataframe.frame_hide(dataframe.frame_new(take columns)?, s.hidden)
+    shown_rows(take columns, s.rows, s.hidden)
 }
 
 /// `load` and `stored_frame` in one, decoding straight from the store.
@@ -147,6 +162,7 @@ pub fn part_frame[K, V, R: readable](
 ) -> Result[dataframe.Frame, store.Error] {
     let all = column_names(v)
     let wanted = column_numbers(all, names)?
-    let frame = chunk_frame(tx, v.tables, p.parts[i].chunk, all, wanted)?
-    framed(dataframe.frame_hide(frame, p.parts[i].hidden))
+    let part = view p.parts[i]
+    let columns = chunk_columns(tx, v.tables, part.chunk, all, wanted)?
+    framed(shown_rows(take columns, part.rows, part.hidden))
 }

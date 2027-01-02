@@ -162,6 +162,10 @@ fn copied_rows(tx: store.Tx, columns: PetColumns) -> Result[Option[List[String]]
         let mut carried: List[String] = list.new()
         add_frame(mut carried, framed(stored_frame(load(tx, columns, p, i, names)?))?)
         assert(direct == carried)
+        let bare = part_frame(tx, columns, p, i, [])?
+        assert(dataframe.frame_rows(bare) == list.len(direct))
+        let bare = framed(stored_frame(load(tx, columns, p, i, [])?))?
+        assert(dataframe.frame_rows(bare) == list.len(direct))
         for line in direct {
             list.push(mut out, clone(line))
         }
@@ -222,8 +226,9 @@ fn nothing_left_over(tx: store.Tx, columns: PetColumns) -> Result[(), store.Erro
     assert(store.count(tx, t.cells, Unbounded, Unbounded)? == std.set.len(chunks) * 5)
     assert(store.count(tx, t.holders, Unbounded, Unbounded)? == 0u64)
     let mut marks = store.range(tx, t.marks, Unbounded, Unbounded)?
-    while let Some(((g, _), _)) = store.next_in(tx, mut marks)? {
+    while let Some(((g, chunk), _)) = store.next_in(tx, mut marks)? {
         assert(std.set.contains(live, g))
+        assert(std.set.contains(chunks, chunk))
     }
     Ok(())
 }
@@ -262,4 +267,104 @@ fn copy_equals_its_table_at_every_step(clock: Clock, random: Random) -> Result[(
         result.unwrap(store.close(take db))
     }
     Ok(())
+}
+
+/// Puts or deletes keys `from`, `from + step` and so on below `keys`, with names of `width` bytes.
+fn write_pets(mut db: store.Db, pets: Pets, from: u64, step: u64, keys: u64, width: Option[u64]) {
+    let ran = store.run(
+        mut db,
+        None,
+        (store.copy_env(pets), from, step, keys, width),
+        fn(mut tx, env) -> Result[(), store.Error] {
+            let mut n = env.1
+            while n < env.3 {
+                match env.4 {
+                    Some(width) => {
+                        let mut name: Bytes = clone(string.as_bytes("\(n) "))
+                        list.fill(mut name, width, 97)
+                        let pet = Pet(
+                            age: 1,
+                            name: result.unwrap(string.from_utf8(name)),
+                            tag: None,
+                        )
+                        store.put(mut tx, env.0, pet_key(n), pet)?
+                    },
+                    None => {
+                        let _ = store.delete(mut tx, env.0, pet_key(n))?
+                    },
+                }
+                n += env.2
+            }
+            Ok(())
+        },
+    )
+    let Ok(Committed(_)) = ran else {
+        fail("the pets were not written")
+    }
+}
+
+/// Bytes of the chunks an open merge has written.
+fn merged_weight(mut tx: store.Tx, columns: PetColumns) -> Result[u64, store.Error] {
+    let mut weight = 0u64
+    if let Some(merge) = view store.projection_row(tx, columns.decl)?.merge {
+        let mut runs = store.range(
+            tx,
+            columns.tables.runs,
+            Included(generation_start(merge.into)),
+            Excluded(generation_start(merge.into + 1)),
+        )?
+        while let Some((_, chunk)) = store.next_in(tx, mut runs)? {
+            weight += chunk.weight
+        }
+    }
+    Ok(weight)
+}
+
+/// Folds and merges until idle. Returns how many pages merged and the most bytes one wrote.
+fn merge_pets(mut db: store.Db, columns: PetColumns, limits: store.Limits) -> (u64, u64) {
+    let mut pages = 0u64
+    let mut most = 0u64
+    let mut before = 0u64
+    loop {
+        let debt = result.unwrap(store.tend(mut db, limits))
+        let ran = store.run(mut db, None, store.copy_env(columns), merged_weight)
+        let Ok(Committed(done)) = take ran else {
+            fail("the merge was not read")
+        }
+        if let Projected(_, Merging) = debt.did {
+            pages += 1
+            most = order.max(most, done.value - order.min(before, done.value))
+        }
+        before = done.value
+        if store.idle(debt) {
+            return (pages, most)
+        }
+    }
+}
+
+/// Catches a merge that takes a whole table in one transaction, which a projector's step limit or
+/// the Store's memory would stop for good: one of large rows, and one of deleted rows only.
+@test
+fn a_merge_page_stops_at_its_limits(clock: Clock, random: Random) {
+    let limits = store.Limits(rows: 65536, byte_limit: 4194304, postings: 65536)
+    {
+        let (mut db, pets, columns) = open_pets(clock, random, 4)
+        let _ = result.unwrap(store.tend(mut db, limits))
+        let mut pages = 0u64
+        for round in 0u64 .. 4 {
+            write_pets(mut db, pets, round % 2, 2, 40, Some(1048576))
+            let (merging, most) = merge_pets(mut db, columns, limits)
+            pages += merging
+            assert(most <= limits.byte_limit + 2 * CHUNK_BYTES)
+        }
+        assert(pages > 4)
+        result.unwrap(store.close(take db))
+    }
+    let (mut db, pets, columns) = open_pets(clock, random, 4)
+    write_pets(mut db, pets, 0, 1, 4000, Some(1))
+    let _ = merge_pets(mut db, columns, limits)
+    write_pets(mut db, pets, 0, 1, 4000, None)
+    let (pages, _) = merge_pets(mut db, columns, limits)
+    assert(pages >= 1000 / MERGE_CHUNKS)
+    result.unwrap(store.close(take db))
 }

@@ -74,8 +74,9 @@ hirsel build bench --locked -o /tmp/livecols
 /tmp/livecols lineitem.parquet out 1 65536 4194304 300 1000 1 4096
 ```
 
-The law compares the copy with the table at random points between folds, merges and rebuilds,
+One law compares the copy with the table at random points between folds, merges and rebuilds,
 inside transactions that have just written to it, and checks that nothing is left over at the end.
+The other checks that one page of a merge stops at its limits.
 
 The benchmark takes a TPC-H `lineitem` Parquet file, a directory to create, scan workers, the row
 and byte limits of one `tend`, commits, changes per commit, 1 to keep a copy or 0 for none, and
